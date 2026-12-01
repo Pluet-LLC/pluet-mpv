@@ -5,15 +5,16 @@ Subject: [PATCH] player: change the audio decoder as a track is switched
 Changing --audio-spdif (or another option of the audio decoder) while playing
 made the new chain wait for what the old output still held, and when its
 format differed ao_drain() held the core, and the picture, for as long: 0.35 to
-0.48 s on the null output, 2.0 to 2.2 s with the Apple passthrough sink (macOS),
-which holds that much. The sound then came back with a hole of 0.3 s, because
-the new decoder began where the demuxer was. Pluet changes it whenever the
+0.48 s on the null output, 2 s up to more than 3.5 s (the test's limit, of 14 s
+queued) with the Apple passthrough sink (macOS). The sound then came back with a
+hole, because the new decoder began where the demuxer was: 0.3 s, with that sink
+2 to 18 s. Pluet changes it whenever the
 speed leaves 1x and returns, so that compressed sound is never played at
 another speed.
 
 Switch it as a track is switched: drop what's queued, read what wasn't heard
 of it again. The picture then goes on (longest hold 0.06 s, no picture lost;
-the sink 0.10 s).
+the sink 0.15 s), and the sound without a hole.
 
 A refresh seek also has the demuxer read: with the end of the file reached,
 a reader that asked between the refresh being set up and done was told to wait
