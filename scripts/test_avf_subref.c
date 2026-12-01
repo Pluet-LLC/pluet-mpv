@@ -24,13 +24,7 @@ static void check(bool ok, const char *what)
 #define P 41708333LL
 
 // Buffers are IOSurface IDs (0: none).
-static const uint32_t vb[100] = {
-    101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
-    118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134,
-    135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151,
-    152, 153, 154, 155, 156, 157, 158, 159, 160,
-};
-static const uint32_t ob[100] = {[3] = 303, [6] = 306, [50] = 350};
+static uint32_t vb[100], ob[100];
 static const uint32_t empty_a = 401, empty_b = 402;
 
 static int look(struct avf_subref_ring *vid, struct avf_subref_ring *osd,
@@ -50,6 +44,10 @@ static int look(struct avf_subref_ring *vid, struct avf_subref_ring *osd,
 
 int main(void)
 {
+    for (int i = 0; i < 100; i++) {
+        vb[i] = 101 + i;
+        ob[i] = 301 + i;
+    }
     struct avf_subref_ring vid = {0}, osd = {0};
     // Frames 0..9 stamped one refresh apart; subtitle A from frame 3, B from 6.
     for (int i = 0; i < 10; i++) {
@@ -103,7 +101,7 @@ int main(void)
     // The ring keeps the newest AVF_SUBREF_RING entries.
     struct avf_subref_ring r = {0};
     for (int i = 0; i < AVF_SUBREF_RING + 10; i++)
-        avf_subref_push(&r, vb[i % 60], i, i, false);
+        avf_subref_push(&r, vb[i % 100], i, i, false);
     check(r.count == AVF_SUBREF_RING && avf_subref_at(&r, 0)->stamp_ns == AVF_SUBREF_RING + 9,
           "ring wraps, newest first");
     check(avf_subref_find(&r, vb[0], 0) == NULL, "oldest gone after wrap");
