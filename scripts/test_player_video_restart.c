@@ -18,7 +18,7 @@
 
 struct mp_image { double pts; };
 struct vo_chain { bool is_sparse; };
-struct ao_chain { bool delaying_audio_start; };
+struct ao_chain { bool delaying_audio_start, jump_resync; };
 struct demuxer { bool ts_resets_possible; };
 struct ao { double buffered; bool untimed; };
 struct mp_vo_opts { int video_sync; };
@@ -49,6 +49,8 @@ struct MPContext {
 static double written_audio_pts(struct MPContext *c) { return c->written; }
 static double ao_get_delay(struct ao *ao) { return ao->buffered; }
 static bool ao_untimed(struct ao *ao) { return ao->untimed; }
+// (No timestamp jumps here: 0341, test_audio_gap.sh.)
+static bool audio_resync_at_jump(struct MPContext *c, double v_pts) { return false; }
 #include "restart.inc"
 
 static int checks;

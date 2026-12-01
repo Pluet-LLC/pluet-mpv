@@ -142,9 +142,16 @@ jobs:
                 # 0320: --demuxer-max-total-bytes, the forward and back
                 # buffers as one limit, played through on a packet model.
                 subprocess.run(['bash', 'scripts/test_demux_cache_budget.sh', str(dest)], check=True)
+                # 0339, 0340, 0343: the keyframe exact seeks start at.
+                subprocess.run(['bash', 'scripts/test_exact_seek.sh', str(dest)], check=True)
+                # 0341, 0338: holes in the sound, timestamp jumps, the end of
+                # the stream at a decoder fallback.
+                subprocess.run(['bash', 'scripts/test_audio_gap.sh', str(dest)], check=True)
               if component == 'ffmpeg' and group == 'apple':
                 # VideoToolbox's Dolby Vision profile 7 mode: plain C, stub types.
                 subprocess.run(['bash', 'scripts/test_vt_dovi_conversion_mode.sh', str(dest)], check=True)
+                # 0310: HLS segments whose requests fail (series.common).
+                subprocess.run(['bash', 'scripts/test_hls_retry.sh', str(dest)], check=True)
                 # The RPU check before libdovi, over libdovi's own test RPUs
                 # (clones the dovi_tool commit versions.json pins).
                 subprocess.run(['bash', 'scripts/test_dovi_rpu_check.sh', str(dest)], check=True)

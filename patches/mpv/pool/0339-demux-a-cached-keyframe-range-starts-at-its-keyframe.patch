@@ -1,0 +1,65 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:30:00 +0000
+Subject: [PATCH] demux: a cached keyframe range starts at its keyframe
+
+The lowest timestamp of a keyframe range counted as its start. In an open GOP
+that's a picture shown before the keyframe, which can't be decoded from there:
+a seek to one in the cache showed the keyframe, 1 to 4 frames late (HEVC, H.264
+and MPEG-2 with open GOPs in every container; with 1 s GOPs 1 seek in 10). The
+start is the keyframe's own timestamp now. Program streams often leave the
+keyframe's pts out, it's the dts of the next picture that is reordered.
+Not fixed in mpv master (6a98198).
+
+55 seeks each, wrong before: uhd265.mkv 5, hevc10.mkv 6, hevc10_60 4, hevc8 1,
+open GOP HEVC 2 each, H.264 2 each, mpeg2.mpg 9, mpeg2.ts 4, mpeg2i.ts 4; after:
+none (test_exact_seek.sh).
+---
+ demux/demux.c | 21 ++++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 834c40c00..eed5ea2c3 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -1970,6 +1970,11 @@ failed:
+ // Compute the assumed first and last frame timestamp for keyframe range
+ // starting at pkt. To get valid results, pkt->keyframe must be true, otherwise
+ // nonsense will be returned.
++// The first one is the keyframe's own timestamp: the pictures behind it which
++// are shown before it (open GOPs) reference the previous range, and can't be
++// decoded from here. It's the lowest one of the range if the keyframe has none.
++// (If it has a dts and no pts, that's the dts of the next picture that is
++// reordered as well, with B-frames between, whose pts and dts are the same.)
+ // Always sets *out_kf_min and *out_kf_max without reading them. Both are set
+ // to NOPTS if there are no timestamps at all in the stream. *kf_max will not
+ // be set to the actual end time of the decoded output, just the last frame
+@@ -1982,6 +1987,9 @@ static struct demux_packet *compute_keyframe_times(struct demux_packet *pkt,
+ {
+     struct demux_packet *start = pkt;
+     double min = MP_NOPTS_VALUE;
++    bool min_is_kf = false;
++    bool missing_pts = start && start->pts == MP_NOPTS_VALUE && !start->segmented;
++    bool b_frames = false;
+     double max = MP_NOPTS_VALUE;
+ 
+     while (pkt) {
+@@ -1993,7 +2001,18 @@ static struct demux_packet *compute_keyframe_times(struct demux_packet *pkt,
+                                (pkt->end != MP_NOPTS_VALUE && ts > pkt->end)))
+             ts = MP_NOPTS_VALUE;
+ 
+-        min = MP_PTS_MIN(min, ts);
++        if (!min_is_kf)
++            min = MP_PTS_MIN(min, ts);
++        min_is_kf |= pkt == start && ts != MP_NOPTS_VALUE;
++        if (missing_pts && pkt != start) {
++            if (pkt->pts != MP_NOPTS_VALUE && pkt->pts == pkt->dts) {
++                b_frames = true;
++            } else {
++                if (b_frames && pkt->dts != MP_NOPTS_VALUE)
++                    min = MP_PTS_MAX(min, pkt->dts);
++                missing_pts = false;
++            }
++        }
+         max = MP_PTS_MAX(max, ts);
+ 
+         pkt = pkt->next;

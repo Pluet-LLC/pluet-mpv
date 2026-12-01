@@ -142,3 +142,8 @@
 # --ao-avfoundation-compressed-start, for comparing on a TV how long the
 # picture stands after a seek with passthrough. The default changes nothing.
 0337-avfoundation-ways-to-start-the-passthrough-sink.patch
+# H.264 open GOPs after a seek and after decode errors, on VideoToolbox
+# (test_exact_seek.sh).
+0343-vd-lavc-no-leading-pictures-for-videotoolbox.patch
+# --demuxer-max-back-bytes as large as 0320's limit leaves room to read ahead.
+0344-demux-leave-room-to-read-ahead-under-one-limit.patch

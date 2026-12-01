@@ -50,6 +50,7 @@ struct ao { int unused; };
 
 #include "reload_held_frame_types.inc"
 
+struct mp_image { double pts; };
 struct MPOpts { int unused; };
 struct MPContext {
     struct MPOpts *opts;
@@ -58,6 +59,8 @@ struct MPContext {
     enum playback_status audio_status, video_status;
     double play_dir, audio_speed, delay;
     int64_t shown_aframes;
+    int num_next_frames;
+    struct mp_image *next_frames[1];
 };
 
 static int unrefs;
@@ -89,6 +92,15 @@ static void mp_pin_out_unread(struct mp_pin *p, struct mp_frame frame)
 {
     p->data = frame;
 }
+
+// No gaps in the sound here (0341, test_audio_gap.sh).
+static struct mp_frame read_audio_frame(struct ao_chain *ao_c, struct mp_pin *p)
+{
+    return mp_pin_out_read(p);
+}
+static bool handle_audio_gap(struct ao_chain *ao_c, struct mp_aframe *af) { return false; }
+static bool audio_resync_at_jump(struct MPContext *mpctx, double v_pts) { return false; }
+static void mp_pin_out_request_data_next(struct mp_pin *p) { (void)mp_pin_out_request_data(p); }
 
 static bool mp_pin_can_transfer_data(struct mp_pin *dst, struct mp_pin *src)
 {

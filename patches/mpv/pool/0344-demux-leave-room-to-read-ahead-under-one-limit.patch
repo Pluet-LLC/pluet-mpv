@@ -1,0 +1,33 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:30:00 +0000
+Subject: [PATCH] demux: leave room to read ahead under --demuxer-max-total-bytes
+
+With --demuxer-max-back-bytes as large as --demuxer-max-total-bytes (0320) what
+is held behind takes the whole limit, and an uncached seek was the end of the
+file ("Too many packets"). At most three quarters of the limit are kept behind.
+Nothing changes for the values Pluet sets (at most half).
+
+48 MiB in all and 50 MiB behind, 5 seeks: 2 ended the file before, none after;
+20 and 20 MiB: 5 of 5 before, none after.
+---
+ demux/demux.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 0081653fd..600f531a7 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -2728,6 +2728,13 @@ static void update_opts(struct demuxer *demuxer)
+     in->max_bytes = opts->max_bytes;
+     in->max_bytes_bw = opts->max_bytes_bw;
+     in->max_bytes_total = opts->max_bytes_total;
++    // A back buffer as large as the limit would leave nothing to read ahead
++    // into, and a seek out of the cache would find the queue full: the end of
++    // the file.
++    if (in->max_bytes_total) {
++        in->max_bytes_bw = MPMIN(in->max_bytes_bw,
++                                 in->max_bytes_total - in->max_bytes_total / 4);
++    }
+ 
+     int seekable = opts->seekable_cache;
+     bool is_streaming = in->d_thread->is_streaming;

@@ -1,0 +1,83 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:30:00 +0000
+Subject: [PATCH] avformat/hls: pause before a segment is asked for again
+
+seg_max_retry asks for a segment whose request failed again at once, which is
+no help with a server that needs a moment. Wait 0.1, 0.3, 0.7, 1.5 s before the
+retries (interruptible), retry the init section as well, and no more than twice
+if the server says the segment isn't there (4xx). Nothing changes without
+seg_max_retry, which is 0 by default here and in master. mpv 0342 sets it.
+(test_hls_retry.sh)
+---
+ libavformat/hls.c | 36 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index d7ed739..ba8c026 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -1634,6 +1634,29 @@ reload:
+     return ret;
+ }
+ 
++/* A server that can't deliver a segment yet says so with a 5xx status. One
++ * that doesn't have it (4xx) may be about to create it, but more likely it's
++ * gone. */
++static int max_segment_retries(HLSContext *c, int err)
++{
++    int gone = err == AVERROR_HTTP_BAD_REQUEST || err == AVERROR_HTTP_UNAUTHORIZED ||
++               err == AVERROR_HTTP_FORBIDDEN   || err == AVERROR_HTTP_NOT_FOUND ||
++               err == AVERROR_HTTP_OTHER_4XX;
++    return gone ? FFMIN(c->seg_max_retry, 2) : c->seg_max_retry;
++}
++
++/* Wait 0.1, 0.3, 0.7, 1.5... seconds before the retries. */
++static int wait_before_retry(HLSContext *c, int retry)
++{
++    int64_t end = av_gettime_relative() + ((2 << FFMIN(retry, 5)) - 2) * 50000LL;
++    while (av_gettime_relative() < end) {
++        if (ff_check_interrupt(c->interrupt_callback))
++            return 1;
++        av_usleep(10000);
++    }
++    return ff_check_interrupt(c->interrupt_callback);
++}
++
+ static int read_data_continuous(void *opaque, uint8_t *buf, int buf_size)
+ {
+     struct playlist *v = opaque;
+@@ -1661,8 +1684,15 @@ restart:
+     if (!v->input || (c->http_persistent && v->input_read_done)) {
+         /* load/update Media Initialization Section, if any */
+         ret = update_init_section(v, seg);
+-        if (ret)
++        if (ret) {
++            if (segment_retries < max_segment_retries(c, ret)) {
++                segment_retries++;
++                if (wait_before_retry(c, segment_retries))
++                    return AVERROR_EXIT;
++                goto restart;
++            }
+             return ret;
++        }
+ 
+         if (c->http_multiple == 1 && v->input_next_requested) {
+             FFSWAP(AVIOContext *, v->input, v->input_next);
+@@ -1678,7 +1708,7 @@ restart:
+             av_log(v->parent, AV_LOG_WARNING, "Failed to open segment %"PRId64" of playlist %d\n",
+                    v->cur_seq_no,
+                    v->index);
+-            if (segment_retries >= c->seg_max_retry) {
++            if (segment_retries >= max_segment_retries(c, ret)) {
+                 av_log(v->parent, AV_LOG_WARNING, "Segment %"PRId64" of playlist %d failed too many times, skipping\n",
+                        v->cur_seq_no,
+                        v->index);
+@@ -1686,6 +1716,8 @@ restart:
+                 segment_retries = 0;
+             } else {
+                 segment_retries++;
++                if (wait_before_retry(c, segment_retries))
++                    return AVERROR_EXIT;
+             }
+             goto restart;
+         }

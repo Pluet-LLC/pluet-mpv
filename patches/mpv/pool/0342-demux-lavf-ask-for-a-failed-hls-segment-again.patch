@@ -1,0 +1,33 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:30:00 +0000
+Subject: [PATCH] demux_lavf: ask for an HLS segment that failed again
+
+libavformat skips a segment whose request fails (seg_max_retry is 0). Later ones
+are retried on a new connection, but the first isn't: the start of the file was
+missing, and the position wrong by the length of the segment to the end. Retry
+up to 4 times, with FFmpeg 0310 after a pause, and twice if the server says it
+doesn't have it.
+
+503 or 404 once on the first segment, TS and fMP4: 4 of 4 started a segment
+late before, none after. A server that answers 503 once for every segment: no
+playback before, all of it after (test_hls_retry.sh).
+---
+ demux/demux_lavf.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
+index 411f73715..37e1d0d3f 100644
+--- a/demux/demux_lavf.c
++++ b/demux/demux_lavf.c
+@@ -1559,6 +1559,11 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
+                                     demuxer->global, demuxer->log);
+         // This might be incorrect.
+         demuxer->seekable = true;
++
++        // A segment whose request fails would be skipped at once. If that's
++        // the first one, the position is wrong for the rest of the file too.
++        if (matches_avinputformat_name(priv, "hls"))
++            av_dict_set(&dopts, "seg_max_retry", "4", 0);
+     }
+ 
+     if (!(priv->avif_flags & AVFMT_NOFILE)) {

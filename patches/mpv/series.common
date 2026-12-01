@@ -87,3 +87,17 @@
 0330-player-time-a-delayed-audio-start-by-its-gap.patch
 0331-player-pace-the-frames-by-their-unrounded-timestamps.patch
 0332-decoder-wrapper-follow-the-audio-timestamps-without-steps.patch
+# Hardware decoding that fails at the end of the data no longer waits forever
+# (test_audio_gap.sh).
+0338-vd-lavc-a-fallback-at-the-end-tells-the-new-decoder.patch
+# Exact seeks: a cached open GOP starts at its keyframe, and in transport
+# streams, program streams and MP4 the demuxer starts at a keyframe before the
+# target (test_exact_seek.sh).
+0339-demux-a-cached-keyframe-range-starts-at-its-keyframe.patch
+0340-demux-lavf-exact-seeks-start-at-a-keyframe-before-the-target.patch
+# Holes in decoded sound are silence, and at a jump of the file's timestamps
+# sound and picture go on together (test_audio_gap.sh).
+0341-player-holes-in-the-sound-and-timestamp-jumps.patch
+# An HLS segment whose request failed is asked for again, with FFmpeg 0310
+# (test_hls_retry.sh).
+0342-demux-lavf-ask-for-a-failed-hls-segment-again.patch

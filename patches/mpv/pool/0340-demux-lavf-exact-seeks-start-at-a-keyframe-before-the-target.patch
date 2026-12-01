@@ -1,0 +1,429 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:30:00 +0000
+Subject: [PATCH] demux_lavf: exact seeks start at a keyframe before the target
+
+libavformat seeks in transport and program streams go to any packet of the
+target's time, and the first picture is the one at the next keyframe: a resume
+or a skip outside the cache was up to a GOP late, one into the last GOP was the
+end of the file, and one to the start went to the second keyframe. In MP4 they
+can go to a keyframe that's decoded before, but shown after the target.
+
+After an exact seek (SEEK_HR) the packets are held back until the first
+keyframe. If it's after the target, the demuxer goes further back: first about
+a GOP (1.25 s, or the GOP length seen so far), then twice as far each time, by
+position, which is one read. Video before the keyframe isn't returned, it
+couldn't be decoded. Other formats, other seeks, HLS (which has 0305 of FFmpeg)
+and discs are as before, and MP4 seeks that were right cost nothing more.
+Not fixed in mpv or FFmpeg master.
+
+start= and uncached seeks, 8 + 24 each on 14 TS, M2TS and MPG files: 8 and 22
+to 24 wrong before, none after (test_exact_seek.sh).
+---
+ demux/demux_lavf.c | 328 +++++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 309 insertions(+), 19 deletions(-)
+
+diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
+index c3eab0ff7..411f73715 100644
+--- a/demux/demux_lavf.c
++++ b/demux/demux_lavf.c
+@@ -138,6 +138,13 @@ const struct m_sub_options demux_lavf_conf = {
+     .change_flags = UPDATE_DEMUXER,
+ };
+ 
++// An exact seek in a transport or program stream looks this many seconds before
++// the target first, which is at least a GOP of a Blu-ray or a broadcast. Every
++// other try is twice as far.
++#define STEP_BACK_LEAD 1.25
++#define STEP_BACK_MAX 20
++#define STEP_BACK_TRIES 8
++
+ struct format_hack {
+     const char *ff_name;
+     const char *mime_type;
+@@ -223,6 +230,28 @@ static const struct format_hack format_hacks[] = {
+     {0}
+ };
+ 
++// How libavformat's seeks in this format miss the keyframe they should find.
++enum step_back {
++    STEP_BACK_NONE,
++    STEP_BACK_SEARCH,   // any packet of the target's time (timestamp search)
++    STEP_BACK_DTS,      // a keyframe decoded before, but shown after the target
++};
++
++// An exact seek that isn't settled yet, see step_back_reset().
++struct step_back_state {
++    enum step_back mode;
++    double target;                  // NOPTS if there's none
++    struct sh_stream *video;
++    int tries;
++    double lead;                    // how far before the target was looked
++    double max_key_dts;             // MP4: keyframe dts must get below it
++    int64_t end_pos;                // where the last try started, or -1
++    double first_ts, last_ts;       // video read since the seek
++    int64_t first_pos, last_pos;
++    struct demux_packet **held;     // other packets read since the seek
++    int num_held;
++};
++
+ struct nested_stream {
+     AVIOContext *id;
+     int64_t last_bytes;
+@@ -273,6 +302,10 @@ typedef struct lavf_priv {
+ 
+     struct demux_packet *pending_pkt;
+ 
++    struct step_back_state sb;
++    double last_key_ts;             // of the video, NOPTS after a seek
++    double key_distance;            // average one between keyframes, 0 if unknown
++
+     AVDictionary *av_opts;
+ 
+     // Proxying nested streams.
+@@ -1751,6 +1784,15 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
+                           strcmp(sname, "bdmv/bluray") == 0;
+     }
+ 
++    priv->sb.target = priv->last_key_ts = MP_NOPTS_VALUE;
++    if (!priv->is_dvd_bd) {
++        if (matches_avinputformat_name(priv, "mpegts") ||
++            matches_avinputformat_name(priv, "mpeg"))
++            priv->sb.mode = STEP_BACK_SEARCH;
++        if (matches_avinputformat_name(priv, "mp4"))
++            priv->sb.mode = STEP_BACK_DTS;
++    }
++
+     return 0;
+ 
+ fail:
+@@ -1761,8 +1803,16 @@ fail:
+     return -1;
+ }
+ 
+-static bool demux_lavf_read_packet(struct demuxer *demux,
+-                                   struct demux_packet **mp_pkt)
++static void update_key_distance(lavf_priv_t *priv, double distance)
++{
++    // (Not over the second field of a keyframe, or a jump of the timestamps.)
++    if (distance > 0.05 && distance < STEP_BACK_MAX) {
++        double old = priv->key_distance;
++        priv->key_distance = old ? old + (distance - old) / 8 : distance;
++    }
++}
++
++static bool read_packet(struct demuxer *demux, struct demux_packet **mp_pkt)
+ {
+     lavf_priv_t *priv = demux->priv;
+ 
+@@ -1872,6 +1922,13 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
+         }
+     }
+ 
++    if (stream->type == STREAM_VIDEO && dp->keyframe && !stream->dependent_track) {
++        double ts = MP_PTS_OR_DEF(dp->dts, dp->pts);
++        if (ts != MP_NOPTS_VALUE && priv->last_key_ts != MP_NOPTS_VALUE)
++            update_key_distance(priv, ts - priv->last_key_ts);
++        priv->last_key_ts = ts;
++    }
++
+     // Dispatch the EL view of this packet via the splitter.
+     if (info->dovi_split) {
+         struct sh_stream *el = mp_dovi_split_el_stream(info->dovi_split);
+@@ -1901,9 +1958,255 @@ static void reset_dovi_split_state(demuxer_t *demuxer)
+     }
+ }
+ 
++static int64_t seek_ts(double pts)
++{
++    return MPCLAMP(pts, INT64_MIN / AV_TIME_BASE,
++                   INT64_MAX / AV_TIME_BASE) * AV_TIME_BASE;
++}
++
++static bool seek_lavf(demuxer_t *demuxer, int stream, int64_t ts, int avsflags)
++{
++    lavf_priv_t *priv = demuxer->priv;
++
++    int r = av_seek_frame(priv->avfc, stream, ts, avsflags);
++    if (r < 0 && (avsflags & AVSEEK_FLAG_BACKWARD)) {
++        // When seeking before the beginning of the file, and seeking fails,
++        // try again without the backwards flag to make it seek to the
++        // beginning.
++        avsflags &= ~AVSEEK_FLAG_BACKWARD;
++        r = av_seek_frame(priv->avfc, stream, ts, avsflags);
++    }
++
++    if (r < 0) {
++        char buf[180];
++        av_strerror(r, buf, sizeof(buf));
++        MP_VERBOSE(demuxer, "Seek failed (%s)\n", buf);
++    }
++    reset_dovi_split_state(demuxer);
++    priv->last_key_ts = MP_NOPTS_VALUE;
++    return r >= 0;
++}
++
++// libavformat's seeks don't always find the keyframe the target picture needs.
++// In transport and program streams they go to any packet of the target's time,
++// and the next keyframe is as much as a GOP too late; in MP4 they can go to a
++// keyframe which is decoded before, but shown after the target. Only the
++// packets tell. So after an exact seek, hold back what is read until the first
++// keyframe, and go further back until that's one before the target.
++static void step_back_reset(lavf_priv_t *priv)
++{
++    struct step_back_state *sb = &priv->sb;
++
++    for (int n = 0; n < sb->num_held; n++)
++        talloc_free(sb->held[n]);
++    sb->num_held = 0;
++    sb->target = MP_NOPTS_VALUE;
++}
++
++// Read what comes from here on. At the start of the file there's nothing
++// earlier, and whatever comes is right.
++static void step_back_seek(demuxer_t *demuxer, double pts)
++{
++    lavf_priv_t *priv = demuxer->priv;
++    AVFormatContext *avfc = priv->avfc;
++
++    // (If the start isn't known, MP4 stops at getting the same keyframe twice.)
++    if (avfc->start_time != AV_NOPTS_VALUE &&
++        pts <= avfc->start_time / (double)AV_TIME_BASE)
++        priv->sb.target = MP_NOPTS_VALUE;
++
++    priv->sb.first_ts = MP_NOPTS_VALUE;
++    priv->sb.first_pos = -1;
++    if (!seek_lavf(demuxer, -1, seek_ts(pts), AVSEEK_FLAG_BACKWARD))
++        priv->sb.target = MP_NOPTS_VALUE;
++}
++
++// Set up an exact seek. Return false if it's an ordinary one.
++static bool step_back_start(demuxer_t *demuxer, double pts, int flags)
++{
++    lavf_priv_t *priv = demuxer->priv;
++    struct step_back_state *sb = &priv->sb;
++
++    step_back_reset(priv);
++
++    if (!sb->mode || !(flags & SEEK_HR) || (flags & (SEEK_FACTOR | SEEK_FORWARD)))
++        return false;
++
++    sb->video = NULL;
++    for (int n = 0; n < priv->num_streams && !sb->video; n++) {
++        struct sh_stream *sh = priv->streams[n]->sh;
++        if (sh && sh->type == STREAM_VIDEO && !sh->image &&
++            !sh->attached_picture && !sh->dependent_track &&
++            demux_stream_is_selected(sh))
++            sb->video = sh;
++    }
++    if (!sb->video)
++        return false;
++
++    sb->target = pts;
++    sb->tries = 0;
++    sb->end_pos = -1;
++    // Starting about a GOP before the target mostly finds the right keyframe
++    // at once, and not one further back than needed.
++    sb->lead = sb->mode == STEP_BACK_SEARCH
++        ? MPCLAMP(priv->key_distance + 0.25, STEP_BACK_LEAD, STEP_BACK_MAX) : 0;
++    step_back_seek(demuxer, pts - sb->lead);
++    return true;
++}
++
++// The keyframe is before what was read since the seek. Read further back.
++// key_dts is that of the (late) keyframe found, if it was found.
++static void step_back_again(demuxer_t *demuxer, double key_dts)
++{
++    lavf_priv_t *priv = demuxer->priv;
++    struct step_back_state *sb = &priv->sb;
++
++    double target = sb->target;
++    step_back_reset(priv);
++
++    if (sb->mode == STEP_BACK_DTS) {
++        if (sb->tries++ < STEP_BACK_TRIES) {
++            sb->target = target;
++            sb->max_key_dts = key_dts - 0.001;
++            MP_VERBOSE(demuxer, "keyframe after the seek target, seeking to %f\n",
++                       sb->max_key_dts);
++            step_back_seek(demuxer, sb->max_key_dts);
++            return;
++        }
++    } else if (sb->tries++ < STEP_BACK_TRIES && sb->lead < STEP_BACK_MAX) {
++        double pts = target - sb->lead * 2;
++        int64_t pos = -1;
++
++        // Going there by the time would search for it again. The position is
++        // known well enough, and is one read.
++        int64_t size = priv->stream ? stream_get_size(priv->stream) : -1;
++        double duration = priv->avfc->duration > 0
++                            ? priv->avfc->duration / (double)AV_TIME_BASE : 0;
++        if (sb->first_pos >= 0 && sb->first_ts != MP_NOPTS_VALUE &&
++            sb->first_ts > pts && size > 0 && duration > 0)
++        {
++            double rate = size / duration;
++            if (sb->last_ts > sb->first_ts + 0.5 && sb->last_pos > sb->first_pos)
++                rate = (sb->last_pos - sb->first_pos) / (sb->last_ts - sb->first_ts);
++            pos = sb->first_pos - (sb->first_ts - pts) * rate;
++        }
++
++        sb->target = target;
++        sb->lead *= 2;
++        MP_VERBOSE(demuxer, "no keyframe before the seek target, seeking to %f "
++                   "(%"PRId64")\n", pts, pos);
++        if (pos > 0 && !(priv->avif_flags & AVFMT_NO_BYTE_SEEK)) {
++            sb->end_pos = sb->first_pos;
++            sb->first_ts = MP_NOPTS_VALUE;
++            sb->first_pos = -1;
++            if (seek_lavf(demuxer, -1, pos, AVSEEK_FLAG_BYTE))
++                return;
++        }
++        sb->end_pos = -1;
++        step_back_seek(demuxer, pts);
++        return;
++    }
++
++    // Start where libavformat thinks it's right.
++    MP_VERBOSE(demuxer, "no keyframe before the seek target found\n");
++    seek_lavf(demuxer, -1, seek_ts(target), AVSEEK_FLAG_BACKWARD);
++}
++
++static bool step_back_packet(struct demuxer *demux)
++{
++    lavf_priv_t *priv = demux->priv;
++    struct step_back_state *sb = &priv->sb;
++
++    struct demux_packet *dp = NULL;
++    if (!read_packet(demux, &dp)) {
++        if (demux_read_interrupted(demux))
++            return false;
++        // In a search, the target is in the last GOP of the file.
++        if (sb->mode == STEP_BACK_SEARCH) {
++            step_back_again(demux, MP_NOPTS_VALUE);
++            return true;
++        }
++        sb->target = MP_NOPTS_VALUE;
++        return sb->num_held > 0;
++    }
++    if (!dp)
++        return true;
++
++    struct sh_stream *sh = demux_get_stream(demux, dp->stream);
++    if (sh != sb->video) {
++        if (sh->dependent_track && sb->mode == STEP_BACK_SEARCH) {
++            talloc_free(dp);
++        } else {
++            MP_TARRAY_APPEND(priv, sb->held, sb->num_held, dp);
++        }
++        return true;
++    }
++
++    double dts = MP_PTS_OR_DEF(dp->dts, dp->pts);
++    bool known = dts != MP_NOPTS_VALUE;
++    // (Some program streams have no pts where it isn't the dts. It's later.)
++    double pts = dp->pts == MP_NOPTS_VALUE && known ? dts + 0.25 : dp->pts;
++
++    if (known) {
++        if (sb->first_ts == MP_NOPTS_VALUE) {
++            sb->first_ts = dts;
++            sb->first_pos = dp->pos;
++        }
++        sb->last_ts = dts;
++        sb->last_pos = dp->pos;
++    }
++
++    bool late;
++    if (sb->mode == STEP_BACK_DTS) {
++        late = dp->keyframe && known && pts > sb->target && dts > 0 &&
++               (!sb->tries || dts <= sb->max_key_dts);
++    } else {
++        // (What's at end_pos was already read by the last try.)
++        late = known && (dp->keyframe ? pts : dts) > sb->target;
++        late |= !dp->keyframe && sb->end_pos >= 0 && dp->pos >= sb->end_pos;
++    }
++    if (late) {
++        talloc_free(dp);
++        step_back_again(demux, dts);
++        return true;
++    }
++
++    if (!dp->keyframe && sb->mode == STEP_BACK_SEARCH) {
++        // Useless without the keyframe before it, and shown before the target.
++        talloc_free(dp);
++        return true;
++    }
++
++    // Found. Return what was held back, and go on.
++    MP_TARRAY_APPEND(priv, sb->held, sb->num_held, dp);
++    if (sb->tries)
++        priv->key_distance = MPMAX(priv->key_distance, sb->lead / 2);
++    sb->target = MP_NOPTS_VALUE;
++    return true;
++}
++
++static bool demux_lavf_read_packet(struct demuxer *demux,
++                                   struct demux_packet **mp_pkt)
++{
++    lavf_priv_t *priv = demux->priv;
++    struct step_back_state *sb = &priv->sb;
++
++    if (sb->target != MP_NOPTS_VALUE)
++        return step_back_packet(demux);
++
++    if (sb->num_held) {
++        *mp_pkt = sb->held[0];
++        MP_TARRAY_REMOVE_AT(sb->held, sb->num_held, 0);
++        return true;
++    }
++
++    return read_packet(demux, mp_pkt);
++}
++
+ static void demux_drop_buffers_lavf(demuxer_t *demuxer)
+ {
+     lavf_priv_t *priv = demuxer->priv;
++    step_back_reset(priv);
+     if (!priv->stream || priv->stream->seekable)
+         av_seek_frame(priv->avfc, -1, 0, 1);
+     demux_flush(demuxer);
+@@ -1960,8 +2263,7 @@ static void demux_seek_lavf(demuxer_t *demuxer, double seek_pts, int flags)
+     } else {
+         if (!(flags & SEEK_FORWARD))
+             seek_pts -= priv->seek_delay;
+-        seek_pts_av = MPCLAMP(seek_pts, INT64_MIN / AV_TIME_BASE,
+-                              INT64_MAX / AV_TIME_BASE) * AV_TIME_BASE;
++        seek_pts_av = seek_ts(seek_pts);
+     }
+ 
+     // Hack to make wav seeking "deterministic". Without this, features like
+@@ -1991,21 +2293,8 @@ static void demux_seek_lavf(demuxer_t *demuxer, double seek_pts, int flags)
+         }
+     }
+ 
+-    int r = av_seek_frame(priv->avfc, seek_stream, seek_pts_av, avsflags);
+-    if (r < 0 && (avsflags & AVSEEK_FLAG_BACKWARD)) {
+-        // When seeking before the beginning of the file, and seeking fails,
+-        // try again without the backwards flag to make it seek to the
+-        // beginning.
+-        avsflags &= ~AVSEEK_FLAG_BACKWARD;
+-        r = av_seek_frame(priv->avfc, seek_stream, seek_pts_av, avsflags);
+-    }
+-
+-    if (r < 0) {
+-        char buf[180];
+-        av_strerror(r, buf, sizeof(buf));
+-        MP_VERBOSE(demuxer, "Seek failed (%s)\n", buf);
+-    }
+-    reset_dovi_split_state(demuxer);
++    if (!step_back_start(demuxer, seek_pts, flags))
++        seek_lavf(demuxer, seek_stream, seek_pts_av, avsflags);
+ 
+     update_read_stats(demuxer);
+ }
+@@ -2040,6 +2329,7 @@ static void demux_close_lavf(demuxer_t *demuxer)
+             TA_FREEP(&info->dovi_split);
+         }
+         TA_FREEP(&priv->pending_pkt);
++        step_back_reset(priv);
+         if (priv->own_stream)
+             free_stream(priv->stream);
+         if (priv->av_opts)

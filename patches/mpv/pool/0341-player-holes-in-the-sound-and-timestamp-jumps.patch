@@ -1,0 +1,399 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:30:00 +0000
+Subject: [PATCH] player: holes in the sound, and timestamp jumps, keep the sync
+
+Nothing filled a hole in the sound: what follows it was played at once, 0.5 to
+5 s ahead of the picture, which then ran fast for seconds to catch up. From 5 s
+on the whole playback was reset, which also dropped a running exact seek (one
+to a place before the hole landed at the first keyframe after it, 3 to 10 s
+off) and the decoded video up to the next keyframe. The same at a jump of the
+file's timestamps (joined recordings, live TV).
+
+Decoded sound (PCM) is followed by as much silence as its timestamps say is
+missing, from 0.1 s on. Where the timestamps of the file can jump (TS), from
+5 s on the sound that's queued plays out until the video takes the same jump,
+and both go on from there without a reset. A single frame with a wrong
+timestamp is played where it is. Only a jump back of the sound alone still
+resets. Passthrough isn't touched, except that a jump met while seeking no
+longer ends the seek there either.
+Not fixed in mpv master (6a98198).
+
+A/V more than 100 ms apart after a hole of 0.5, 2, 4 s: for 1.8, 4.1, 7.2 s
+before, never after. Pictures lost at a joint of two recordings: 132 before
+(5 s GOP), none after. Seeks before a 7 s hole: 7 of 55 wrong, now none
+(test_audio_gap.sh).
+---
+ filters/f_decoder_wrapper.c |   1 +
+ filters/f_decoder_wrapper.h |   2 +-
+ player/audio.c              | 212 ++++++++++++++++++++++++++++++++++++++++++--
+ player/core.h               |  10 +++
+ player/video.c              |  12 ++-
+ 5 files changed, 230 insertions(+), 7 deletions(-)
+
+diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
+index 2b73253de..ba651e727 100644
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -605,6 +605,7 @@ bool mp_decoder_wrapper_get_pts_reset(struct mp_decoder_wrapper *d)
+     struct priv *p = d->f->priv;
+     mp_mutex_lock(&p->cache_lock);
+     bool res = p->pts_reset;
++    p->pts_reset = false;
+     mp_mutex_unlock(&p->cache_lock);
+     return res;
+ }
+diff --git a/filters/f_decoder_wrapper.h b/filters/f_decoder_wrapper.h
+index b39d3f5f2..34446b97c 100644
+--- a/filters/f_decoder_wrapper.h
++++ b/filters/f_decoder_wrapper.h
+@@ -59,7 +59,7 @@ void mp_decoder_wrapper_set_spdif_flag(struct mp_decoder_wrapper *d, bool spdif)
+ // Whether to decode only 1 frame and then stop, and cache the frame across resets.
+ void mp_decoder_wrapper_set_coverart_flag(struct mp_decoder_wrapper *d, bool c);
+ 
+-// True if a pts reset was observed (audio only, heuristic).
++// True if a pts reset was observed since the last call (audio only, heuristic).
+ bool mp_decoder_wrapper_get_pts_reset(struct mp_decoder_wrapper *d);
+ 
+ void mp_decoder_wrapper_set_play_dir(struct mp_decoder_wrapper *d, int dir);
+diff --git a/player/audio.c b/player/audio.c
+index 54bda2956..69c769aa5 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -219,6 +219,13 @@ static bool has_video_track(struct MPContext *mpctx)
+ static void ao_chain_reset_state(struct ao_chain *ao_c)
+ {
+     ao_c->last_out_pts = MP_NOPTS_VALUE;
++    TA_FREEP(&ao_c->gap_frame);
++    ao_c->gap_checked = false;
++    ao_c->gaps_unreliable = false;
++    ao_c->jump_pts = MP_NOPTS_VALUE;
++    ao_c->jump_filled = 0;
++    ao_c->jump_reset = false;
++    ao_c->jump_resync = false;
+     ao_c->out_eof = false;
+     ao_c->start_pts_known = false;
+     ao_c->start_pts = MP_NOPTS_VALUE;
+@@ -282,6 +289,7 @@ static void ao_chain_uninit(struct ao_chain *ao_c)
+ 
+     talloc_free(ao_c->filter->f);
+     talloc_free(ao_c->ao_filter);
++    talloc_free(ao_c->gap_frame);
+     talloc_free(ao_c);
+ }
+ 
+@@ -680,6 +688,169 @@ static void update_throttle(struct MPContext *mpctx)
+     }
+ }
+ 
++// --- audio gaps
++// Whether the sound follows the video and its holes can be filled. Bitstreams
++// (passthrough) are left alone.
++static bool can_handle_audio_gaps(struct MPContext *mpctx)
++{
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    struct vo_chain *vo_c = mpctx->vo_chain;
++    return ao_c && ao_c->filter->output_aformat &&
++           af_fmt_is_pcm(mp_aframe_get_format(ao_c->filter->output_aformat)) &&
++           vo_c && !vo_c->is_coverart && !vo_c->is_sparse &&
++           mpctx->video_status != STATUS_EOF && mpctx->play_dir > 0 &&
++           !mpctx->encode_lavc_ctx;
++}
++
++// Where libavformat's demuxers don't rule out that the timestamps of the whole
++// file jump (joined recordings, live TV), one this far is such a jump. The same
++// threshold as in handle_new_frame() and the decoder wrapper.
++#define PTS_JUMP 5.0
++
++// Whether the video has taken the same jump as the audio.
++static bool video_at_jump(struct MPContext *mpctx, double from, double to)
++{
++    for (int n = -1; n < mpctx->num_next_frames; n++) {
++        double pts = n < 0 ? mpctx->video_pts : mpctx->next_frames[n]->pts;
++        // (Over a hole in the sound only, it doesn't get ahead of the audio.)
++        if (pts != MP_NOPTS_VALUE && fabs(pts - to) < PTS_JUMP / 2 &&
++            (to > from ? pts > from + 0.5 : pts < from - 0.5))
++            return true;
++    }
++    return false;
++}
++
++// After the audio jumped: let the video continue from it once its own frames
++// are from after the jump. Return false if v_pts is still from before it.
++bool audio_resync_at_jump(struct MPContext *mpctx, double v_pts)
++{
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    double a_pts = written_audio_pts(mpctx);
++    if (v_pts == MP_NOPTS_VALUE || a_pts == MP_NOPTS_VALUE ||
++        fabs(a_pts - v_pts) >= PTS_JUMP / 2)
++        return false;
++    ao_c->jump_resync = false;
++    mpctx->delay = a_pts + mpctx->opts->audio_delay - v_pts;
++    return true;
++}
++
++static bool write_silence(struct ao_chain *ao_c, struct mp_aframe *format,
++                          double duration)
++{
++    struct MPContext *mpctx = ao_c->mpctx;
++
++    struct mp_aframe *af = mp_aframe_create();
++    mp_aframe_config_copy(af, format);
++    int samples = lrint(duration * mp_aframe_get_effective_rate(af));
++    if (samples < 1 || !mp_aframe_alloc_data(af, samples) ||
++        !mp_aframe_set_silence(af, 0, samples))
++    {
++        talloc_free(af);
++        return false;
++    }
++    mp_aframe_set_pts(af, ao_c->last_out_pts);
++
++    mpctx->shown_aframes += samples;
++    mpctx->delay += samples * mpctx->audio_speed / mp_aframe_get_rate(af);
++    ao_c->last_out_pts = mp_aframe_end_pts(af);
++    update_throttle(mpctx);
++    mp_pin_in_write(ao_c->queue_filter->pins[0], MAKE_FRAME(MP_FRAME_AUDIO, af));
++    return true;
++}
++
++// The audio timestamps jump from the end of the last frame to this one. If it's
++// a hole in the sound, put silence there, or the sound would be ahead of the
++// picture, which would have to run fast until it's caught up with. If the
++// timestamps of the whole file jump, the video follows as soon as it's there
++// too; until then the sound that's queued plays on.
++// Return true if af must wait (silence was possibly written).
++static bool handle_audio_gap(struct ao_chain *ao_c, struct mp_aframe *af)
++{
++    struct MPContext *mpctx = ao_c->mpctx;
++
++    double pts = mp_aframe_get_pts(af);
++    double last = ao_c->last_out_pts;
++    if (pts == MP_NOPTS_VALUE || last == MP_NOPTS_VALUE ||
++        !can_handle_audio_gaps(mpctx))
++        return false;
++
++    double gap = pts - last;
++    bool resets = mpctx->demuxer && mpctx->demuxer->ts_resets_possible;
++    bool jump = ao_c->jump_pts != MP_NOPTS_VALUE || fabs(gap) >= PTS_JUMP;
++
++    // (Less is a container's rounding, or too small to be heard or seen. The
++    // rest of a gap that's being filled counts, however small it is.)
++    if (!ao_c->gap_checked && fabs(gap) < 0.1)
++        return false;
++
++    // See whether the next frame's timestamp agrees first.
++    if (!ao_c->gap_checked)
++        return true;
++
++    if (!jump) {
++        // Filling gaps of timestamps that go back and forth would add up.
++        ao_c->gaps_unreliable |= gap <= -0.1;
++        if (ao_c->gaps_unreliable || gap < 0.001)
++            return false;
++    } else {
++        if (ao_c->jump_pts == MP_NOPTS_VALUE) {
++            MP_VERBOSE(mpctx, "audio timestamp jump: %f -> %f\n", last, pts);
++            ao_c->jump_pts = pts;
++            ao_c->jump_filled = 0;
++        }
++        if (fabs(gap) < 0.001 || (resets && video_at_jump(mpctx, last, pts))) {
++            MP_VERBOSE(mpctx, "audio continues at %f after %f s of silence\n",
++                       pts, ao_c->jump_filled);
++            ao_c->jump_resync = fabs(gap) >= PTS_JUMP / 2;
++            return false;
++        }
++        if (gap < 0 && (!resets || ao_c->jump_filled >= PTS_JUMP)) {
++            // It's the sound only, and it can't go back.
++            ao_c->jump_reset = true;
++            mp_wakeup_core(mpctx);
++            return true;
++        }
++        // The last of the sound that's queued is played first.
++        if (resets && mpctx->audio_status == STATUS_PLAYING &&
++            mp_async_queue_get_frames(ao_c->ao_queue) > 0)
++            return true;
++    }
++
++    double fill = gap > 0 ? MPMIN(gap, 0.05) : 0.05;
++    if (!write_silence(ao_c, af, fill))
++        return false;
++    ao_c->jump_filled += fill;
++    return true;
++}
++
++// Like mp_pin_out_read(), with the frame held back by handle_audio_gap() first.
++static struct mp_frame read_audio_frame(struct ao_chain *ao_c, struct mp_pin *pin)
++{
++    struct mp_aframe *af = ao_c->gap_frame;
++    if (!af)
++        return mp_pin_out_read(pin);
++
++    if (!ao_c->gap_checked) {
++        struct mp_frame next = mp_pin_out_read(pin);
++        if (!next.type)
++            return MP_NO_FRAME;
++        if (next.type == MP_FRAME_AUDIO) {
++            double pts = mp_aframe_get_pts(next.data);
++            double end = ao_c->last_out_pts + mp_aframe_duration(af);
++            // If the gap is gone again, only this frame's timestamp is wrong.
++            if (pts != MP_NOPTS_VALUE &&
++                fabs(pts - end) < fabs(pts - mp_aframe_end_pts(af)))
++                mp_aframe_set_pts(af, ao_c->last_out_pts);
++        }
++        mp_pin_out_unread(pin, next);
++        ao_c->gap_checked = true;
++    }
++
++    ao_c->gap_frame = NULL;
++    return MAKE_FRAME(MP_FRAME_AUDIO, af);
++}
++// --- end audio gaps
++
+ static void ao_process(struct mp_filter *f)
+ {
+     struct ao_chain *ao_c = f->priv;
+@@ -723,7 +894,7 @@ static void ao_process(struct mp_filter *f)
+     if (!mp_pin_can_transfer_data(ao_c->queue_filter->pins[0], f->ppins[0]))
+         return;
+ 
+-    struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
++    struct mp_frame frame = read_audio_frame(ao_c, f->ppins[0]);
+     if (frame.type == MP_FRAME_AUDIO) {
+         struct mp_aframe *af = frame.data;
+ 
+@@ -732,7 +903,12 @@ static void ao_process(struct mp_filter *f)
+             endpts *= mpctx->play_dir;
+             // Avoid decoding and discarding the entire rest of the file.
+             if (mp_aframe_get_pts(af) >= endpts) {
+-                mp_pin_out_unread(f->ppins[0], frame);
++                // (If it was held back, the pin has the next one already.)
++                if (ao_c->gap_checked) {
++                    ao_c->gap_frame = af;
++                } else {
++                    mp_pin_out_unread(f->ppins[0], frame);
++                }
+                 if (!ao_c->out_eof) {
+                     ao_c->out_eof = true;
+                     mp_pin_in_write(ao_c->queue_filter->pins[0], MP_EOF_FRAME);
+@@ -740,6 +916,15 @@ static void ao_process(struct mp_filter *f)
+                 return;
+             }
+         }
++        if (handle_audio_gap(ao_c, af)) {
++            ao_c->gap_frame = af;
++            // (Nothing else requests the frame that's looked at.)
++            if (!ao_c->gap_checked)
++                mp_pin_out_request_data_next(f->ppins[0]);
++            return;
++        }
++        ao_c->gap_checked = false;
++        ao_c->jump_pts = MP_NOPTS_VALUE;
+         double startpts = mpctx->audio_status == STATUS_SYNCING ?
+                                             ao_c->start_pts : MP_NOPTS_VALUE;
+         mp_aframe_clip_timestamps(af, startpts, endpts);
+@@ -758,6 +943,10 @@ static void ao_process(struct mp_filter *f)
+         ao_c->last_out_pts = mp_aframe_end_pts(af);
+         update_throttle(mpctx);
+ 
++        // (The frame that's next for display may be from after the jump.)
++        if (ao_c->jump_resync && mpctx->num_next_frames)
++            audio_resync_at_jump(mpctx, mpctx->next_frames[0]->pts);
++
+         // Gapless case: the AO is still playing from previous file. It makes
+         // no sense to wait, and in fact the "full queue" event we're waiting
+         // for may never happen, so start immediately.
+@@ -929,14 +1118,27 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+             return;
+     }
+ 
+-    if (mpctx->vo_chain && ao_c->track && ao_c->track->dec &&
+-        mp_decoder_wrapper_get_pts_reset(ao_c->track->dec))
+-    {
++    // Audio decoded for an exact seek is cut at its target, and what's not yet
++    // played of it starts late if need be. PCM goes on in handle_audio_gap().
++    // (The flag is reset by reading it, whoever takes care of the jump.)
++    bool pts_reset = mpctx->vo_chain && ao_c->track && ao_c->track->dec &&
++                     mp_decoder_wrapper_get_pts_reset(ao_c->track->dec) &&
++                     !mpctx->hrseek_active && !can_handle_audio_gaps(mpctx);
++
++    if (pts_reset || ao_c->jump_reset) {
+         MP_WARN(mpctx, "Reset playback due to audio timestamp reset.\n");
+         reset_playback_state(mpctx);
+         mp_wakeup_core(mpctx);
+     }
+ 
++    // Look again whether the video is at the jump, or the queue has run dry.
++    if (ao_c->jump_pts != MP_NOPTS_VALUE && mpctx->audio_status == STATUS_PLAYING &&
++        !get_internal_paused(mpctx))
++    {
++        mp_filter_wakeup(ao_c->ao_filter);
++        mp_set_timeout(mpctx, 0.01);
++    }
++
+     if (mpctx->audio_status == STATUS_SYNCING) {
+         double pts;
+         bool ok = get_sync_pts(mpctx, &pts);
+diff --git a/player/core.h b/player/core.h
+index cb95b79c1..a52a72aa2 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -203,6 +203,15 @@ struct ao_chain {
+     bool out_eof;
+     double last_out_pts;
+ 
++    // See handle_audio_gap().
++    struct mp_aframe *gap_frame; // the first one after a gap, held back
++    bool gap_checked;           // the frame after that one was looked at
++    bool gaps_unreliable;       // timestamps went back, so don't fill gaps
++    double jump_pts;            // pts of gap_frame if it's a jump, or NOPTS
++    double jump_filled;         // silence played instead so far
++    bool jump_reset;            // the jump needs a reset of the playback
++    bool jump_resync;           // the audio has jumped, the video not yet
++
+     double start_pts;
+     bool start_pts_known;
+ 
+@@ -514,6 +523,7 @@ struct mp_abort_entry {
+ 
+ // audio.c
+ void reset_audio_state(struct MPContext *mpctx);
++bool audio_resync_at_jump(struct MPContext *mpctx, double v_pts);
+ void reinit_audio_chain(struct MPContext *mpctx);
+ int init_audio_decoder(struct MPContext *mpctx, struct track *track);
+ void uninit_audio_decoder(struct MPContext *mpctx);
+diff --git a/player/video.c b/player/video.c
+index 6e1f496ba..26fead6fe 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -439,6 +439,10 @@ static void handle_new_frame(struct MPContext *mpctx)
+             MP_WARN(mpctx, "Invalid video timestamp: %f -> %f\n",
+                     mpctx->video_pts, pts);
+             frame_time = 0;
++            // The audio jumps too: the frame before is shown as long as any.
++            if (mpctx->ao_chain && mpctx->ao_chain->jump_resync &&
++                mpctx->past_frames[0].approx_duration > 0)
++                frame_time = mpctx->past_frames[0].approx_duration;
+         } else {
+             // The timestamps of the file are rounded, and frames of one rate
+             // come 42, 42 and 41 ms apart. The frame is paced by the time of
+@@ -457,7 +461,10 @@ static void handle_new_frame(struct MPContext *mpctx)
+     mpctx->time_frame += frame_time / mpctx->video_speed;
+     if (mpctx->ao_chain)
+         mpctx->delay -= frame_time;
+-    if (mpctx->video_status >= STATUS_PLAYING)
++    if (mpctx->ao_chain && mpctx->ao_chain->jump_resync) {
++        // (Frames from before the jump have no audio to compare to anymore.)
++        audio_resync_at_jump(mpctx, pts);
++    } else if (mpctx->video_status >= STATUS_PLAYING)
+         adjust_sync(mpctx, mpctx->next_pts_unrounded, frame_time);
+     MP_TRACE(mpctx, "frametime=%5.3f\n", frame_time);
+ }
+@@ -730,6 +737,9 @@ static void update_av_diff(struct MPContext *mpctx, double offset)
+     if (mpctx->vo_chain && mpctx->vo_chain->is_sparse)
+         return;
+ 
++    if (mpctx->ao_chain && mpctx->ao_chain->jump_resync)
++        return;
++
+     double a_pos = playing_audio_pts(mpctx);
+     if (a_pos != MP_NOPTS_VALUE && mpctx->video_pts != MP_NOPTS_VALUE) {
+         mpctx->last_av_difference = a_pos - mpctx->video_pts_unrounded

@@ -52,3 +52,6 @@
 0307-dovi-rpudec-strip-zero-padding.patch
 # Retries at an even pace, for mpv 0333. Off by default.
 0308-http-retry-at-an-even-pace.patch
+# HLS segments are asked for again after a pause, for mpv 0342 (test
+# test_hls_retry.sh). Off by default.
+0310-hls-pause-before-a-segment-is-asked-for-again.patch

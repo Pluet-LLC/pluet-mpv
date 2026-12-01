@@ -1,0 +1,108 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:30:00 +0000
+Subject: [PATCH] vd_lavc: no leading pictures of an H.264 open GOP for VideoToolbox
+
+After a seek the pictures of an open GOP that are shown before its keyframe
+reference pictures that weren't decoded. VideoToolbox fails on them, and then
+on everything up to the next keyframe, where the same happens again: the
+picture stood still, came seconds late, or the film went on in software. Don't
+send them: they come before the target of an exact seek (since 0339 and 0340
+they always do), and the same after a burst of decode errors, so that 0025's
+recovery ends at the first keyframe. FFmpeg drops such pictures of HEVC and
+MPEG-2 itself. FFmpeg 9.0.2 with -hwaccel videotoolbox fails the same way;
+nothing in its master or mpv's.
+
+12 starts, 12 cached and 12 uncached seeks on each of 8 open GOP files: up to 9
+of 12 left hardware and up to 9 of 12 pictures were wrong before (x264 with
+several references), none after (test_exact_seek.sh).
+---
+ video/decode/vd_lavc.c | 48 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+index 0f8e6086d..f69e29f9d 100644
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -241,6 +241,8 @@ typedef struct lavc_ctx {
+     bool force_eof;
+     bool eof_sent; // the decoder was sent the end of the stream (since reset)
+     int wait_for_keyframe; // max number of frames to wait for keyframe after reset
++    bool skip_leading;     // drop the leading pictures of the next/last keyframe
++    double leading_pts;    // pts of that keyframe, NOPTS if it's yet to come
+ 
+     bool intra_only;
+     int framedrop_flags;
+@@ -718,6 +720,45 @@ static void force_fallback(struct mp_filter *vd)
+     init_avctx(vd);
+ }
+ 
++// The pictures an open GOP starts with that are shown before its keyframe
++// ("leading" B-frames) reference pictures of the GOP before. Without those
++// (after a seek, or if they failed to decode) VideoToolbox fails on them, and
++// then on every picture up to the next keyframe, where the same happens again.
++// FFmpeg drops such pictures of HEVC and MPEG-2, but not of H.264. Nothing is
++// lost: an exact seek has its target after the keyframe, and otherwise they
++// would be garbage.
++static void start_skip_leading(vd_ffmpeg_ctx *ctx)
++{
++    ctx->skip_leading = ctx->use_hwdec && ctx->codec &&
++                        ctx->hwdec.lavc_device == AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
++    ctx->leading_pts = MP_NOPTS_VALUE;
++}
++
++static bool is_skipped_leading(vd_ffmpeg_ctx *ctx, struct demux_packet *pkt)
++{
++    if (ctx->avctx->codec_id != AV_CODEC_ID_H264 || pkt->pts == MP_NOPTS_VALUE)
++        return false;
++
++    bool known = ctx->skip_leading && ctx->leading_pts != MP_NOPTS_VALUE;
++
++    if (pkt->keyframe) {
++        // (The keyframe's second field can be a keyframe packet of its own.)
++        if (known && fabs(pkt->pts - ctx->leading_pts) < 0.05)
++            return false;
++        if (ctx->hwdec_fail_count > 0) {
++            start_skip_leading(ctx); // a decode error burst ends here
++        } else if (known) {
++            ctx->skip_leading = false;
++        }
++        ctx->leading_pts = pkt->pts;
++        return false;
++    }
++
++    // (A jump of the timestamps is not a leading picture.)
++    return known && pkt->pts < ctx->leading_pts &&
++           pkt->pts > ctx->leading_pts - 2;
++}
++
+ static void reinit(struct mp_filter *vd)
+ {
+     vd_ffmpeg_ctx *ctx = vd->priv;
+@@ -748,6 +789,7 @@ static void reinit(struct mp_filter *vd)
+     // valid and to avoid decoding errors that could cause hwdec to fail and
+     // fall back immediately after a reinit.
+     ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
++    start_skip_leading(ctx);
+ }
+ 
+ static void init_avctx(struct mp_filter *vd)
+@@ -949,6 +991,7 @@ static void reset_avctx(struct mp_filter *vd)
+     // Wait for the first keyframe after reset to ensure the decoder state is
+     // valid. Seeking should already jump to a keyframe, so this is safe.
+     ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
++    start_skip_leading(ctx);
+ }
+ 
+ static void flush_all(struct mp_filter *vd)
+@@ -1305,6 +1348,11 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+         ctx->wait_for_keyframe = 0;
+     }
+ 
++    if (pkt && is_skipped_leading(ctx, pkt)) {
++        MP_DBG(vd, "Dropping a leading picture of the first keyframe.\n");
++        return 0;
++    }
++
+     if (avctx->skip_frame == AVDISCARD_ALL)
+         return 0;
+ 
