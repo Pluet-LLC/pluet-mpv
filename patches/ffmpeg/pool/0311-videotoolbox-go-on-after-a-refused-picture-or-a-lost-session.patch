@@ -25,94 +25,1129 @@ was. So is anything that does not work out.
 
 (test_hevc_skip_picture.sh, test_vt_recover.sh)
 ---
- libavcodec/videotoolbox.c | 31 +++++++++++++++++--------------
- libavcodec/vt_internal.h  |  3 ++-
- 2 files changed, 19 insertions(+), 15 deletions(-)
+ libavcodec/h264dec.c           |   1 +
+ libavcodec/h264dec.h           |   4 +
+ libavcodec/hevc/hevcdec.c      |   1 +
+ libavcodec/hevc/hevcdec.h      |   4 +
+ libavcodec/hevc_skip_picture.h | 462 +++++++++++++++++++++++++++++++++++++++++
+ libavcodec/videotoolbox.c      | 451 ++++++++++++++++++++++++++++++++++++++--
+ libavcodec/vt_internal.h       |  28 +++
+ 7 files changed, 929 insertions(+), 22 deletions(-)
 
+diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
+index b1cf0f8..e69c885 100644
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -494,6 +494,7 @@ static void h264_decode_flush(AVCodecContext *avctx)
+ 
+     ff_h264_free_tables(h);
+     h->context_initialized = 0;
++    h->nb_flushes++;
+ 
+     if (FF_HW_HAS_CB(avctx, flush))
+         FF_HW_SIMPLE_CALL(avctx, flush);
+diff --git a/libavcodec/h264dec.h b/libavcodec/h264dec.h
+index 1df9901..e888d64 100644
+--- a/libavcodec/h264dec.h
++++ b/libavcodec/h264dec.h
+@@ -580,6 +580,10 @@ typedef struct H264Context {
+     int non_gray;                       ///< Did we encounter a intra frame after a gray gap frame
+     int noref_gray;
+     int skip_gray;
++
++    // Calls of flush(): a hwaccel without one of its own (it is not called
++    // with frame threads) tells a seek by it.
++    unsigned nb_flushes;
+ } H264Context;
+ 
+ extern const uint16_t ff_h264_mb_sizes[4];
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index 128ef03..1f1cd45 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -4212,6 +4212,7 @@ static void hevc_decode_flush(AVCodecContext *avctx)
+     ff_dovi_ctx_flush(&s->dovi_ctx);
+     av_buffer_unref(&s->rpu_buf);
+     s->eos = 1;
++    s->nb_flushes++;
+ 
+     if (FF_HW_HAS_CB(avctx, flush))
+         FF_HW_SIMPLE_CALL(avctx, flush);
+diff --git a/libavcodec/hevc/hevcdec.h b/libavcodec/hevc/hevcdec.h
+index 6a327d7..cd18f66 100644
+--- a/libavcodec/hevc/hevcdec.h
++++ b/libavcodec/hevc/hevcdec.h
+@@ -588,6 +588,10 @@ typedef struct HEVCContext {
+ 
+     AVBufferRef *rpu_buf;       ///< 0 or 1 Dolby Vision RPUs.
+     DOVIContext dovi_ctx;       ///< Dolby Vision decoding context
++
++    // Calls of flush(): a hwaccel without one of its own (it is not called
++    // with frame threads) tells a seek by it.
++    unsigned nb_flushes;
+ } HEVCContext;
+ 
+ /**
+diff --git a/libavcodec/hevc_skip_picture.h b/libavcodec/hevc_skip_picture.h
+new file mode 100644
+index 0000000..1890ecb
+--- /dev/null
++++ b/libavcodec/hevc_skip_picture.h
+@@ -0,0 +1,462 @@
++/*
++ * An HEVC picture that repeats a reference picture
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef AVCODEC_HEVC_SKIP_PICTURE_H
++#define AVCODEC_HEVC_SKIP_PICTURE_H
++
++// One P slice of skipped coding units with a zero motion vector: the decoded
++// picture is an exact copy of one reference picture. A decoder that refused a
++// damaged picture takes it in the damaged picture's place, and has something
++// to decode the pictures that refer to it from.
++//
++// Self-contained, so that a test can compile it (test_hevc_skip_picture.sh).
++
++#include <stdint.h>
++#include <string.h>
++
++#define HEVC_SKIP_MAX_REFS 16
++
++typedef struct HEVCSkipPicture {
++    // Of the NAL unit, the SPS and the PPS
++    int nal_unit_type, temporal_id;
++    int width, height, log2_ctb, log2_min_cb;
++    int chroma_format_idc, separate_colour_plane, sao;
++    int log2_max_poc_lsb, nb_st_rps;
++    int long_term_ref_pics, num_long_term_sps, temporal_mvp;
++    int pps_id, num_extra_bits, output_flag_present, cabac_init_present;
++    int weighted_pred, slice_chroma_qp_offsets, chroma_qp_offset_list;
++    int deblocking_control, deblocking_override, disable_dbf;
++    int loop_filter_across_slices, slice_header_extension;
++    int transquant_bypass, wpp, init_qp;
++    // Tiles: the first CTB of each column and row, and the picture's end
++    int nb_columns, nb_rows;
++    const unsigned *col_bd, *row_bd;
++
++    // The picture: its POC, and the reference pictures as POC differences,
++    // negative ones first, each by distance. The one at ref_used is repeated,
++    // the others are kept for later pictures.
++    int poc;
++    int nb_refs, ref_used;
++    int delta_poc[HEVC_SKIP_MAX_REFS];
++} HEVCSkipPicture;
++
++typedef struct HEVCSkipWriter {
++    uint8_t *buf;
++    int size, pos, overflow;
++    int bits, nb_bits; // of the byte being written
++    int zeros;         // zero bytes before it
++    // Arithmetic coder (H.265 9.3.4.x)
++    unsigned low, range, outstanding;
++    int first;
++} HEVCSkipWriter;
++
++static inline void hevc_skip_put_byte(HEVCSkipWriter *w, int b)
++{
++    int escape = w->zeros >= 2 && b <= 3;
++
++    if (w->pos + 1 + escape > w->size) {
++        w->overflow = 1;
++        return;
++    }
++    if (escape) {
++        w->buf[w->pos++] = 3; // emulation prevention
++        w->zeros = 0;
++    }
++    w->buf[w->pos++] = b;
++    w->zeros = b ? 0 : w->zeros + 1;
++}
++
++static inline void hevc_skip_put_bit(HEVCSkipWriter *w, int bit)
++{
++    w->bits = w->bits << 1 | bit;
++    if (++w->nb_bits == 8) {
++        hevc_skip_put_byte(w, w->bits & 0xff);
++        w->bits = w->nb_bits = 0;
++    }
++}
++
++static inline void hevc_skip_put_bits(HEVCSkipWriter *w, int n, unsigned v)
++{
++    while (n-- > 0)
++        hevc_skip_put_bit(w, v >> n & 1);
++}
++
++static inline void hevc_skip_put_ue(HEVCSkipWriter *w, unsigned v)
++{
++    int n = 0;
++
++    while ((v + 1) >> (n + 1))
++        n++;
++    hevc_skip_put_bits(w, n, 0);
++    hevc_skip_put_bits(w, n + 1, v + 1);
++}
++
++static inline void hevc_skip_align(HEVCSkipWriter *w)
++{
++    while (w->nb_bits)
++        hevc_skip_put_bit(w, 0);
++}
++
++static const uint8_t hevc_skip_range_lps[64][4] = {
++    { 128, 176, 208, 240 }, { 128, 167, 197, 227 }, { 128, 158, 187, 216 }, { 123, 150, 178, 205 },
++    { 116, 142, 169, 195 }, { 111, 135, 160, 185 }, { 105, 128, 152, 175 }, { 100, 122, 144, 166 },
++    {  95, 116, 137, 158 }, {  90, 110, 130, 150 }, {  85, 104, 123, 142 }, {  81,  99, 117, 135 },
++    {  77,  94, 111, 128 }, {  73,  89, 105, 122 }, {  69,  85, 100, 116 }, {  66,  80,  95, 110 },
++    {  62,  76,  90, 104 }, {  59,  72,  86,  99 }, {  56,  69,  81,  94 }, {  53,  65,  77,  89 },
++    {  51,  62,  73,  85 }, {  48,  59,  69,  80 }, {  46,  56,  66,  76 }, {  43,  53,  63,  72 },
++    {  41,  50,  59,  69 }, {  39,  48,  56,  65 }, {  37,  45,  54,  62 }, {  35,  43,  51,  59 },
++    {  33,  41,  48,  56 }, {  32,  39,  46,  53 }, {  30,  37,  43,  50 }, {  29,  35,  41,  48 },
++    {  27,  33,  39,  45 }, {  26,  31,  37,  43 }, {  24,  30,  35,  41 }, {  23,  28,  33,  39 },
++    {  22,  27,  32,  37 }, {  21,  26,  30,  35 }, {  20,  24,  29,  33 }, {  19,  23,  27,  31 },
++    {  18,  22,  26,  30 }, {  17,  21,  25,  28 }, {  16,  20,  23,  27 }, {  15,  19,  22,  25 },
++    {  14,  18,  21,  24 }, {  14,  17,  20,  23 }, {  13,  16,  19,  22 }, {  12,  15,  18,  21 },
++    {  12,  14,  17,  20 }, {  11,  14,  16,  19 }, {  11,  13,  15,  18 }, {  10,  12,  15,  17 },
++    {  10,  12,  14,  16 }, {   9,  11,  13,  15 }, {   9,  11,  12,  14 }, {   8,  10,  12,  14 },
++    {   8,   9,  11,  13 }, {   7,   9,  11,  12 }, {   7,   9,  10,  12 }, {   7,   8,  10,  11 },
++    {   6,   8,   9,  11 }, {   6,   7,   9,  10 }, {   6,   7,   8,   9 }, {   2,   2,   2,   2 },
++};
++
++static const uint8_t hevc_skip_next_lps[64] = {
++     0,  0,  1,  2,  2,  4,  4,  5,  6,  7,  8,  9,  9, 11, 11, 12,
++    13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23, 24,
++    24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33,
++    33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
++};
++
++enum {
++    HEVC_SKIP_CTX_BYPASS,       // cu_transquant_bypass_flag
++    HEVC_SKIP_CTX_SKIP,         // cu_skip_flag, 3
++    HEVC_SKIP_CTX_SPLIT = 4,    // split_cu_flag, 3
++    HEVC_SKIP_NB_CTX = 7,
++};
++
++typedef struct HEVCSkipContexts {
++    uint8_t state[HEVC_SKIP_NB_CTX], mps[HEVC_SKIP_NB_CTX];
++} HEVCSkipContexts;
++
++static inline void hevc_skip_init_contexts(HEVCSkipContexts *c, int qp)
++{
++    // The init values of P slices (initType 1)
++    static const uint8_t init[HEVC_SKIP_NB_CTX] = { 154, 197, 185, 201, 107, 139, 126 };
++
++    qp = qp < 0 ? 0 : qp > 51 ? 51 : qp;
++    for (int i = 0; i < HEVC_SKIP_NB_CTX; i++) {
++        int slope  = (init[i] >> 4) * 5 - 45;
++        int offset = ((init[i] & 15) << 3) - 16;
++        int pre    = ((slope * qp) >> 4) + offset;
++
++        pre = pre < 1 ? 1 : pre > 126 ? 126 : pre;
++        c->mps[i]   = pre > 63;
++        c->state[i] = pre > 63 ? pre - 64 : 63 - pre;
++    }
++}
++
++static inline void hevc_skip_cabac_start(HEVCSkipWriter *w)
++{
++    w->low         = 0;
++    w->range       = 510;
++    w->outstanding = 0;
++    w->first       = 1;
++}
++
++static inline void hevc_skip_cabac_put(HEVCSkipWriter *w, int bit)
++{
++    if (w->first)
++        w->first = 0;
++    else
++        hevc_skip_put_bit(w, bit);
++    for (; w->outstanding; w->outstanding--)
++        hevc_skip_put_bit(w, !bit);
++}
++
++static inline void hevc_skip_cabac_renorm(HEVCSkipWriter *w)
++{
++    while (w->range < 256) {
++        if (w->low < 256) {
++            hevc_skip_cabac_put(w, 0);
++        } else if (w->low >= 512) {
++            w->low -= 512;
++            hevc_skip_cabac_put(w, 1);
++        } else {
++            w->low -= 256;
++            w->outstanding++;
++        }
++        w->range <<= 1;
++        w->low   <<= 1;
++    }
++}
++
++static inline void hevc_skip_bin(HEVCSkipWriter *w, HEVCSkipContexts *c, int ctx, int bin)
++{
++    int state = c->state[ctx];
++    unsigned lps = hevc_skip_range_lps[state][w->range >> 6 & 3];
++
++    w->range -= lps;
++    if (bin != c->mps[ctx]) {
++        w->low  += w->range;
++        w->range = lps;
++        if (!state)
++            c->mps[ctx] = !c->mps[ctx];
++        c->state[ctx] = hevc_skip_next_lps[state];
++    } else if (state < 62) {
++        c->state[ctx]++;
++    }
++    hevc_skip_cabac_renorm(w);
++}
++
++// end_of_slice_segment_flag, end_of_subset_one_bit. The last bit written when
++// it is 1 is the stop bit of what follows, up to the byte's end.
++static inline void hevc_skip_terminate(HEVCSkipWriter *w, int bin)
++{
++    w->range -= 2;
++    if (bin) {
++        w->low  += w->range;
++        w->range = 2;
++        hevc_skip_cabac_renorm(w);
++        hevc_skip_cabac_put(w, w->low >> 9 & 1);
++        hevc_skip_put_bits(w, 2, (w->low >> 7 & 3) | 1);
++        hevc_skip_align(w);
++    } else {
++        hevc_skip_cabac_renorm(w);
++    }
++}
++
++// The depth of the coding unit that covers a sample: coding units are as
++// large as the picture's right and bottom edge let them be.
++static inline int hevc_skip_depth(const HEVCSkipPicture *p, int x, int y)
++{
++    int log2 = p->log2_ctb;
++
++    while (log2 > p->log2_min_cb &&
++           ((x >> log2 << log2) + (1 << log2) > p->width ||
++            (y >> log2 << log2) + (1 << log2) > p->height))
++        log2--;
++    return p->log2_ctb - log2;
++}
++
++static inline void hevc_skip_quadtree(HEVCSkipWriter *w, HEVCSkipContexts *c,
++                                      const HEVCSkipPicture *p, int x, int y,
++                                      int log2, int tile_x, int tile_y)
++{
++    int size = 1 << log2, fits = x + size <= p->width && y + size <= p->height;
++    int depth = p->log2_ctb - log2;
++    // Both are in this slice, which is the whole picture, if in this tile.
++    int left = x > tile_x, up = y > tile_y;
++
++    if (fits && log2 > p->log2_min_cb) {
++        int inc = (left && hevc_skip_depth(p, x - 1, y) > depth) +
++                  (up   && hevc_skip_depth(p, x, y - 1) > depth);
++
++        hevc_skip_bin(w, c, HEVC_SKIP_CTX_SPLIT + inc, 0);
++    } else if (!fits && log2 > p->log2_min_cb) {
++        size >>= 1;
++        for (int i = 0; i < 4; i++) {
++            int sx = x + (i & 1) * size, sy = y + (i >> 1) * size;
++
++            if (sx < p->width && sy < p->height)
++                hevc_skip_quadtree(w, c, p, sx, sy, log2 - 1, tile_x, tile_y);
++        }
++        return;
++    }
++    if (p->transquant_bypass)
++        hevc_skip_bin(w, c, HEVC_SKIP_CTX_BYPASS, 0);
++    // (Every coding unit is skipped, and there is one merge candidate.)
++    hevc_skip_bin(w, c, HEVC_SKIP_CTX_SKIP + left + up, 1);
++}
++
++// The slice's data. With sizes, the size of each substream goes there.
++static inline void hevc_skip_slice_data(HEVCSkipWriter *w, const HEVCSkipPicture *p,
++                                        unsigned *sizes, int max_sizes, int *nb_sizes)
++{
++    HEVCSkipContexts c, sync;
++    int ctbs_w = (p->width  + (1 << p->log2_ctb) - 1) >> p->log2_ctb;
++    int ctbs_h = (p->height + (1 << p->log2_ctb) - 1) >> p->log2_ctb;
++    int start = w->pos;
++
++    *nb_sizes = 0;
++    for (int ty = 0; ty < p->nb_rows; ty++) {
++        for (int tx = 0; tx < p->nb_columns; tx++) {
++            int x0 = p->col_bd[tx], x1 = p->col_bd[tx + 1];
++            int y0 = p->row_bd[ty], y1 = p->row_bd[ty + 1];
++
++            hevc_skip_init_contexts(&c, p->init_qp);
++            hevc_skip_cabac_start(w);
++            for (int y = y0; y < y1; y++) {
++                if (p->wpp && y > y0) {
++                    // From the second CTB of the row above, if there is one
++                    if (x1 - x0 > 1)
++                        c = sync;
++                    else
++                        hevc_skip_init_contexts(&c, p->init_qp);
++                    hevc_skip_cabac_start(w);
++                }
++                for (int x = x0; x < x1; x++) {
++                    int last = x == x1 - 1 && (p->wpp || y == y1 - 1);
++
++                    hevc_skip_quadtree(w, &c, p, x << p->log2_ctb, y << p->log2_ctb,
++                                       p->log2_ctb, x0 << p->log2_ctb, y0 << p->log2_ctb);
++                    if (x == x0 + 1)
++                        sync = c;
++                    if (x == ctbs_w - 1 && y == ctbs_h - 1) {
++                        hevc_skip_terminate(w, 1);
++                        return;
++                    }
++                    hevc_skip_terminate(w, 0);
++                    if (last) {
++                        hevc_skip_terminate(w, 1);
++                        if (*nb_sizes < max_sizes)
++                            sizes[*nb_sizes] = w->pos - start;
++                        ++*nb_sizes;
++                        start = w->pos;
++                    }
++                }
++            }
++        }
++    }
++}
++
++static inline void hevc_skip_slice_header(HEVCSkipWriter *w, const HEVCSkipPicture *p,
++                                          const unsigned *sizes, int nb_sizes)
++{
++    int negative = 0, prev;
++
++    hevc_skip_put_bit(w, 1);                        // first_slice_segment_in_pic_flag
++    hevc_skip_put_ue(w, p->pps_id);
++    hevc_skip_put_bits(w, p->num_extra_bits, 0);
++    hevc_skip_put_ue(w, 1);                         // slice_type: P
++    if (p->output_flag_present)
++        hevc_skip_put_bit(w, 1);
++    if (p->separate_colour_plane)
++        hevc_skip_put_bits(w, 2, 0);
++    hevc_skip_put_bits(w, p->log2_max_poc_lsb, p->poc & ((1u << p->log2_max_poc_lsb) - 1));
++    hevc_skip_put_bit(w, 0);                        // short_term_ref_pic_set_sps_flag
++    if (p->nb_st_rps)
++        hevc_skip_put_bit(w, 0);                    // inter_ref_pic_set_prediction_flag
++    while (negative < p->nb_refs && p->delta_poc[negative] < 0)
++        negative++;
++    hevc_skip_put_ue(w, negative);
++    hevc_skip_put_ue(w, p->nb_refs - negative);
++    prev = 0;
++    for (int i = 0; i < negative; i++) {
++        hevc_skip_put_ue(w, prev - p->delta_poc[i] - 1);
++        hevc_skip_put_bit(w, i == p->ref_used);
++        prev = p->delta_poc[i];
++    }
++    prev = 0;
++    for (int i = negative; i < p->nb_refs; i++) {
++        hevc_skip_put_ue(w, p->delta_poc[i] - prev - 1);
++        hevc_skip_put_bit(w, i == p->ref_used);
++        prev = p->delta_poc[i];
++    }
++    if (p->long_term_ref_pics) {
++        if (p->num_long_term_sps)
++            hevc_skip_put_ue(w, 0);
++        hevc_skip_put_ue(w, 0);
++    }
++    if (p->temporal_mvp)
++        hevc_skip_put_bit(w, 0);
++    if (p->sao) {
++        hevc_skip_put_bit(w, 0);
++        if (p->chroma_format_idc && !p->separate_colour_plane)
++            hevc_skip_put_bit(w, 0);
++    }
++    hevc_skip_put_bit(w, 1);                        // num_ref_idx_active_override_flag
++    hevc_skip_put_ue(w, 0);                         // one reference picture
++    if (p->cabac_init_present)
++        hevc_skip_put_bit(w, 0);
++    if (p->weighted_pred) {
++        hevc_skip_put_ue(w, 0);                     // luma_log2_weight_denom
++        if (p->chroma_format_idc && !p->separate_colour_plane)
++            hevc_skip_put_ue(w, 0);                 // delta_chroma_log2_weight_denom
++        hevc_skip_put_bit(w, 0);                    // luma_weight_l0_flag
++        if (p->chroma_format_idc && !p->separate_colour_plane)
++            hevc_skip_put_bit(w, 0);                // chroma_weight_l0_flag
++    }
++    hevc_skip_put_ue(w, 4);                         // five_minus_max_num_merge_cand
++    hevc_skip_put_ue(w, 0);                         // slice_qp_delta
++    if (p->slice_chroma_qp_offsets) {
++        hevc_skip_put_ue(w, 0);
++        hevc_skip_put_ue(w, 0);
++    }
++    if (p->chroma_qp_offset_list)
++        hevc_skip_put_bit(w, 0);
++    if (p->deblocking_control && p->deblocking_override)
++        hevc_skip_put_bit(w, 0);
++    if (p->loop_filter_across_slices && !(p->deblocking_control && p->disable_dbf))
++        hevc_skip_put_bit(w, 1);
++    if (p->wpp || p->nb_columns > 1 || p->nb_rows > 1) {
++        hevc_skip_put_ue(w, nb_sizes);
++        if (nb_sizes) {
++            unsigned max = 0;
++            int len = 1;
++
++            for (int i = 0; i < nb_sizes; i++)
++                max = sizes[i] - 1 > max ? sizes[i] - 1 : max;
++            while (max >> len)
++                len++;
++            hevc_skip_put_ue(w, len - 1);
++            for (int i = 0; i < nb_sizes; i++)
++                hevc_skip_put_bits(w, len, sizes[i] - 1);
++        }
++    }
++    if (p->slice_header_extension)
++        hevc_skip_put_ue(w, 0);
++    hevc_skip_put_bit(w, 1);                        // byte_alignment()
++    hevc_skip_align(w);
++}
++
++// Write the NAL unit (with its header and emulation prevention, without a
++// start code or length) to buf. Returns its size, or -1.
++static inline int hevc_skip_picture(const HEVCSkipPicture *p, uint8_t *buf, int size)
++{
++    HEVCSkipWriter w = { .buf = buf, .size = size };
++    unsigned sizes[2048];
++    int nb_sizes, nal = p->nal_unit_type;
++
++    if (p->nb_refs < 1 || p->nb_refs > HEVC_SKIP_MAX_REFS || size < 2 ||
++        p->ref_used < 0 || p->ref_used >= p->nb_refs)
++        return -1;
++    for (int i = 0; i < p->nb_refs; i++) {
++        int d = p->delta_poc[i], before = i ? p->delta_poc[i - 1] : 0;
++
++        // (Positive ones after the negative ones start anew.)
++        if (!d || (d < 0 && before > 0) || (d < 0 ? d >= before : before > 0 && d <= before))
++            return -1;
++    }
++
++    // The header, which says the sizes of the substreams, is written behind
++    // the first attempt at them: no more than a few bytes a substream.
++    hevc_skip_slice_data(&w, p, sizes, 2048, &nb_sizes);
++    if (w.overflow || nb_sizes > 2048)
++        return -1;
++
++    w = (HEVCSkipWriter){ .buf = buf, .size = size };
++    hevc_skip_put_byte(&w, nal << 1);
++    hevc_skip_put_byte(&w, p->temporal_id + 1);
++    hevc_skip_slice_header(&w, p, sizes, nb_sizes);
++    // (The zero bytes a header can end with do not reach into the data, whose
++    // emulation prevention was counted without them.)
++    if (w.zeros >= 2)
++        return -1;
++    hevc_skip_slice_data(&w, p, sizes, 2048, &nb_sizes);
++    return w.overflow ? -1 : w.pos;
++}
++
++#endif /* AVCODEC_HEVC_SKIP_PICTURE_H */
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
-index db325fc..badefcb 100644
+index 4b285d1..badefcb 100644
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
-@@ -1599,9 +1599,11 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *avctx, AVFrame *frame)
- #define KEPT_MAX_PICTURES   600
- // For a stream the hardware decoder refuses again and again, and software
- // does not, this is the wrong thing to do; the player's fallback is for that.
+@@ -31,6 +31,7 @@
+ #include "libavutil/mastering_display_metadata.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
++#include "libavutil/time.h"
+ #include "vt_internal.h"
+ #include "libavutil/avutil.h"
+ #include "libavutil/hwcontext.h"
+@@ -40,6 +41,7 @@
+ #include "internal.h"
+ #include "h264dec.h"
+ #include "hevc/hevcdec.h"
++#include "hevc_skip_picture.h"
+ #include "hwaccel_internal.h"
+ #include "mpegvideo.h"
+ #include "proresdec.h"
+@@ -555,6 +557,15 @@ static void videotoolbox_stop(AVCodecContext *avctx)
+     }
+ }
+ 
++static void videotoolbox_forget_pictures(VTContext *vtctx)
++{
++    for (int i = 0; i < vtctx->nb_kept; i++)
++        av_freep(&vtctx->kept[i].data);
++    vtctx->nb_kept       = 0;
++    vtctx->kept_size     = 0;
++    vtctx->kept_complete = false;
++}
++
+ int ff_videotoolbox_uninit(AVCodecContext *avctx)
+ {
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+@@ -562,6 +573,8 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx)
+         return 0;
+ 
+     av_freep(&vtctx->bitstream);
++    videotoolbox_forget_pictures(vtctx);
++    av_freep(&vtctx->kept);
+     if (vtctx->frame)
+         CVPixelBufferRelease(vtctx->frame);
+ 
+@@ -759,6 +772,13 @@ static void videotoolbox_decoder_callback(void *opaque,
+ {
+     VTContext *vtctx = opaque;
+ 
++    // (Pictures decoded again have no image: kVTDecodeFrame_DoNotOutputFrame.)
++    if (vtctx->recovering) {
++        if (status)
++            vtctx->recover_errors++;
++        return;
++    }
++
+     if (vtctx->frame) {
+         CVPixelBufferRelease(vtctx->frame);
+         vtctx->frame = NULL;
+@@ -778,24 +798,24 @@ static void videotoolbox_decoder_callback(void *opaque,
+     vtctx->frame = CVPixelBufferRetain(image_buffer);
+ }
+ 
+-static OSStatus videotoolbox_session_decode_frame(AVCodecContext *avctx)
++static OSStatus videotoolbox_session_decode_frame(AVCodecContext *avctx,
++                                                  uint8_t *data, int size,
++                                                  VTDecodeFrameFlags flags)
+ {
+     OSStatus status;
+     VTDecodeInfoFlags info_flags = 0;
+     CMSampleBufferRef sample_buf;
+     AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
+-    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+ 
+     sample_buf = videotoolbox_sample_buffer_create(videotoolbox->cm_fmt_desc,
+-                                                   vtctx->bitstream,
+-                                                   vtctx->bitstream_size);
++                                                   data, size);
+ 
+     if (!sample_buf)
+         return -1;
+ 
+     status = VTDecompressionSessionDecodeFrame(videotoolbox->session,
+                                                sample_buf,
+-                                               0,       // decodeFlags
++                                               flags,   // decodeFlags
+                                                NULL,    // sourceFrameRefCon
+                                                &info_flags);
+     // With no decode flags the session decodes synchronously: the output
+@@ -803,7 +823,7 @@ static OSStatus videotoolbox_session_decode_frame(AVCodecContext *avctx)
+     // leaves kVTDecodeInfo_Asynchronous clear to say so. Waiting after such
+     // a decode only costs a round trip to the decoder process, so wait only
+     // when the session reports the decode as asynchronous.
+-    if (status == noErr && (info_flags & kVTDecodeInfo_Asynchronous))
++    if (status == noErr && !flags && (info_flags & kVTDecodeInfo_Asynchronous))
+         status = VTDecompressionSessionWaitForAsynchronousFrames(videotoolbox->session);
+ 
+     CFRelease(sample_buf);
+@@ -1510,9 +1530,32 @@ static const char *videotoolbox_error_string(OSStatus status)
+     return "unknown";
+ }
+ 
+-int ff_videotoolbox_common_end_frame(AVCodecContext *avctx, AVFrame *frame)
++// Decode the picture in the bitstream buffer. Without an image and with
++// status 0 the session itself is fine, and has refused the picture.
++static OSStatus videotoolbox_decode_bitstream(AVCodecContext *avctx)
+ {
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+     OSStatus status;
++
++    if (vtctx->frame) {
++        CVPixelBufferRelease(vtctx->frame);
++        vtctx->frame = NULL;
++    }
++
++    status = videotoolbox_session_decode_frame(avctx, vtctx->bitstream,
++                                               vtctx->bitstream_size, 0);
++    vtctx->lost = status == kVTInvalidSessionErr;
++    if (status != noErr) {
++        if (status == kVTVideoDecoderMalfunctionErr || status == kVTInvalidSessionErr)
++            vtctx->reconfig_needed = true;
++        av_log(avctx, AV_LOG_ERROR, "Failed to decode frame (%s, %d)\n", videotoolbox_error_string(status), (int)status);
++    }
++
++    return status;
++}
++
++int ff_videotoolbox_common_end_frame(AVCodecContext *avctx, AVFrame *frame)
++{
+     AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+ 
+@@ -1528,13 +1571,8 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *avctx, AVFrame *frame)
+     if (!videotoolbox->session || !vtctx->bitstream || !vtctx->bitstream_size)
+         return AVERROR_INVALIDDATA;
+ 
+-    status = videotoolbox_session_decode_frame(avctx);
+-    if (status != noErr) {
+-        if (status == kVTVideoDecoderMalfunctionErr || status == kVTInvalidSessionErr)
+-            vtctx->reconfig_needed = true;
+-        av_log(avctx, AV_LOG_ERROR, "Failed to decode frame (%s, %d)\n", videotoolbox_error_string(status), (int)status);
++    if (videotoolbox_decode_bitstream(avctx) != noErr)
+         return AVERROR_UNKNOWN;
+-    }
+ 
+     if (!vtctx->frame)
+         return AVERROR_UNKNOWN;
+@@ -1542,16 +1580,364 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *avctx, AVFrame *frame)
+     return videotoolbox_buffer_create(avctx, frame);
+ }
+ 
+-static int videotoolbox_h264_end_frame(AVCodecContext *avctx)
++// A picture VideoToolbox refuses (damaged data: one wrong bit is enough) costs
++// every picture up to the next keyframe, or in H.264 the next IDR picture,
++// which can be never: the session refuses them all from then on, whether they
++// refer to the damaged picture or not. A session that is lost (an app that
++// was in the background) takes the reference pictures with it, the same way.
++//
++// So the pictures since the last keyframe are kept as they were sent. When
++// one is refused, they are decoded again in a new session, without output;
++// that one is left out, and decoding goes on. H.264 sessions do without a
++// missing reference picture on their own; HEVC sessions do not, and are given
++// a picture that repeats a reference picture in its place.
++//
++// What is shown of the damage is what refers to it, as in software decoding,
++// until the next keyframe. Nothing else changes: the session is of the same
++// kind (Dolby Vision included), and so are the images.
++#define KEPT_MAX_SIZE       (32 << 20)
++#define KEPT_MAX_PICTURES   600
++// For a stream the hardware decoder refuses again and again, and software
++// does not, this is the wrong thing to do; the player's fallback is for that.
 +// So it has to have decoded some pictures in a row before, and again after
 +// more was refused than this is for.
 +#define PROVEN_PICTURES     48
- #define MAX_RECOVERIES      8           // until the next keyframe, or
- #define MAX_RECOVERY_TIME   2000000     // us, after which no other is begun
--#define MAX_DAMAGED_STARTS  3           // GOPs in a row
- 
- typedef struct VTPicture {
-     unsigned flushes;
-@@ -1623,9 +1625,8 @@ static void videotoolbox_keep_picture(AVCodecContext *avctx, const VTPicture *pi
-     if (pic->start) {
-         videotoolbox_forget_pictures(vtctx);
-         vtctx->kept_complete = true;
--        vtctx->damaged_starts = vtctx->recoveries ? vtctx->damaged_starts + 1 : 0;
--        vtctx->recoveries     = 0;
--        vtctx->recovery_time  = 0;
++#define MAX_RECOVERIES      8           // until the next keyframe, or
++#define MAX_RECOVERY_TIME   2000000     // us, after which no other is begun
++
++typedef struct VTPicture {
++    unsigned flushes;
++    bool start;             // decoding can start here
++    bool idr;               // and nothing after refers to anything before
++    bool reference;
++    bool leading;           // shown before the picture decoding started from
++    bool frame;             // not a field
++    const HEVCContext *hevc;
++    int nal_unit_type, temporal_id;
++} VTPicture;
++
++// Remember the picture in the bitstream buffer, which was decoded.
++static void videotoolbox_keep_picture(AVCodecContext *avctx, const VTPicture *pic)
++{
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    struct VTKeptPicture *kept;
++
++    if (pic->start) {
++        videotoolbox_forget_pictures(vtctx);
++        vtctx->kept_complete = true;
 +        vtctx->recoveries    = 0;
 +        vtctx->recovery_time = 0;
-     }
-     if (!pic->reference || !vtctx->kept_complete)
-         return;
-@@ -1817,11 +1818,11 @@ static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
-     bool lost = vtctx->lost;
-     const char *done;
- 
--    if (!vtctx->kept_complete || !nb || !pic->frame)
--        return ret;
--    if (vtctx->recoveries++ >= MAX_RECOVERIES || vtctx->recovery_time >= MAX_RECOVERY_TIME ||
--        vtctx->damaged_starts >= MAX_DAMAGED_STARTS)
++    }
++    if (!pic->reference || !vtctx->kept_complete)
++        return;
++
++    kept = NULL;
++    if (pic->frame && vtctx->nb_kept < KEPT_MAX_PICTURES &&
++        vtctx->kept_size + vtctx->bitstream_size <= KEPT_MAX_SIZE)
++        kept = av_fast_realloc(vtctx->kept, &vtctx->kept_allocated,
++                               (vtctx->nb_kept + 1) * sizeof(*kept));
++    if (kept) {
++        vtctx->kept = kept;
++        kept += vtctx->nb_kept;
++        kept->data = av_memdup(vtctx->bitstream, vtctx->bitstream_size);
++        kept->size = vtctx->bitstream_size;
++        kept->leading = pic->leading;
++    }
++    if (!kept || !kept->data) {
++        videotoolbox_forget_pictures(vtctx); // until the next start
++        return;
++    }
++    vtctx->nb_kept++;
++    vtctx->kept_size += vtctx->bitstream_size;
++}
++
++// A new session with the kept pictures decoded.
++static int videotoolbox_decode_again(AVCodecContext *avctx)
++{
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
++    int refused = 0;
++
++    vtctx->reconfig_needed = false;
++    videotoolbox_stop(avctx);
++    if (videotoolbox_start(avctx) != 0)
++        return AVERROR_EXTERNAL;
++
++    vtctx->recovering     = true;
++    vtctx->recover_errors = 0;
++    for (int i = 0; i < vtctx->nb_kept; i++) {
++        struct VTKeptPicture *kept = &vtctx->kept[i];
++
++        // Those refer to what was before the first one.
++        if (kept->leading)
++            continue;
++        if (videotoolbox_session_decode_frame(avctx, kept->data, kept->size,
++                                              kVTDecodeFrame_EnableAsynchronousDecompression |
++                                              kVTDecodeFrame_DoNotOutputFrame) != noErr)
++            refused++;
++    }
++    VTDecompressionSessionWaitForAsynchronousFrames(videotoolbox->session);
++    vtctx->recovering = false;
++
++    return refused || vtctx->recover_errors ? AVERROR_EXTERNAL : 0;
++}
++
++// Put a picture that repeats a reference picture in the place of the damaged
++// one in the bitstream buffer, whose parameter sets, SEI messages and Dolby
++// Vision RPU stay.
++static int videotoolbox_hevc_repeat_picture(AVCodecContext *avctx, const VTPicture *pic)
++{
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    const HEVCContext *s = pic->hevc;
++    const HEVCPPS *pps = s->pps;
++    const HEVCSPS *sps = pps->sps;
++    const ShortTermRPS *rps = s->sh.short_term_rps;
++    int max_lsb = 1 << sps->log2_max_poc_lsb;
++    HEVCSkipPicture p = {
++        .nal_unit_type              = pic->nal_unit_type,
++        .temporal_id                = pic->temporal_id,
++        .width                      = sps->width,
++        .height                     = sps->height,
++        .log2_ctb                   = sps->log2_ctb_size,
++        .log2_min_cb                = sps->log2_min_cb_size,
++        .chroma_format_idc          = sps->chroma_format_idc,
++        .separate_colour_plane      = sps->separate_colour_plane,
++        .sao                        = sps->sao_enabled,
++        .log2_max_poc_lsb           = sps->log2_max_poc_lsb,
++        .nb_st_rps                  = sps->nb_st_rps,
++        .long_term_ref_pics         = sps->long_term_ref_pics_present,
++        .num_long_term_sps          = sps->num_long_term_ref_pics_sps,
++        .temporal_mvp               = sps->temporal_mvp_enabled,
++        .pps_id                     = pps->pps_id,
++        .num_extra_bits             = pps->num_extra_slice_header_bits,
++        .output_flag_present        = pps->output_flag_present_flag,
++        .cabac_init_present         = pps->cabac_init_present_flag,
++        .weighted_pred              = pps->weighted_pred_flag,
++        .slice_chroma_qp_offsets    = pps->pic_slice_level_chroma_qp_offsets_present_flag,
++        .chroma_qp_offset_list      = pps->chroma_qp_offset_list_enabled_flag,
++        .deblocking_control         = pps->deblocking_filter_control_present_flag,
++        .deblocking_override        = pps->deblocking_filter_override_enabled_flag,
++        .disable_dbf                = pps->disable_dbf,
++        .loop_filter_across_slices  = pps->seq_loop_filter_across_slices_enabled_flag,
++        .slice_header_extension     = pps->slice_header_extension_present_flag,
++        .transquant_bypass          = pps->transquant_bypass_enable_flag,
++        .wpp                        = pps->entropy_coding_sync_enabled_flag,
++        .init_qp                    = 26 + pps->pic_init_qp_minus26,
++        .nb_columns                 = pps->num_tile_columns,
++        .nb_rows                    = pps->num_tile_rows,
++        .col_bd                     = pps->col_bd,
++        .row_bd                     = pps->row_bd,
++    };
++    uint8_t *out, *nal;
++    int size, written = 0, offset;
++
++    if (s->nuh_layer_id || sps->scc_extension || pps->pps_scc_extension_flag ||
++        pps->pps_multilayer_extension_flag || pps->pps_3d_extension_flag ||
++        s->sh.long_term_rps.nb_refs)
++        return AVERROR_PATCHWELCOME;
++
++    // The session's POCs are the decoder's, or differ by a constant where an
++    // IDR picture was replaced, as it is here.
++    p.poc = s->poc + vtctx->poc_offset;
++    if (pic->start) {
++        p.nal_unit_type = HEVC_NAL_TRAIL_R;
++        p.temporal_id   = 0;
++        if (pic->idr) {
++            p.poc = ff_hevc_compute_poc(sps, vtctx->poc_last_tid0,
++                                        s->poc & (max_lsb - 1), HEVC_NAL_TRAIL_R);
++            vtctx->poc_offset = p.poc - s->poc;
++            rps = NULL;
++        }
++    }
++
++    if (rps) {
++        // (Positive differences come last.)
++        if (rps->num_delta_pocs > HEVC_SKIP_MAX_REFS)
++            return AVERROR_PATCHWELCOME;
++        for (int i = 0; i < rps->num_delta_pocs; i++) {
++            // The nearest of those it refers to, or else of the others
++            int used = rps->used >> i & 1, best = rps->used >> p.ref_used & 1;
++
++            p.delta_poc[i] = rps->delta_poc[i];
++            if (used > best ||
++                (used == best && FFABS(p.delta_poc[i]) < FFABS(p.delta_poc[p.ref_used])))
++                p.ref_used = i;
++        }
++        p.nb_refs = rps->num_delta_pocs;
++    }
++    if (!p.nb_refs) {
++        p.nb_refs      = 1;
++        p.ref_used     = 0;
++        p.delta_poc[0] = vtctx->poc_last_ref - p.poc;
++    }
++
++    size = vtctx->bitstream_size + 65536;
++    out  = av_malloc(size);
++    if (!out)
++        return AVERROR(ENOMEM);
++
++    for (offset = 0; vtctx->bitstream_size - offset > 4;) {
++        int nal_size = AV_RB32(vtctx->bitstream + offset);
++
++        nal = vtctx->bitstream + offset + 4;
++        if (nal_size < 2 || nal_size > vtctx->bitstream_size - offset - 4)
++            break;
++        offset += 4 + nal_size;
++        if ((nal[0] >> 1 & 0x3f) < HEVC_NAL_VPS) {
++            if (p.poc == INT_MIN)
++                continue; // written already
++            nal_size = hevc_skip_picture(&p, out + written + 4, size - written - 4);
++            if (nal_size < 0)
++                break;
++            p.poc = INT_MIN;
++        } else {
++            memcpy(out + written + 4, nal, nal_size);
++        }
++        AV_WB32(out + written, nal_size);
++        written += 4 + nal_size;
++    }
++    if (p.poc != INT_MIN) {
++        av_free(out);
++        return AVERROR_PATCHWELCOME;
++    }
++
++    av_free(vtctx->bitstream);
++    vtctx->bitstream      = out;
++    vtctx->bitstream_size = written;
++    vtctx->allocated_size = size;
++    return 0;
++}
++
++// The picture in the bitstream buffer was not decoded (its error is ret).
++static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
++                                VTPicture *pic, int ret)
+ {
+-    H264Context *h = avctx->priv_data;
+-    AVFrame *frame = h->cur_pic_ptr->f;
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+-    int ret = ff_videotoolbox_common_end_frame(avctx, frame);
++    int64_t start = av_gettime_relative();
++    int nb = vtctx->nb_kept;
++    bool lost = vtctx->lost;
++    const char *done;
++
 +    if (vtctx->recoveries >= MAX_RECOVERIES || vtctx->recovery_time >= MAX_RECOVERY_TIME)
 +        vtctx->proven = false;
 +    if (!vtctx->kept_complete || !nb || !pic->frame || !vtctx->proven)
-         return ret;
++        return ret;
 +    vtctx->recoveries++;
- 
-     if (videotoolbox_decode_again(avctx) < 0)
-         goto fail;
-@@ -1878,12 +1879,11 @@ static int videotoolbox_end_frame(AVCodecContext *avctx, AVFrame *frame,
- 
-     if (vtctx->flushes != pic->flushes) {
-         videotoolbox_forget_pictures(vtctx);
--        vtctx->flushes        = pic->flushes;
--        vtctx->recoveries     = 0;
--        vtctx->recovery_time  = 0;
--        vtctx->damaged_starts = 0;
--        vtctx->poc_offset     = 0;
--        vtctx->skip_leading   = false;
++
++    if (videotoolbox_decode_again(avctx) < 0)
++        goto fail;
++
++    // Pictures shown before the first one refer to what was before it.
++    vtctx->skip_leading = !pic->start;
++    if (pic->leading) {
++        done = "left it and the others shown before the keyframe out";
++        goto done;
++    }
++
++    if (lost) {
++        // Nothing is wrong with the picture itself.
++        done = "nothing lost";
++        if (videotoolbox_decode_bitstream(avctx) == noErr && vtctx->frame)
++            ret = 0;
++        else if (videotoolbox_decode_again(avctx) < 0)
++            goto fail;
++    }
++    if (ret < 0 && pic->hevc) {
++        done = "repeated another in its place";
++        if (videotoolbox_hevc_repeat_picture(avctx, pic) < 0 ||
++            videotoolbox_decode_bitstream(avctx) != noErr || !vtctx->frame)
++            goto fail;
++        pic->start = pic->idr = false; // not one to start from
++        ret = 0;
++    } else if (ret < 0) {
++        done = "left it out";
++    }
++
++done:
++    vtctx->reconfig_needed = false;
++    vtctx->recovery_time  += av_gettime_relative() - start;
++    av_log(avctx, AV_LOG_WARNING, "VideoToolbox %s: decoded %d pictures since the "
++           "keyframe again in %d ms, %s.\n",
++           lost ? "lost its session" : "refused a picture", nb,
++           (int)((av_gettime_relative() - start) / 1000), done);
++    return ret < 0 ? ret : videotoolbox_buffer_create(avctx, frame);
++
++fail:
++    av_log(avctx, AV_LOG_WARNING, "VideoToolbox did not take the pictures since the "
++           "keyframe again; waiting for the next one.\n");
++    videotoolbox_forget_pictures(vtctx);
++    vtctx->poc_offset      = 0;
++    vtctx->reconfig_needed = true;
++    return AVERROR_UNKNOWN;
++}
++
++static int videotoolbox_end_frame(AVCodecContext *avctx, AVFrame *frame,
++                                  VTPicture *pic)
++{
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    int ret;
++
++    if (vtctx->flushes != pic->flushes) {
++        videotoolbox_forget_pictures(vtctx);
 +        vtctx->flushes       = pic->flushes;
 +        vtctx->recoveries    = 0;
 +        vtctx->recovery_time = 0;
 +        vtctx->poc_offset    = 0;
 +        vtctx->skip_leading  = false;
-     }
-     if (vtctx->reconfig_needed && !pic->start)
-         videotoolbox_forget_pictures(vtctx);
-@@ -1897,6 +1897,9 @@ static int videotoolbox_end_frame(AVCodecContext *avctx, AVFrame *frame,
- 
-     vtctx->lost = false;
-     ret = ff_videotoolbox_common_end_frame(avctx, frame);
++    }
++    if (vtctx->reconfig_needed && !pic->start)
++        videotoolbox_forget_pictures(vtctx);
++
++    if (!pic->leading)
++        vtctx->skip_leading = false;
++    if (vtctx->skip_leading) {
++        vtctx->bitstream_size = 0;
++        return AVERROR_INVALIDDATA;
++    }
++
++    vtctx->lost = false;
++    ret = ff_videotoolbox_common_end_frame(avctx, frame);
 +    vtctx->decoded = ret < 0 ? 0 : FFMIN(vtctx->decoded + 1, PROVEN_PICTURES);
 +    if (vtctx->decoded == PROVEN_PICTURES)
 +        vtctx->proven = true;
-     if (ret < 0)
-         ret = videotoolbox_recover(avctx, frame, pic, ret);
-     if (ret >= 0) {
++    if (ret < 0)
++        ret = videotoolbox_recover(avctx, frame, pic, ret);
++    if (ret >= 0) {
++        if (pic->idr)
++            vtctx->poc_offset = 0;
++        videotoolbox_keep_picture(avctx, pic);
++        if (pic->hevc && !ff_hevc_nal_is_nonref(pic->nal_unit_type)) {
++            vtctx->poc_last_ref = pic->hevc->poc + vtctx->poc_offset;
++            if (!pic->temporal_id && !pic->leading)
++                vtctx->poc_last_tid0 = vtctx->poc_last_ref;
++        }
++    }
+     vtctx->bitstream_size = 0;
+     return ret;
+ }
+ 
++static int videotoolbox_h264_end_frame(AVCodecContext *avctx)
++{
++    H264Context *h = avctx->priv_data;
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    AVPacket *pkt = avctx->internal->in_pkt;
++    const H264Picture *cur = h->cur_pic_ptr;
++    VTPicture pic = {
++        .flushes   = h->nb_flushes,
++        .idr       = h->picture_idr,
++        .reference = !h->droppable,
++        .frame     = h->picture_structure == PICT_FRAME,
++    };
++
++    // (The container's keyframes, the ones a seek goes to.)
++    pic.start   = h->picture_idr || (pkt && (pkt->flags & AV_PKT_FLAG_KEY) && pic.reference &&
++                                      cur->f->pict_type == AV_PICTURE_TYPE_I);
++    pic.leading = !pic.start && cur->poc < vtctx->poc_start;
++    if (pic.start)
++        vtctx->poc_start = cur->poc;
++    return videotoolbox_end_frame(avctx, cur->f, &pic);
++}
++
+ // HEVC hwaccel hands VideoToolbox the parameter sets and the VCL slices of
+ // an access unit and nothing else, so the decoder never sees the prefix SEI
+ // messages that carry the HDR signalling: mastering display colour volume,
+@@ -1712,13 +2098,34 @@ static int videotoolbox_hevc_end_frame(AVCodecContext *avctx)
+     HEVCContext *h = avctx->priv_data;
+     AVFrame *frame = h->cur_frame->f;
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+-    int ret;
++    VTPicture pic = {
++        .flushes = h->nb_flushes,
++        .frame   = true,
++        .hevc    = h,
++    };
++    int ret, type;
++
++    // (The context's NAL unit is the access unit's last one, an RPU maybe.)
++    for (int i = 0; i < h->pkt.nb_nals; i++) {
++        if (h->pkt.nals[i].type < HEVC_NAL_VPS && !h->pkt.nals[i].nuh_layer_id) {
++            pic.nal_unit_type = h->pkt.nals[i].type;
++            pic.temporal_id   = h->pkt.nals[i].temporal_id;
++            break;
++        }
++    }
++    type        = pic.nal_unit_type;
++    pic.start   = type >= HEVC_NAL_BLA_W_LP && type <= HEVC_NAL_RSV_IRAP_VCL23;
++    pic.idr     = pic.start && (type != HEVC_NAL_CRA_NUT || h->last_eos);
++    pic.leading = type >= HEVC_NAL_RADL_N && type <= HEVC_NAL_RASL_R;
++    // (With temporal sub-layers a "non-reference" one is one to those.)
++    pic.reference = !ff_hevc_nal_is_nonref(type) || h->pps->sps->max_sub_layers > 1;
+ 
+     ret = videotoolbox_hevc_append_dovi_rpus(avctx);
+-    if (ret >= 0)
+-        ret = ff_videotoolbox_common_end_frame(avctx, frame);
+-    vtctx->bitstream_size = 0;
+-    return ret;
++    if (ret < 0) {
++        vtctx->bitstream_size = 0;
++        return ret;
++    }
++    return videotoolbox_end_frame(avctx, frame, &pic);
+ }
+ 
+ static int videotoolbox_mpeg_start_frame(AVCodecContext *avctx,
 diff --git a/libavcodec/vt_internal.h b/libavcodec/vt_internal.h
-index 634f2d2..7402ae2 100644
+index beb738f..7402ae2 100644
 --- a/libavcodec/vt_internal.h
 +++ b/libavcodec/vt_internal.h
-@@ -73,7 +73,8 @@ typedef struct VTContext {
-     unsigned                    flushes;        // the decoder's, at the last picture
-     int                         recoveries;     // since the last start
-     int64_t                     recovery_time;  // spent on them
--    int                         damaged_starts; // in a row, with damage after each
+@@ -56,6 +56,34 @@ typedef struct VTContext {
+     // Profile 7 RPUs refused before libdovi saw them; the first is logged
+     // as a warning, the rest at verbose level.
+     unsigned dovi_rpus_refused;
++
++    // The pictures the decoder has taken since the last one it can start
++    // from, for decoding them again when a damaged picture or a lost session
++    // leaves it without its reference pictures (see videotoolbox_recover()).
++    struct VTKeptPicture {
++        uint8_t *data;
++        int      size;
++        int      leading;       // shown before the first one
++    }                          *kept;
++    unsigned                    kept_allocated;
++    int                         nb_kept;
++    size_t                      kept_size;
++    bool                        kept_complete;
++
++    unsigned                    flushes;        // the decoder's, at the last picture
++    int                         recoveries;     // since the last start
++    int64_t                     recovery_time;  // spent on them
 +    int                         decoded;        // pictures in a row
 +    bool                        proven;         // to take this stream
-     bool                        lost;           // the session, at the last picture
-     bool                        recovering;
-     bool                        skip_leading;   // until the first picture shown after the start
++    bool                        lost;           // the session, at the last picture
++    bool                        recovering;
++    bool                        skip_leading;   // until the first picture shown after the start
++    int                         poc_start;      // H.264: of the picture decoding can start from
++    int                         recover_errors;
++
++    // Of the last reference picture, for a damaged one that has none itself:
++    // HEVC's POCs, in the order the session saw them.
++    int                         poc_last_ref, poc_last_tid0, poc_offset;
+ } VTContext;
+ 
+ int ff_videotoolbox_alloc_frame(AVCodecContext *avctx, AVFrame *frame);
