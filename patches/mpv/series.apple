@@ -147,3 +147,7 @@
 0343-vd-lavc-no-leading-pictures-for-videotoolbox.patch
 # --demuxer-max-back-bytes as large as 0320's limit leaves room to read ahead.
 0344-demux-leave-room-to-read-ahead-under-one-limit.patch
+# Software-decoded frames: a Dolby Vision frame without its RPU has its base
+# layer's colours, and 4:2:0 frames say where their chroma is
+# (test_avf_chroma_place.sh).
+0350-avfoundation-software-frames-base-layer-colour-and-chroma-place.patch
