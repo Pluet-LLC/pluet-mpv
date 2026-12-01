@@ -161,3 +161,9 @@
 0355-avfoundation-a-passthrough-start-near-the-end.patch
 # 0352, also where the old point was saved (test_avf_vsync_snap.sh).
 0356-avfoundation-saved-points-of-the-first-generation-at-60-hz.patch
+# The end of a passthrough stream that was opened near it
+# (test_ao_avfoundation_short_end.sh).
+0357-avfoundation-the-end-the-player-knows.patch
+# Where the 1st generation Apple TV 4K starts at 50 Hz, and what it saved there
+# (test_avf_vsync_snap.sh).
+0358-avfoundation-first-generation-start-point-at-50-hz.patch

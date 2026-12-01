@@ -1,0 +1,55 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] vo_avfoundation: pacing: the 1st generation's start point at 50 Hz
+
+0.05 of a refresh, 1.0 ms at 50 Hz, drops 12% of 50 fps frames there and has 36%
+of 25 fps holds odd (1st generation Apple TV 4K, 2026-12-01); the points that
+were measured clean are 6.6 to about 14.2 ms. It starts at 0.42 (8.4 ms: none of
+5,048 frames dropped in two runs, none of 2,041 certain holds odd). What is
+saved outside of 0.32 to 0.78 is not taken up again, as 0356 does at 60 Hz. Only
+at 50 Hz, and on that device.
+
+Simulated with those rates: 36 drops in the first minute -> 0
+(test_avf_vsync_snap.sh).
+---
+ video/out/vo_avfoundation.m | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 0e8b05c..40e93cd 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -1886,10 +1886,20 @@ static int avf_vsync_pace_judge(struct avf_vsync_pace *s,
+ // and of 900 at 3.5, 1 of 5,100 at 4.2 (0.25). Every other device starts at
+ // 0.42 (17.5 ms on 23.976 Hz; the 2nd generation is clean from 8.6 to 39 ms,
+ // and at 7.0 ms on 59.94 Hz) and walks earlier first.
++// At 50 Hz (50 fps, the same device, 2026-12-01, by where the hand-overs were):
++// 12% of 1,012 at 1 to 2 ms, 7% of 504 at 3.4, 2.9% of 1,516 at 4.2, 1.1% of 1,516
++// at 5.0, 0.3% of 4,035 at 6, none of 504 at 6.6 and of 5,048 at 8.4 (0.42), none
++// of 1,264 at 14.2, 0.1 to 0.5% at 15.8 and 16.7, 10% of 505 at 19.2; and at 25 fps
++// 36% of the holds odd at 1 and 2 ms, 4% at 4.2, 2% at 6.0, none at 8.4.
++static bool avf_vsync_pace_50hz(int64_t period_ns)
++{
++    return period_ns > 19500000 && period_ns < 20500000;
++}
++
+ static double avf_vsync_pace_first(bool first_gen, int64_t period_ns, int *dir)
+ {
+     *dir = first_gen ? 1 : -1;
+-    if (!first_gen)
++    if (!first_gen || avf_vsync_pace_50hz(period_ns))
+         return 0.42;
+     return period_ns < 17500000 ? 0.25 : 0.05;
+ }
+@@ -1898,8 +1908,11 @@ static double avf_vsync_pace_first(bool first_gen, int64_t period_ns, int *dir)
+ // at two refreshes a frame is no drop: 29.97 on 59.94 was held at the 1st
+ // generation's old point (1% of its frames early), as clean, and the points next
+ // to it drop as well (see above). What was measured there says nothing there.
++// At 50 Hz what lies between the points that were clean is.
+ static bool avf_vsync_pace_saved(bool first_gen, int64_t period_ns, double phase)
+ {
++    if (first_gen && avf_vsync_pace_50hz(period_ns))
++        return phase > 0.32 && phase < 0.78;
+     return !first_gen || period_ns >= 17500000 || phase <= 0 || phase >= 0.2;
+ }
+ 

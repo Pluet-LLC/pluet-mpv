@@ -597,6 +597,30 @@ static long pace_run60(struct avf_vsync_pace *s, int windows, double late_s, boo
     return drops;
 }
 
+// The same TV at 50 fps on 50 Hz (log of 2026-12-01, by where the hand-overs
+// were; what was not measured as what lies next to it on the worse side).
+static double map_lr50(double e)
+{
+    return e < 2.7 || e > 17.7 ? 0.12 : e < 3.8 ? 0.07 : e < 4.6 ? 0.029 : e < 5.4 ? 0.011 :
+           e < 6.3 ? 0.003 : e > 16.2 ? 0.005 : e > 14.9 ? 0.0014 : 0;
+}
+
+// A minute and five of it, from a point, drops read as they are.
+static void pace_run50(struct avf_vsync_pace *s, long *minute, long *five)
+{
+    for (int w = 0; w < 60; w++) {
+        int dropped = 0;
+
+        for (int i = 0; i < 250; i++) {
+            double e = fmod(s->phase * 20 + 0.2 * rnd() + 20, 20);
+            dropped += (rnd() + 1) / 2 < map_lr50(e);
+        }
+        *minute += w < 12 ? dropped : 0;
+        *five += dropped;
+        avf_vsync_pace_feed(s, 250 - dropped, dropped);
+    }
+}
+
 static bool rates_match(const struct avf_vsync_pace *a, const struct avf_vsync_pace *b)
 {
     for (int i = 0; i < AVF_PACE_BINS; i++) {
@@ -903,10 +927,41 @@ static int pace_cases(void)
                    "late frames\n", d / 300.0, early / 300.0);
             check(dir == 1 && m == 0 && d * 4 < sum[0], "pace 59.94: the 1st generation's start is clean");
             check(avf_vsync_pace_first(true, 41709000, &dir) == 0.05 && dir == 1 &&
-                  avf_vsync_pace_first(true, 20000000, &dir) == 0.05 && dir == 1 &&
+                  avf_vsync_pace_first(true, 20000000, &dir) == 0.42 && dir == 1 &&
                   avf_vsync_pace_first(false, 16683000, &dir) == 0.42 && dir == -1 &&
                   avf_vsync_pace_first(false, 41709000, &dir) == 0.42 && dir == -1,
                   "pace: every other start as it was");
+            // At 50 Hz: the old start, and what is saved inside and outside of
+            // what was measured clean.
+            {
+                long m[2] = {0}, f[2] = {0};
+                int kept = 0;
+                for (int k = 0; k < 400; k++) {
+                    struct avf_vsync_pace t = {0};
+                    double at = k & 1 ? avf_vsync_pace_first(true, 20000000, &dir) : 0.05;
+                    avf_vsync_pace_start(&t, at, 1);
+                    pace_run50(&t, &m[k & 1], &f[k & 1]);
+                    kept += (k & 1) && t.phase == at;
+                }
+                printf("50 on the 1st generation, 200 runs of 5 min: drops a run from 0.05 %.1f (first "
+                       "minute %.1f), from its start %.1f (%.1f), kept %d\n", f[0] / 200.0,
+                       m[0] / 200.0, f[1] / 200.0, m[1] / 200.0, kept);
+                check(f[1] == 0 && kept == 200 && m[0] > 200 * 20,
+                      "pace 50: the 1st generation's start is clean");
+                check(!avf_vsync_pace_saved(true, 20000000, 0) &&
+                      !avf_vsync_pace_saved(true, 20000000, 7 / 24.0) &&
+                      !avf_vsync_pace_saved(true, 20000000, 0.30) &&
+                      !avf_vsync_pace_saved(true, 20000000, 19 / 24.0) &&
+                      !avf_vsync_pace_saved(true, 20000000, 23 / 24.0) &&
+                      avf_vsync_pace_saved(true, 20000000, 8 / 24.0) &&
+                      avf_vsync_pace_saved(true, 20000000, 0.42) &&
+                      avf_vsync_pace_saved(true, 20000000, 18 / 24.0) &&
+                      avf_vsync_pace_saved(false, 20000000, 0.05) &&
+                      avf_vsync_pace_first(false, 20000000, &dir) == 0.42 && dir == -1 &&
+                      avf_vsync_pace_first(true, 20833333, &dir) == 0.05 &&
+                      avf_vsync_pace_first(true, 33366667, &dir) == 0.05,
+                      "pace 50: only what was measured to drop is left out, there and on that TV");
+            }
             // 29.97 and 25 fps on 59.94 and 60 Hz too: it is the refresh that
             // says. What was held or left at the points that drop there is not
             // taken up again; everything else that was saved is.
@@ -916,7 +971,7 @@ static int pace_cases(void)
                   avf_vsync_pace_saved(true, 16683000, 5 / 24.0) &&
                   avf_vsync_pace_saved(true, 16683000, 0.25) &&
                   avf_vsync_pace_saved(true, 16683000, 0) &&
-                  avf_vsync_pace_saved(true, 20000000, 0.05) &&
+                  !avf_vsync_pace_saved(true, 20000000, 0.05) &&
                   avf_vsync_pace_saved(true, 41709000, 0.05) &&
                   avf_vsync_pace_saved(false, 16683000, 0.05),
                   "pace: a saved point that drops on the 1st generation at 60 Hz is not taken up");

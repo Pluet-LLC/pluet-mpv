@@ -17,6 +17,7 @@ E="$root/scripts/extract.py"
 ao="$source_dir/audio/out/ao_avfoundation.m"
 python3 "$E" symbol "$ao" "$workdir/short_end.inc" --fn avp_serve_requests --return void
 python3 "$E" symbol "$ao" "$workdir/short_end.inc" --append --fn avp_schedule_start --return bool
+python3 "$E" symbol "$ao" "$workdir/short_end.inc" --append --fn avp_check_end --return void
 xcrun --sdk macosx clang -x objective-c -std=gnu11 -fno-objc-arc -Wall -Wno-unused-parameter -Wno-sign-compare \
     -I"$workdir" "$root/scripts/test_ao_avfoundation_short_end.m" \
     -framework AVFoundation -framework CoreMedia -framework Foundation -o "$workdir/test"

@@ -1,0 +1,78 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] avfoundation: the end the player knows
+
+The end of a passthrough stream is declared when the playhead, which AVPlayer
+leaves 0.1 s short of it, has stood still for 0.3 s; the last picture stands for
+that long. Where the player was told of the end (0355: a start near it) it pauses
+itself there, so nothing is left to wait for: 50 ms, for a pause of its own while
+it is to play, within a second of the end, not in an interruption. Where the
+request stayed open the 0.3 s remain.
+
+macOS, E-AC-3, 2x -> 1x and skips 6 to 0.3 s before the end: the hold at the end
+0.34-0.42 s -> 0.12-0.18 s. On an Apple TV (A10X, 2026-12-01, the last return to
+1x close to the end of a clip that loops) 0.68 s, of which this should be 0.25 s.
+
+Test: test_ao_avfoundation_short_end.sh.
+---
+ audio/out/ao_avfoundation.m | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index cd0c9dd..8c79347 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -212,6 +212,7 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     int64_t avp_sched_at;        // mp_time_ns() of the scheduled start, or 0
+     int64_t avp_sched_item;      // the item's time then
+     bool avp_eof;
++    bool avp_ended;              // the player was told of the end
+     // After EOF: where the playhead last moved to, and when (mp_time_ns()).
+     int64_t avp_end_pos;
+     int64_t avp_end_moved;
+@@ -306,6 +307,8 @@ - (void)handleRouteChange:(NSNotification *)notification;
+ // At the end of the stream: how long a playhead short of it by less than that
+ // may stand still, and one further away (the stall watchdog acts before that).
+ #define AVP_END_STOP_NS     MP_TIME_MS_TO_NS(300)
++// The same for a player that knows the end and paused itself there.
++#define AVP_END_PAUSED_NS   MP_TIME_MS_TO_NS(50)
+ #define AVP_END_STUCK_NS    MP_TIME_S_TO_NS(60)
+ // History kept behind the loader's read position for offset-0 restarts.
+ #define AVP_ES_HISTORY_BYTES (2 * 1024 * 1024)
+@@ -661,6 +664,7 @@ static void avp_serve_requests(struct ao *ao)
+         // end). Once it plays the request stays open, as before.
+         bool ended = p->avp_eof && p->avp_start_deadline >= 0 &&
+                      dr.currentOffset >= write_head;
++        p->avp_ended |= ended;
+         if (ended || (!dr.requestsAllDataToEndOfResource &&
+             dr.currentOffset >= dr.requestedOffset + (int64_t)dr.requestedLength)) {
+             [req finishLoading];
+@@ -868,8 +872,11 @@ static void avp_check_end(struct ao *ao)
+     }
+     int64_t left = p->es_pts - pos;
+     int64_t still = now - p->avp_end_moved;
++    int64_t stop = p->avp_ended &&
++                   p->player.timeControlStatus == AVPlayerTimeControlStatusPaused
++                   ? AVP_END_PAUSED_NS : AVP_END_STOP_NS;
+     bool stopped = p->avp_start_deadline < 0 &&
+-                   (left < AVP_STALL_MIN_AHEAD_NS ? still >= AVP_END_STOP_NS
++                   (left < AVP_STALL_MIN_AHEAD_NS ? still >= stop
+                                                   : still >= AVP_END_STUCK_NS);
+     if (left > 0 && !stopped)
+         return;
+@@ -977,6 +984,7 @@ static void avp_create_item(struct ao *ao)
+     p->pulled_samples = 0;
+     p->es_dropped_ns = 0;
+     p->avp_eof = false;
++    p->avp_ended = false;
+     p->avp_rate_applied = false;
+     p->avp_start_seeked = false;
+     p->avp_start_plain = false;
+@@ -1018,6 +1026,7 @@ static void avp_teardown_item(struct ao *ao)
+     p->pulled_samples = 0;
+     p->es_dropped_ns = 0;
+     p->avp_eof = false;
++    p->avp_ended = false;
+     p->avp_rate_applied = false;
+     p->avp_start_seeked = false;
+     p->avp_primed_pts = 0;
