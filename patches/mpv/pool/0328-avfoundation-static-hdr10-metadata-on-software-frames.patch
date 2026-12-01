@@ -1,0 +1,146 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:00:00 +0000
+Subject: [PATCH] vo_avfoundation: static HDR10 metadata on software-decoded frames
+
+VideoToolbox gives its frames the stream's mastering display and light levels;
+uploaded ones (AV1 on an Apple TV, VP9 without hardware, a software fallback)
+had none. What mpv fills in for a stream without any is not sent, Dolby Vision
+frames are left alone, and only a change is written to the buffer (test
+test_avf_color_tags.sh).
+---
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 9183ea0..ce71549 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -5566,6 +5566,123 @@ static void set_colorspace_from_attachments(CVPixelBufferRef pixbuf)
+     CGColorSpaceRelease(colorspace);
+ }
+ 
++// --- avf hdr10 static (host-testable; keep freestanding) ---
++// VideoToolbox gives a hardware frame its stream's static HDR10 metadata; a
++// frame decoded in software (AV1 on an Apple TV, VP9, a software fallback or
++// filter) was uploaded without any, so the TV tone-mapped it with its own
++// defaults. What Core Video wants is the payload of the HEVC SEI messages, big
++// endian: the mastering display's chromaticities (green, blue, red, white; x
++// then y, in 1/50000) and luminances (highest then lowest, in 1/10000 cd/m2),
++// and the content's light levels (MaxCLL, MaxFALL, in cd/m2).
++struct avf_hdr10 {
++    float red[2], green[2], blue[2], white[2];
++    float min_luma, max_luma;       // cd/m2
++    float max_cll, max_fall;        // cd/m2
++    float bt2020[8];                // BT.2020's, in the order above
++};
++
++static void avf_put_be(uint8_t *to, int bytes, double value)
++{
++    double top = bytes == 2 ? 65535.0 : 4294967295.0;
++    uint32_t v = value > 0 ? (uint32_t)(value < top ? value + 0.5 : top) : 0;
++    for (int i = 0; i < bytes; i++)
++        to[i] = (uint8_t)(v >> (8 * (bytes - 1 - i)));
++}
++
++// False when the stream has no mastering display metadata. mpv fills in what
++// is missing (BT.2020, PQ's 10000 cd/m2 or MaxCLL, a millionth of a cd/m2,
++// where the metadata's own steps are a ten thousandth), and what it filled in
++// is not the mastering display.
++static bool avf_hdr10_mastering(const struct avf_hdr10 *h, uint8_t out[24])
++{
++    const float *xy[4] = {h->green, h->blue, h->red, h->white};
++    if (!(h->max_luma > 0))
++        return false;
++    for (int i = 0; i < 4; i++) {
++        if (!(xy[i][0] > 0 && xy[i][0] < 1 && xy[i][1] > 0 && xy[i][1] < 1))
++            return false;
++    }
++    const float *given[4] = {h->red, h->green, h->blue, h->white};
++    bool filled = h->min_luma < 2e-6f &&
++                  (h->max_luma >= 9999 || fabsf(h->max_luma - h->max_cll) < 0.5f);
++    for (int i = 0; i < 8; i++)
++        filled = filled && fabsf(given[i / 2][i % 2] - h->bt2020[i]) < 1e-5f;
++    if (filled)
++        return false;
++    for (int i = 0; i < 4; i++) {
++        avf_put_be(out + i * 4, 2, xy[i][0] * 50000.0);
++        avf_put_be(out + i * 4 + 2, 2, xy[i][1] * 50000.0);
++    }
++    avf_put_be(out + 16, 4, h->max_luma * 10000.0);
++    avf_put_be(out + 20, 4, h->min_luma * 10000.0);
++    return true;
++}
++
++static bool avf_hdr10_light_level(const struct avf_hdr10 *h, uint8_t out[4])
++{
++    if (!(h->max_cll > 0))
++        return false;
++    avf_put_be(out, 2, h->max_cll);
++    avf_put_be(out + 2, 2, h->max_fall);
++    return true;
++}
++// --- end avf hdr10 static ---
++
++// Give pixbuf data (size 0: none) under key, or take an earlier one away. A
++// pool buffer keeps what it was given, and only a change is written: setting
++// an attachment on an IOSurface-backed buffer is a kernel round trip.
++static void set_data_attachment(CVPixelBufferRef pixbuf, CFStringRef key,
++                                const uint8_t *data, size_t size)
++{
++    CFTypeRef have = CVBufferGetAttachment(pixbuf, key, NULL);
++    if (!size) {
++        if (have)
++            CVBufferRemoveAttachment(pixbuf, key);
++        return;
++    }
++    if (have && CFGetTypeID(have) == CFDataGetTypeID() &&
++        CFDataGetLength(have) == (CFIndex)size &&
++        memcmp(CFDataGetBytePtr(have), data, size) == 0)
++        return;
++    CFDataRef want = CFDataCreate(NULL, data, size);
++    if (!want)
++        return;
++    CVBufferSetAttachment(pixbuf, key, want, kCVAttachmentMode_ShouldPropagate);
++    CFRelease(want);
++}
++
++// Not for Dolby Vision frames: the RPU describes those.
++static void tag_static_hdr_metadata(CVPixelBufferRef pixbuf,
++                                    const struct mp_image_params *params)
++{
++    uint8_t mastering[24], light[4];
++    size_t mastering_size = 0, light_size = 0;
++    if (params->color.transfer == PL_COLOR_TRC_PQ &&
++        params->repr.sys != PL_COLOR_SYSTEM_DOLBYVISION)
++    {
++        const struct pl_hdr_metadata *m = &params->color.hdr;
++        const struct pl_raw_primaries *b = pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020);
++        struct avf_hdr10 h = {
++            .red = {m->prim.red.x, m->prim.red.y},
++            .green = {m->prim.green.x, m->prim.green.y},
++            .blue = {m->prim.blue.x, m->prim.blue.y},
++            .white = {m->prim.white.x, m->prim.white.y},
++            .min_luma = m->min_luma,
++            .max_luma = m->max_luma,
++            .max_cll = m->max_cll,
++            .max_fall = m->max_fall,
++            .bt2020 = {b->red.x, b->red.y, b->green.x, b->green.y,
++                       b->blue.x, b->blue.y, b->white.x, b->white.y},
++        };
++        mastering_size = avf_hdr10_mastering(&h, mastering) ? sizeof(mastering) : 0;
++        light_size = avf_hdr10_light_level(&h, light) ? sizeof(light) : 0;
++    }
++    set_data_attachment(pixbuf, kCVImageBufferMasteringDisplayColorVolumeKey,
++                        mastering, mastering_size);
++    set_data_attachment(pixbuf, kCVImageBufferContentLightLevelInfoKey,
++                        light, light_size);
++}
++
+ static void tag_pixel_buffer_color_metadata(CVPixelBufferRef pixbuf,
+                                             const struct mp_image_params *params)
+ {
+@@ -6408,6 +6525,7 @@ static CVPixelBufferRef upload_software_frame(struct vo *vo, struct mp_image *mp
+ 
+     CVPixelBufferUnlockBaseAddress(pixbuf, 0);
+     tag_pixel_buffer_color_metadata(pixbuf, &mpi->params);
++    tag_static_hdr_metadata(pixbuf, &mpi->params);
+     if (dovi_rpu)
+         attach_dolby_vision_rpu(vo, pixbuf, dovi_rpu);
+ 

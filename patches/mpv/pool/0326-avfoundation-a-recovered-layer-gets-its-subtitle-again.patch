@@ -1,0 +1,56 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:00:00 +0000
+Subject: [PATCH] vo_avfoundation: a recovered layer gets its subtitle again
+
+Recovering the layers flushes both, and the OSD sample queued on its layer went
+with it: the render thread posts a list only when the OSD changes, so the line
+(or its clear) was not shown until the next change. The next frame carries the
+current one again. An OSD layer that fails alone is flushed, at most twice a
+second; it was never looked at (test test_avf_osd_recovery.sh).
+---
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index f3baaaa..d59301a 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -2527,6 +2527,7 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     // transparent sample (clear_osd_layer). One that never had one stays
+     // empty and costs WindowServer nothing to composite.
+     bool osd_layer_dirty;
++    int64_t last_osd_recovery_ns;
+ 
+     // Subtitles render ahead on the shared pipeline's thread (osd_ahead.h)
+     // and flip_page presents the results. When that thread cannot start,
+@@ -4777,7 +4778,11 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+     p->last_video_enqueue_ns = 0;
+     p->timebase_anchor_valid = false;
+     p->osd_change_id = 0;
+-    p->osd_needs_enqueue = false;
++    // The flush took what the OSD layer had queued. The render thread posts a
++    // list only when the OSD changes, so the next frame carries the subtitle
++    // as it is now (or a clear) again: a change that was queued would
++    // otherwise never be shown.
++    p->osd_needs_enqueue = p->osd_needs_enqueue || p->osd_layer_dirty;
+ 
+     [displayLayer release];
+     [osdLayer release];
+@@ -7806,6 +7811,20 @@ static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
+     if (!osdLayer)
+         return false;
+ 
++    // display_layer_needs_recovery() asks the video layer only. A failed OSD
++    // layer takes no sample until it is flushed; this sample holds all the
++    // OSD shows. One it does not take yet stays due (osd_needs_enqueue).
++    if (display_layer_needs_recovery(osdLayer)) {
++        int64_t now = mp_time_ns();
++        if (!p->last_osd_recovery_ns ||
++            now - p->last_osd_recovery_ns >= MP_TIME_MS_TO_NS(500))
++        {
++            p->last_osd_recovery_ns = now;
++            MP_WARN(vo, "Recovered the OSD layer\n");
++            sample_buffer_renderer_flush(osdLayer);
++        }
++    }
++
+     if (!sample_buffer_renderer_is_ready(osdLayer)) {
+         MP_VERBOSE(vo, "OSD layer not ready; dropping subtitle sample for this frame\n");
+         [osdLayer release];

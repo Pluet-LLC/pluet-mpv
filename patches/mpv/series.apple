@@ -115,3 +115,15 @@
 # its lead in refreshes instead of taking the next pacing point; what was
 # asked of the layer is logged at every cadence (test_avf_vsync_snap.sh).
 0323-avfoundation-keep-the-hand-overs-whole-refresh-lead.patch
+# The kept lead after a late frame and after a seek (test_avf_vsync_snap.sh).
+0324-avfoundation-the-kept-lead-comes-back-after-a-late-frame.patch
+# The frame rate from the frame's duration, the lock on the schedule's first
+# frame (test_avf_vsync_snap.sh).
+0325-avfoundation-the-snap-knows-the-frame-rate-from-the-first-frame.patch
+# The subtitle a layer recovery flushed (test_avf_osd_recovery.sh).
+0326-avfoundation-a-recovered-layer-gets-its-subtitle-again.patch
+# Colour tags of uploaded frames (0327, 0328: test_avf_color_tags.sh).
+0327-avfoundation-sd-and-p3-primaries.patch
+0328-avfoundation-static-hdr10-metadata-on-software-frames.patch
+# Subtitles in Picture in Picture frames (test_avf_pip_composite.sh).
+0329-avfoundation-pip-subtitles-leave-dolby-vision-and-hdr-alone.patch

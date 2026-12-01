@@ -1,0 +1,124 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:00:00 +0000
+Subject: [PATCH] vo_avfoundation: the snap knows the frame rate from the first frame, and takes its lock on the schedule
+
+The snap learned the frame rate from the planned times alone. A file's first
+lock was taken without it (nearest the planned time, not in the middle of the
+lip-sync range), and a seek's gap between the frame shown at once and the one
+the sound starts with went into the running mean: for one to two seconds one
+frame per refresh was not known to be that (no slot rule, no audio speed hint,
+a skip sent two frames into one refresh), and the lock stood on a time that was
+not the schedule's.
+
+- The frame's own duration goes with it: it is the frame rate until spacings
+  are known, and a spacing that is not it (a start, a seek, a dropped frame) is
+  left out of the mean, up to four in a row.
+- The frame that starts the schedule takes the lock again (the second one, or
+  one far after the frame before it while the lock is young).
+- At one frame per refresh a first frame may be shown a refresh earlier than
+  before, as a seek's already was. Without a duration, and once the lock
+  stands, every refresh is as before. No audio is touched.
+
+Simulated, with this code, by test_avf_vsync_snap.sh.
+---
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 923a294..f3baaaa 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -724,6 +724,11 @@ static double avf_servo_rate(int64_t error_ns, double nominal_rate,
+     // In: the lip-sync range (ns the picture may be early, i.e. the sound
+     // late, and late, i.e. the sound early); 0 takes the defaults.
+     int64_t picture_early_ns, picture_late_ns;
++    // In, per frame: how long mpv means to show it (0: not known, and then
++    // only the planned times' spacing tells the frame rate).
++    double duration_ns;
++    double last_duration_ns;    // the frame before's
++    int replans;            // frames in a row whose spacing was not its
+     double frame_ns;        // smoothed spacing of planned times
+     // Drift of shown minus planned, ms per s of planned time (+: the
+     // picture falls behind, a skip will be needed; -: a repeat), measured
+@@ -833,6 +838,17 @@ static void avf_step_note_scores(struct avf_vsync_snap *s)
+         ? fmin(c->repeat, s->best_repeat * (1 + 1.0 / 7200)) : c->repeat;
+ }
+ 
++// How far a frame planned d after one shown for dur is from a whole number of
++// such frames after it, over what the container's rounding and the core's A/V
++// corrections (at most a tenth of a frame) do to it: the frames were not
++// planned one after the other. The first frame of a file or a seek is planned
++// for the moment it is ready and the next one from where the sound starts.
++static bool avf_vsync_replanned(double d, double dur, double period)
++{
++    double n = floor(d / dur + 0.5);
++    return n < 1 || fabs(d - n * dur) * 8 > fmax(dur, period);
++}
++
+ // The refresh (an instant on the grid vsync_ns + k * period_ns) that the frame
+ // planned for target_ns is shown on. vsync_ns is any refresh instant in the
+ // stamps' clock. period_ns <= 0 means no grid: target_ns comes back.
+@@ -867,7 +883,17 @@ static int64_t avf_vsync_snap_refresh(struct avf_vsync_snap *s,
+                                                        : AVF_AV_LATE_PICTURE_NS);
+     const double hi = (double)(s->picture_early_ns > 0 ? s->picture_early_ns
+                                                       : AVF_AV_EARLY_PICTURE_NS);
+-    if (!s->locked || new_period || moved * 8 > period_ns ||
++    const double last_dur = s->last_duration_ns;
++    s->last_duration_ns = s->duration_ns;
++    // A lock taken on a frame that was planned before the sound started says
++    // nothing of the schedule after it: the frame that starts the schedule
++    // takes it again, in a gap that shows no cadence a step could break. That
++    // is the second frame, or (the sound later still) one far after the frame
++    // before it, while the lock is young.
++    bool restart = s->locked && last_dur > 0 && s->frames < AVF_VSYNC_SNAP_ALPHA_DIV &&
++                   (s->frames == 1 || target_ns - s->last_target_ns > last_dur * 1.5) &&
++                   avf_vsync_replanned(target_ns - s->last_target_ns, last_dur, period);
++    if (restart || !s->locked || new_period || moved * 8 > period_ns ||
+         target_ns <= s->last_target_ns ||
+         target_ns - s->last_target_ns > AVF_VSYNC_SNAP_GAP_NS)
+     {
+@@ -877,14 +903,21 @@ static int64_t avf_vsync_snap_refresh(struct avf_vsync_snap *s,
+             s->drift_spans = 0;
+             s->best_skip = s->best_repeat = 0;
+         }
++        // A new file or display mode: the frame's own duration, until its
++        // frames' spacing is known.
++        if (s->frame_ns <= 0)
++            s->frame_ns = s->duration_ns;
+         // New lock: the nearest refresh, offset in (-period/2, period/2];
+-        // at one frame per refresh (known from before this lock), the
++        // at one frame per refresh (known from before this lock, or from the
++        // frame's duration, which a container may round to 1 ms), the
+         // refresh that puts the picture nearest the middle of its lip-sync
+         // range, which leaves the most room for drift either way.
+         s->locked = true;
+         s->period_ns = period_ns;
+         s->lock_ns = off > period_ns / 2 ? off - period_ns : off;
+-        if (avf_vsync_one_to_one(s, period)) {
++        if (avf_vsync_one_to_one(s, period) ||
++            fabs(s->duration_ns - period) < period / 64 + 600000)
++        {
+             double mid = (lo + hi) / 2;
+             s->lock_ns += period * floor((mid - s->lock_ns) / period + 0.5);
+         }
+@@ -893,6 +926,15 @@ static int64_t avf_vsync_snap_refresh(struct avf_vsync_snap *s,
+         s->relocks++;
+     } else {
+         double d = (double)(target_ns - s->last_target_ns);
++        // A spacing that is not the last frame's duration (a start, a seek, a
++        // dropped frame, a late sound) is not the frame rate: it would keep
++        // the running mean off it for a second or two. One that stays is.
++        if (last_dur > 0 && fabs(d - last_dur) * 2 > last_dur) {
++            if (++s->replans <= 4)
++                d = last_dur;
++        } else {
++            s->replans = 0;
++        }
+         s->frame_ns = s->frame_ns > 0 ? s->frame_ns + (d - s->frame_ns) / 16 : d;
+     }
+     s->last_target_ns = target_ns;
+@@ -9607,6 +9649,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     if (p->presentation_host) {
+         // A redraw or a still frame (paused, stepping) is shown at once.
+         if (frame->pts > 0 && !frame->redraw && !frame->still) {
++            p->vsync_snap.duration_ns = frame->duration > 0 ? frame->duration : 0;
+             // --avfoundation-vsync-snap-sample=no: the frame is not read,
+             // and a step then has no hiding place to wait for (it is taken
+             // at the end of the lip-sync range, as for an unreadable frame).

@@ -1288,6 +1288,355 @@ static int lead_cases(void)
     return failures - before;
 }
 
+// --- late frames, seeks and starts (patches 0324 and 0325) ---
+// The VO of lead_run() with frames that start late and a seek: frame 0 is
+// planned for the moment it is ready (as after a seek while playing), frame 1
+// gap_ms after it, when the sound starts, and the rest from there. The frame's
+// own duration goes with it, as from draw_frame(). What is counted is the lead
+// to the stamp and the frames handed over at once; the screen is not in it.
+struct late_case {
+    const char *name;
+    double fps, hz;
+};
+
+struct late_res {
+    int low;                // frames after the event over a refresh under the steady lead
+    int one_low;            // ... under it at all
+    int at_once;            // ... handed over at once, unpaced
+    int odd_gaps, flips;    // after it settled, 200 frames on
+    int relocks;
+    bool one_to_one_lost;
+    double lead_min_ms;     // over the first 30 frames after it
+    uint64_t stamps;
+};
+
+// late_ms: how late the frames at `at` + each of offs start; gap_ms < 0: no
+// seek at the start. With a seek the event is frame 0.
+static struct late_res late_run(const struct late_case *c, int rule, double ppm, double phase0,
+                                const double *late_ms, const int *offs, int lates,
+                                double gap_ms, int frames)
+{
+    struct late_res r = {.lead_min_ms = 1e9, .stamps = 1469598103934665603ull};
+    rng_state = 0x9e3779b97f4a7c15ull;
+    const int64_t p = (int64_t)llround(1e9 / c->hz);
+    const double phase = 0.42, f = 1e9 / c->fps;
+    const int64_t ph = (int64_t)llround(p * phase) - LEAD_EARLY_NS;
+    const int64_t base = 1000000 * p + (int64_t)llround(phase0 * p);
+    const bool seek = gap_ms >= 0;
+    const int at = seek ? 0 : 300;
+    struct avf_vsync_snap s = {0};
+    struct avf_pace_lead l = {0};
+    struct avf_cadence cad = {0};
+    if (seek) {                 // the cadence is known from before it
+        s.frame_ns = f;
+        s.period_ns = p;
+        l.cadence = true;
+    }
+    int64_t free_at = 0, slot = 0, enq_prev = 0, shown_prev = 0;
+    double steady = 0;
+    static double leads[4096], ref[4096];
+    static bool once[4096];
+    for (int n = 0; n < frames; n++) {
+        double j = gauss() * LEAD_JIT_MS * MS;
+        int64_t media = (int64_t)(round((seek ? n - 1 : n) * f / MS) * MS * (1 + ppm * 1e-6));
+        int64_t target = base + media + (seek ? (int64_t)(gap_ms * MS) : 0);
+        int64_t due = target - (int64_t)(128 * MS);
+        if (seek && !n)
+            target = due = base;
+        if (seek && due < base)
+            due = base;
+        int64_t draw = due > free_at ? due : free_at;
+        s.cand = (struct avf_step_cand){0};
+        s.duration_ns = f;
+        int64_t shown = avf_vsync_snap_refresh(&s, target, avf_vsync_floor_div(draw, p) * p, p);
+        int64_t stamp = shown - (int64_t)llround(p * 0.25);
+        r.stamps = hash_add(r.stamps, stamp);
+        int64_t now = draw + (int64_t)llround(LEAD_WORK_MS * MS + j);
+        if (now < draw)
+            now = draw;
+        for (int i = 0; i < lates; i++)
+            if (n == at + offs[i])
+                now += (int64_t)(late_ms[i] * MS);
+        int64_t vs = avf_vsync_floor_div(now, p) * p, t;
+        bool takes = avf_pace_lead_takes(&l, rule, s.frame_ns, (double)p);
+        if (takes)
+            t = avf_pace_lead_ns(&l, now, stamp, shown, vs, p, ph, phase, s.relocks,
+                                 (int64_t)(20 * MS));
+        else
+            t = avf_vsync_pace_ns(now, stamp, vs, p, ph, (int64_t)(20 * MS));
+        if (avf_vsync_one_to_one(&s, (double)p))
+            t = avf_vsync_pace_slot_ns(now, t, slot, p, LEAD_EARLY_NS, stamp, (int64_t)(20 * MS));
+        else if (n && c->hz / c->fps < 1.1)
+            r.one_to_one_lost = true;
+        slot = t > now ? t + LEAD_EARLY_NS : 0;
+        int64_t enq = t > now ? t + LEAD_EARLY_NS : now;
+        free_at = enq + (int64_t)(0.8 * MS);
+        leads[n] = (stamp - enq) / MS;
+        once[n] = t <= now;
+        if (n > at + 200) {
+            avf_cadence_note(&cad, (int)avf_vsync_floor_div(shown - shown_prev + p / 2, p),
+                             (int)avf_vsync_floor_div(enq - enq_prev + p / 2, p),
+                             (int)floor((shown - enq) / (double)p + phase + 0.5), s.frame_ns / p);
+        }
+        enq_prev = enq;
+        shown_prev = shown;
+    }
+    // What the same rule gives the same frame with nothing late (lates < 0).
+    if (lates < 0) {
+        memcpy(ref, leads, sizeof(ref));
+        return r;
+    }
+    // The steady lead: the least before the event (with a seek: well after it).
+    steady = 1e9;
+    for (int n = seek ? 250 : at - 60; n < (seek ? 310 : at); n++)
+        steady = fmin(steady, leads[n]);
+    for (int n = at; n < at + 200; n++) {
+        double want = lates ? ref[n] : steady;
+        r.low += leads[n] < want - p / MS - 4;
+        r.one_low += leads[n] < want - 4;
+        r.at_once += once[n];
+        if (n > at && n < at + 30)
+            r.lead_min_ms = fmin(r.lead_min_ms, leads[n]);
+    }
+    r.odd_gaps = cad.odd_gaps;
+    r.flips = cad.lead_flips;
+    r.relocks = s.relocks;
+    return r;
+}
+
+static int late_cases(void)
+{
+    int before = failures;
+    char what[256];
+    const double n = 1000.0 / 1001;
+    const struct late_case cases[] = {
+        {"29.97 on 59.94", 30 * n, 60 * n}, {"30 on 60", 30, 60}, {"25 on 50", 25, 50},
+    };
+    static const double ppms[] = {-50, -15, -5, 0, 5, 15, 50};
+    static const struct { const char *name; int n; double ms[3]; int at[3]; } hits[] = {
+        {"20", 1, {20}, {0}}, {"30", 1, {30}, {0}}, {"40", 1, {40}, {0}}, {"60", 1, {60}, {0}},
+        {"80", 1, {80}, {0}}, {"100", 1, {100}, {0}}, {"120", 1, {120}, {0}},
+        {"160", 1, {160}, {0}},
+        {"60, 60 two later", 2, {60, 60}, {0, 2}}, {"80, 40 next", 2, {80, 40}, {0, 1}},
+        {"60, 30, 60", 3, {60, 30, 60}, {0, 3, 8}}, {"100, 20 four later", 2, {100, 20}, {0, 4}},
+    };
+    static const double gaps[] = {0, 5, 10, 15, 22, 33.4, 40, 45, 60, 80, 100, 120, 150, 200,
+                                  300, 400};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const struct late_case *c = &cases[i];
+        for (size_t h = 0; h < sizeof(hits) / sizeof(hits[0]) + sizeof(gaps) / sizeof(gaps[0]); h++) {
+            bool seek = h >= sizeof(hits) / sizeof(hits[0]);
+            double gap = seek ? gaps[h - sizeof(hits) / sizeof(hits[0])] : -1;
+            int runs = 0, low_o = 0, low_a = 0, worst_o = 0, worst_a = 0, one_o = 0, one_a = 0;
+            int once_o = 0, once_a = 0, odd_o = 0, odd_a = 0, flips = 0, may = 0;
+            double min_o = 1e9, min_a = 1e9;
+            bool stamps = true;
+            for (size_t k = 0; k < sizeof(ppms) / sizeof(ppms[0]); k++) {
+                for (int q = 0; q < 32; q++) {
+                    const double *ms = seek ? NULL : hits[h].ms;
+                    const int *at = seek ? NULL : hits[h].at;
+                    int m = seek ? 0 : hits[h].n;
+                    late_run(c, AVF_PACE_RULE_NEXT, ppms[k], q / 32.0, NULL, NULL, -1, gap, 900);
+                    struct late_res o = late_run(c, AVF_PACE_RULE_NEXT, ppms[k], q / 32.0, ms, at,
+                                                 m, gap, 900);
+                    late_run(c, AVF_PACE_RULE_AUTO, ppms[k], q / 32.0, NULL, NULL, -1, gap, 900);
+                    struct late_res a = late_run(c, AVF_PACE_RULE_AUTO, ppms[k], q / 32.0, ms, at,
+                                                 m, gap, 900);
+                    runs++;
+                    stamps &= o.stamps == a.stamps;
+                    low_o += o.low;
+                    low_a += a.low;
+                    worst_o = o.low > worst_o ? o.low : worst_o;
+                    worst_a = a.low > worst_a ? a.low : worst_a;
+                    one_o += o.one_low;
+                    one_a += a.one_low;
+                    once_o += o.at_once;
+                    once_a += a.at_once;
+                    odd_o += o.odd_gaps;
+                    odd_a += a.odd_gaps;
+                    flips += a.flips;
+                    may += 3;
+                    min_o = fmin(min_o, o.lead_min_ms);
+                    min_a = fmin(min_a, a.lead_min_ms);
+                }
+            }
+            char name[64];
+            if (seek)
+                snprintf(name, sizeof(name), "seek, sound after %.1f ms", gap);
+            else
+                snprintf(name, sizeof(name), "late by %s ms", hits[h].name);
+            printf("late %-15s %-26s frames over a refresh under the steady lead: next "
+                   "%.1f a run (worst %d), kept %.1f (worst %d); under at all %.1f, %.1f; at once %d -> %d; least lead %.0f -> %.0f ms; odd gaps "
+                   "later %d -> %d\n", c->name, name, low_o / (double)runs, worst_o,
+                   low_a / (double)runs, worst_a, one_o / (double)runs, one_a / (double)runs, once_o, once_a, min_o, min_a, odd_o, odd_a);
+            snprintf(what, sizeof(what), "late %s, %s: the lead is back as soon as with the next "
+                     "point (worst %d against %d frames)", c->name, name, worst_a, worst_o);
+            check(low_a <= low_o + runs && worst_a <= worst_o + 4 && once_a <= once_o + runs / 20 &&
+                  min_a >= min_o - 1e3 / c->hz - 1, what);
+            snprintf(what, sizeof(what), "late %s, %s: no flip-flop after it (%d odd gaps, %d flips)",
+                     c->name, name, odd_a, flips);
+            check(stamps && odd_a <= may, what);
+        }
+    }
+    return failures - before;
+}
+
+// Starts at one frame per refresh. Fresh: nothing known, the frame's duration
+// (exact, or rounded to 1 ms as a container without a frame rate gives it);
+// seek: the cadence known. The first frame is planned for when it is ready and
+// the second from the sound's start, gap_ms later (-1: the frames are planned
+// one after the other from the first). Passthrough, a cut every 5 s. Where the
+// picture settles against the sound, the steps of the first 62 s, and whether
+// the frames go one per refresh from the second on.
+struct start_res {
+    int runs, wrong_rate, steps_early, stepped, uneven, outside;
+    double off_mid;         // mean distance from the middle of the range, ms
+};
+
+static struct start_res start_run(double fps, double hz, double ppm, double gap_ms, bool known,
+                                  bool rounded, bool duration, int runs)
+{
+    struct start_res r = {.runs = runs};
+    const double p0 = 1e9 / hz, f = 1e9 / fps * (1 + ppm * 1e-6);
+    const int64_t p = (int64_t)llround(p0);
+    const int frames = (int)(62 * fps);
+    rng_state = 0x9e3779b97f4a7c15ull;
+    for (int t = 0; t < runs; t++) {
+        struct avf_vsync_snap s = {.picture_early_ns = 60000000, .picture_late_ns = 25000000};
+        if (known) {
+            s.frame_ns = 1e9 / fps;
+            s.period_ns = p;
+        }
+        int64_t vs = 1000000000, t0 = vs + 5000 * p + (int64_t)((rnd() + 1) / 2 * p);
+        int64_t prev = 0;
+        bool wrong = false, uneven = false, out = false;
+        int early = 0;
+        double av = 0;
+        for (int i = 0; i < frames; i++) {
+            int64_t media = (int64_t)(round(((gap_ms >= 0 ? i - 1 : i) * 1e9 / fps) / MS) * MS *
+                                      (1 + ppm * 1e-6));
+            int64_t target = gap_ms < 0 || i ? t0 + (gap_ms < 0 ? 0 : (int64_t)(gap_ms * MS)) + media
+                                             : t0;
+            target += (int64_t)(rnd() * 0.3 * MS);
+            s.cand = (struct avf_step_cand){.valid = true, .skip = 20, .repeat = 20,
+                                            .kind = i % (int)(5 * fps) == (int)(5 * fps) - 1};
+            s.duration_ns = !duration ? 0 : rounded ? (i % 3 ? 42 : 41) * MS * (24 / fps) : 1e9 / fps;
+            int before = s.reslots;
+            int64_t shown = avf_vsync_snap_refresh(&s, target, vs, p);
+            if (i >= 2 && s.reslots == before && shown - prev != p)
+                uneven = true;
+            prev = shown;
+            if (i >= 2 && !avf_vsync_one_to_one(&s, (double)p) && !rounded)
+                wrong = true;
+            if (i == 60) {
+                av = -s.lock_ns / MS;
+                early = s.reslots;
+            }
+            out |= i > 60 && (s.lock_ns > 60e6 + p / 2 || s.lock_ns < -25e6 - p / 2);
+        }
+        (void)f;
+        r.wrong_rate += wrong;
+        r.uneven += uneven;
+        r.steps_early += early > 0;
+        r.stepped += s.reslots > 0;
+        r.outside += out;
+        r.off_mid += fabs(av + 17.5) / runs;
+    }
+    return r;
+}
+
+static int start_cases(void)
+{
+    int before = failures;
+    char what[256];
+    const double n = 1000.0 / 1001;
+    static const double gaps[] = {-1, 20, 41.7, 60, 100, 180, 250, 319, 400};
+    const struct { const char *name; double fps, hz; } cases[] = {
+        {"23.976 on 23.976", 24 * n, 24 * n}, {"25 on 25", 25, 25},
+        {"50 on 50", 50, 50}, {"59.94 on 59.94", 60 * n, 60 * n},
+    };
+    static const double ppms[] = {-50, -14, 0, 14, 50};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int kind = 0; kind < 3; kind++) {      // fresh, fresh rounded, seek
+            if (kind == 1 && i)
+                continue;
+            int stepped_o[51] = {0}, stepped_a[51] = {0};
+            for (size_t k = 0; k < sizeof(ppms) / sizeof(ppms[0]); k++) {
+                struct start_res a = {0}, o = {0};
+                for (size_t g = 0; g < sizeof(gaps) / sizeof(gaps[0]); g++) {
+                    struct start_res x = start_run(cases[i].fps, cases[i].hz, ppms[k], gaps[g],
+                                                   kind == 2, kind == 1, true, 150);
+                    struct start_res y = start_run(cases[i].fps, cases[i].hz, ppms[k], gaps[g],
+                                                   kind == 2, kind == 1, false, 150);
+#define ADD(to, v) (to.runs += v.runs, to.wrong_rate += v.wrong_rate, to.uneven += v.uneven, \
+                    to.steps_early += v.steps_early, to.stepped += v.stepped, \
+                    to.outside += v.outside, to.off_mid += v.off_mid / 9)
+                    ADD(a, x);
+                    ADD(o, y);
+#undef ADD
+                }
+                printf("start %-17s %-13s %+3.0f ppm: steps in 62 s %4.1f%% -> %4.1f%% (in 2.5 s "
+                       "%4.1f%% -> %4.1f%%), not 1:1 %5.1f%% -> %4.1f%%, off the middle %4.1f -> "
+                       "%4.1f ms, uneven %.1f%% -> %.1f%%\n", cases[i].name,
+                       kind == 0 ? "file" : kind == 1 ? "file, rounded" : "seek", ppms[k],
+                       100.0 * o.stepped / o.runs, 100.0 * a.stepped / a.runs,
+                       100.0 * o.steps_early / o.runs, 100.0 * a.steps_early / a.runs,
+                       100.0 * o.wrong_rate / o.runs, 100.0 * a.wrong_rate / a.runs,
+                       o.off_mid, a.off_mid, 100.0 * o.uneven / o.runs, 100.0 * a.uneven / a.runs);
+                snprintf(what, sizeof(what), "start %s kind %d %+.0f ppm: one frame per refresh "
+                         "from the second on, the rate known at once, no step while it settles",
+                         cases[i].name, kind, ppms[k]);
+                // Its half refresh: what centring can do; more than that is a
+                // lock on a time that was not the schedule's.
+                check(a.uneven == 0 && a.wrong_rate == 0 && a.steps_early <= o.steps_early &&
+                      a.steps_early * 500 <= a.runs && a.outside <= o.outside &&
+                      a.off_mid <= o.off_mid + 0.3 &&
+                      a.off_mid < 1e3 / cases[i].hz / 4 + 1.5, what);
+                stepped_o[(int)fabs(ppms[k])] += o.stepped;
+                stepped_a[(int)fabs(ppms[k])] += a.stepped;
+            }
+            // A refresh of drift is a step, so on average one start in
+            // refresh / drift of the minute has one. A lock off the middle
+            // has them all on one side of the drift instead: both sides taken
+            // together.
+            for (int d = 0; d <= 50; d++) {
+                snprintf(what, sizeof(what), "start %s kind %d +-%d ppm: steps in the first minute "
+                         "%d -> %d", cases[i].name, kind, d, stepped_o[d], stepped_a[d]);
+                check(stepped_a[d] <= stepped_o[d] &&
+                      stepped_a[d] <= 2 * 9 * 150 * (d * 0.062 * cases[i].hz / 1000 + 0.04), what);
+            }
+        }
+    }
+    // With the lock taken and every duration as planned, the duration changes
+    // nothing: the same refreshes at every cadence, dropped frames included
+    // but for the frame rate they used to shake.
+    const double all[][2] = {{24 * n, 24 * n}, {24 * n, 60 * n}, {25, 50}, {30 * n, 60 * n},
+                             {25, 60}, {50, 50}, {60 * n, 60 * n}};
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        for (int q = 0; q < 8; q++) {
+            uint64_t h[2];
+            for (int d = 0; d < 2; d++) {
+                struct avf_vsync_snap s = {.frame_ns = 1e9 / all[i][0],
+                                           .period_ns = (int64_t)llround(1e9 / all[i][1])};
+                int64_t p = s.period_ns;
+                h[d] = 1469598103934665603ull;
+                rng_state = 0x9e3779b97f4a7c15ull;
+                for (int j = 0; j < 20000; j++) {
+                    int64_t target = 1000000 * p + q * p / 8 +
+                        (int64_t)(round(j * 1e9 / all[i][0] / MS) * MS * (1 + 15e-6));
+                    s.duration_ns = d ? 1e9 / all[i][0] : 0;
+                    h[d] = hash_add(h[d], avf_vsync_snap_refresh(&s, target, 0, p));
+                }
+            }
+            snprintf(what, sizeof(what), "start %.3f on %.3f phase %d/8: with the frame rate known "
+                     "and nothing planned anew every refresh is as without durations",
+                     all[i][0], all[i][1], q);
+            check(h[0] == h[1], what);
+        }
+    }
+    return failures - before;
+}
+
 // --- the cadence counts and the hand-over ring ---
 static int hand_cases(void)
 {
@@ -1907,6 +2256,9 @@ int main(void)
     failures += slot_cases();
     // 17c. The whole-refresh lead: lead_cases().
     failures += lead_cases();
+    // 17d. Late frames, seeks and starts: late_cases(), start_cases().
+    failures += late_cases();
+    failures += start_cases();
     failures += hand_cases();
 
     // 17c. The drop recorder: the ring keeps the newest 96 in order; every
