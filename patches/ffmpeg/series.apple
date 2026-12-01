@@ -52,3 +52,6 @@
 # reference pictures (tests test_vt_recover_devices.sh,
 # test_h264_skip_picture.sh).
 0315-videotoolbox-a-refused-picture-on-devices-that-differ.patch
+# 0315 by the time decoding again takes, not one at a time
+# (test_vt_recover_devices.sh).
+0316-videotoolbox-estimate-the-time-of-decoding-again.patch

@@ -180,6 +180,7 @@ static int h264_repeat(AVCodecContext *c, uint8_t **data, int *size)
 static struct internal in = { &vt };
 static AVCodecContext avctx = { &in };
 static unsigned flushes;
+static int64_t time_again;
 
 static void reset(bool hevc)
 {
@@ -205,6 +206,7 @@ static int send_(Pic p, bool leading, bool nonref)
         .flushes = flushes, .start = p.key, .idr = p.idr, .reference = !nonref, .leading = leading,
         .frame = true, .hevc = session.hevc ? &h : NULL, .nal_unit_type = nonref ? 0 : 1,
         .repeat = session.hevc || p.idr ? NULL : h264_repeat,
+        .time_again = time_again,
     };
     int ret;
 
@@ -280,6 +282,35 @@ int main(void)
             CHECK(gop(60, 60, 30, NULL) == !hevc);
             CHECK(decoded_again == 30 && sessions == 1);
         }
+
+        // One at a time a picture takes 5 ms, but 1 ms with others behind it
+        // (a small one, 2026-12-01: 99 in 61 ms): decoded again at once.
+        for (device = HARD; device <= ANEW; device++) {
+            reset(hevc);
+            session_ms = 5;
+            time_again = 1000;
+            CHECK(gop(0, 60, -1, NULL) == 0);
+            CHECK(gop(60, 100, 99, NULL) == !hevc);
+            CHECK(decoded_again == 99 && sessions == 1 && !vt.waiting);
+            // and not where that takes long too
+            time_again = 3000;
+            CHECK(send_((Pic){ .id = 160, .ref = 159 - !hevc, .damaged = 1 }, false, false) < 0);
+            CHECK(vt.waiting);
+            time_again = 0;
+        }
+
+        // The damaged picture is a keyframe, and the ones behind it are shown
+        // before it: what they refer to is there when it was waited for.
+        device = HARD;
+        reset(hevc);
+        session_ms = 5;
+        CHECK(gop(0, 60, -1, NULL) == 0);
+        CHECK(send_((Pic){ .id = 60, .ref = -1, .key = 1, .damaged = 1 }, false, false) < 0);
+        CHECK(vt.waiting);
+        CHECK(send_((Pic){ .id = 61, .ref = 59 }, true, false) == 0);
+        CHECK(send_((Pic){ .id = 62, .ref = 59 }, true, false) == 0);
+        CHECK(send_((Pic){ .id = 63, .ref = 60 }, false, false) == 0);
+        CHECK(decoded_again == 61);
 
         // Nothing is left to wait for after a keyframe or a seek.
         device = HARD;

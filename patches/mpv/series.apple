@@ -156,3 +156,8 @@
 # starts at 59.94 Hz (test_avf_vsync_snap.sh).
 0351-avfoundation-judge-the-rest-of-a-window-with-a-late-frame.patch
 0352-avfoundation-first-generation-start-point-at-60-hz.patch
+# The passthrough sink opened shortly before the end of the stream
+# (test_ao_avfoundation_short_end.sh).
+0355-avfoundation-a-passthrough-start-near-the-end.patch
+# 0352, also where the old point was saved (test_avf_vsync_snap.sh).
+0356-avfoundation-saved-points-of-the-first-generation-at-60-hz.patch

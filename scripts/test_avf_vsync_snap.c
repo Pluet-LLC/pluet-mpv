@@ -907,6 +907,19 @@ static int pace_cases(void)
                   avf_vsync_pace_first(false, 16683000, &dir) == 0.42 && dir == -1 &&
                   avf_vsync_pace_first(false, 41709000, &dir) == 0.42 && dir == -1,
                   "pace: every other start as it was");
+            // 29.97 and 25 fps on 59.94 and 60 Hz too: it is the refresh that
+            // says. What was held or left at the points that drop there is not
+            // taken up again; everything else that was saved is.
+            check(avf_vsync_pace_first(true, 16666667, &dir) == 0.25 &&
+                  !avf_vsync_pace_saved(true, 16683000, 0.05) &&
+                  !avf_vsync_pace_saved(true, 16666667, 4 / 24.0) &&
+                  avf_vsync_pace_saved(true, 16683000, 5 / 24.0) &&
+                  avf_vsync_pace_saved(true, 16683000, 0.25) &&
+                  avf_vsync_pace_saved(true, 16683000, 0) &&
+                  avf_vsync_pace_saved(true, 20000000, 0.05) &&
+                  avf_vsync_pace_saved(true, 41709000, 0.05) &&
+                  avf_vsync_pace_saved(false, 16683000, 0.05),
+                  "pace: a saved point that drops on the 1st generation at 60 Hz is not taken up");
         }
         // A clean device whose leads change as often keeps its point.
         int kept = 0, moved = 0, minute = 0;

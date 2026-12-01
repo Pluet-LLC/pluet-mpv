@@ -1,0 +1,61 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] avfoundation: a passthrough start near the end of the stream
+
+Opened with less than about two seconds of the stream left (a skip near the end,
+or passthrough again after another speed), AVPlayer does not begin: it waits for
+more of the endless resource it was told of, "playback did not engage" after two
+seconds, and the picture stood for that long, the end came five seconds late or
+not at all. Seen on an Apple TV (tvOS 27.3, 2026-12-01: 3.1 s at the last of ten
+speed changes, at the end of the clip) and on macOS every time.
+
+Finish the request at the end of what there is once the stream ended, as long as
+the player does not play yet; a request of one that plays stays open as before.
+And a start at a time (--ao-avfoundation-compressed-start) is not held back for
+half a second of stream when there won't be more, nor for a moment that is
+past the end.
+
+macOS, E-AC-3, 11 skips to 6 to 0.3 s before the end, and the same with 2x -> 1x:
+longest hold 1.8 to 2.4 s in 8 of 22, no end within 5 s in 5 of 22 -> 0.42 s (the
+last picture until the end) and the end every time. Test:
+test_ao_avfoundation_short_end.sh.
+---
+ audio/out/ao_avfoundation.m | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 2830082..cd0c9dd 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -655,8 +655,14 @@ static void avp_serve_requests(struct ao *ao)
+             [reqs removeObjectAtIndex:i];
+             continue;
+         }
+-        if (!dr.requestsAllDataToEndOfResource &&
+-            dr.currentOffset >= dr.requestedOffset + (int64_t)dr.requestedLength) {
++        // At the end of the stream there is nothing more to come, and of less
++        // than about two seconds the player does not begin to play while it
++        // waits for more (a skip, or passthrough again, shortly before the
++        // end). Once it plays the request stays open, as before.
++        bool ended = p->avp_eof && p->avp_start_deadline >= 0 &&
++                     dr.currentOffset >= write_head;
++        if (ended || (!dr.requestsAllDataToEndOfResource &&
++            dr.currentOffset >= dr.requestedOffset + (int64_t)dr.requestedLength)) {
+             [req finishLoading];
+             [reqs removeObjectAtIndex:i];
+             continue;
+@@ -700,9 +706,13 @@ static bool avp_schedule_start(struct ao *ao, int64_t now)
+         p->avp_start_deadline = now + AVP_START_GRACE_NS;
+     int64_t at = now + AVP_SCHEDULE_NS;
+     int64_t item = p->opt_compressed_start == AVP_START_JOIN ? at - p->avp_clock0 : 0;
++    if (p->avp_eof && item >= p->es_pts) {
++        p->avp_start_plain = true;      // nothing is left to join
++        return false;
++    }
+     if (p->item.status != AVPlayerItemStatusReadyToPlay ||
+         p->player.status != AVPlayerStatusReadyToPlay ||
+-        item > p->es_pts - AVP_START_MIN_NS / 2)
++        (item > p->es_pts - AVP_START_MIN_NS / 2 && !p->avp_eof))
+     {
+         if (now < p->avp_start_deadline)
+             return true;

@@ -1,0 +1,128 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] avcodec/videotoolbox: estimate the time of decoding again
+
+0315 on both Apple TVs (2026-12-01): a damaged keyframe of a 320x180 HEVC stream
+was waited for (99 pictures, by what one takes at a time over 0.2 s; they were
+decoded again in 61 ms), and behind it the pictures that are shown before it were
+left out with it: 0.04 -> 0.21 s and 10 errors on an A12, 0.08 -> 0.13 s on an
+A10X.
+
+Estimate by the picture's size what decoding again takes one after the other, as
+measured on both (the least of the two counts); and when a keyframe that was
+waited for has another in its place, the pictures shown before it have what
+they refer to.
+
+Forced to wait on macOS: 0.24 s and 10 errors -> 0.13 s and 2; not forced 0
+errors, as 0311 (test_vt_recover_devices.sh).
+---
+ libavcodec/videotoolbox.c | 26 +++++++++++++++++++++++---
+ libavcodec/vt_internal.h  |  1 +
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
+index 30715ec..03ca84a 100644
+--- a/libavcodec/videotoolbox.c
++++ b/libavcodec/videotoolbox.c
+@@ -563,6 +563,14 @@ static int videotoolbox_hevc_skip_picture(const HEVCContext *s, HEVCSkipPicture
+ 
+ static int videotoolbox_h264_repeat_picture(AVCodecContext *avctx, uint8_t **data, int *size);
+ 
++// What decoding a picture again takes, with others behind it. Measured on an
++// A10X and an A12: 0.4 to 0.9 ms a small one, and 1.0 to 1.4 pixels a nanosecond
++// at 1080p and 4K.
++static int64_t videotoolbox_time_again(const AVCodecContext *avctx)
++{
++    return FFMAX(900, (int64_t)avctx->coded_width * avctx->coded_height / 1000);
++}
++
+ static void videotoolbox_forget_pictures(VTContext *vtctx)
+ {
+     for (int i = 0; i < vtctx->nb_kept; i++)
+@@ -1627,6 +1635,8 @@ typedef struct VTPicture {
+     // H.264: writes a picture that repeats another in this one's place, where
+     // that can be done (in the bitstream buffer without data)
+     int (*repeat)(AVCodecContext *avctx, uint8_t **data, int *size);
++    // What decoding one of its size again takes, at the most (us; 0: not known)
++    int64_t time_again;
+     const HEVCContext *hevc;
+     int nal_unit_type, temporal_id;
+ } VTPicture;
+@@ -1945,6 +1955,7 @@ static void videotoolbox_make_pending(AVCodecContext *avctx, const VTPicture *pi
+     av_freep(&vtctx->pending.data);
+     vtctx->pending.leading = 0;
+     vtctx->pending_at      = vtctx->nb_kept;
++    vtctx->pending_start   = pic->start;
+     if (!pic->reference)
+         return;
+     if (pic->repeat) {
+@@ -1985,6 +1996,8 @@ static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
+     int64_t start = av_gettime_relative();
+     int nb = vtctx->nb_kept;
+     bool lost = vtctx->lost, intact = lost;
++    bool starts = pic->start; // what is before it is decoded too
++    int64_t time_again = vtctx->decode_time;
+     const char *done;
+ 
+     if (vtctx->recoveries >= MAX_RECOVERIES || vtctx->recovery_time >= MAX_RECOVERY_TIME)
+@@ -1993,6 +2006,10 @@ static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
+         return ret;
+     vtctx->recoveries++;
+ 
++    // (One at a time they take longer than one after the other.)
++    if (pic->time_again && pic->time_again < time_again)
++        time_again = pic->time_again;
++
+     if (vtctx->waiting && !lost) {
+         // The session refuses the one after it too. Another one, without the
+         // reference pictures, takes it or not, at once; where not, it won't
+@@ -2011,8 +2028,9 @@ static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
+         videotoolbox_keep_pending(vtctx);
+         nb     = vtctx->nb_kept;
+         intact = true;
++        starts = vtctx->pending_start;
+     } else if (!lost && !vtctx->replay_only && !pic->leading && (pic->hevc || pic->repeat) &&
+-               vtctx->timed >= PROVEN_PICTURES && nb * vtctx->decode_time > MAX_HOLD_TIME) {
++               vtctx->timed >= PROVEN_PICTURES && nb * time_again > MAX_HOLD_TIME) {
+         videotoolbox_make_pending(avctx, pic);
+         vtctx->waiting         = true;
+         vtctx->reconfig_needed = false;
+@@ -2029,8 +2047,8 @@ static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
+         goto fail;
+ 
+     // Pictures shown before the first one refer to what was before it.
+-    vtctx->skip_leading = !pic->start;
+-    if (pic->leading) {
++    vtctx->skip_leading = !starts;
++    if (pic->leading && !starts) {
+         done = "left it and the others shown before the keyframe out";
+         goto done;
+     }
+@@ -2156,6 +2174,7 @@ static int videotoolbox_h264_end_frame(AVCodecContext *avctx)
+     pic.start   = h->picture_idr || (pkt && (pkt->flags & AV_PKT_FLAG_KEY) && pic.reference &&
+                                       cur->f->pict_type == AV_PICTURE_TYPE_I);
+     pic.leading = !pic.start && cur->poc < vtctx->poc_start;
++    pic.time_again = videotoolbox_time_again(avctx);
+     if (pic.frame && !pic.idr)
+         pic.repeat = videotoolbox_h264_repeat_picture;
+     if (pic.start)
+@@ -2391,6 +2410,7 @@ static int videotoolbox_hevc_end_frame(AVCodecContext *avctx)
+         .flushes = h->nb_flushes,
+         .frame   = true,
+         .hevc    = h,
++        .time_again = videotoolbox_time_again(avctx),
+     };
+     int ret, type;
+ 
+diff --git a/libavcodec/vt_internal.h b/libavcodec/vt_internal.h
+index 3c8462a..4789cfc 100644
+--- a/libavcodec/vt_internal.h
++++ b/libavcodec/vt_internal.h
+@@ -86,6 +86,7 @@ typedef struct VTContext {
+     // behind it, if they are refused too.
+     struct VTKeptPicture        pending;
+     int                         pending_at;
++    bool                        pending_start;  // it was one to start from
+     bool                        waiting;        // for what becomes of the next one
+     bool                        replay_only;    // the next ones are refused
+     bool                        needs_refs;     // H.264: a missing one is not concealed

@@ -1,0 +1,83 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] vo_avfoundation: pacing: what the 1st generation saved at 60 Hz
+
+0352's start point for refreshes over 57 Hz (by the refresh, so for 29.97, 25 and
+23.976 fps there too) is the one that was measured clean, on the device too
+(1st generation Apple TV 4K, 2026-12-01: 59.94 fps 28 to 57 drops a minute -> 0
+to 3; 29.97 fps 48 to 62 odd holds of 1,830 at 0.05, none at 0.25 and 0.42). But
+a TV that was used before has its old point saved: 29.97 fps never moves it, as a
+frame that comes early is no drop, and holds it as clean after four minutes.
+Points under 0.2 saved there aren't taken up again.
+
+Test: test_avf_vsync_snap.sh.
+---
+ video/out/vo_avfoundation.m | 26 ++++++++++++++++++--------
+ 1 file changed, 18 insertions(+), 8 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 4384665..0e8b05c 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -1894,6 +1894,15 @@ static double avf_vsync_pace_first(bool first_gen, int64_t period_ns, int *dir)
+     return period_ns < 17500000 ? 0.25 : 0.05;
+ }
+ 
++// Whether a saved point is one to start from. A frame that comes a refresh early
++// at two refreshes a frame is no drop: 29.97 on 59.94 was held at the 1st
++// generation's old point (1% of its frames early), as clean, and the points next
++// to it drop as well (see above). What was measured there says nothing there.
++static bool avf_vsync_pace_saved(bool first_gen, int64_t period_ns, double phase)
++{
++    return !first_gen || period_ns >= 17500000 || phase <= 0 || phase >= 0.2;
++}
++
+ // The search's state as one line of text (no newline), for the VO to keep
+ // between runs per display mode, and back. Rates are per million frames.
+ static int avf_vsync_pace_print(const struct avf_vsync_pace *s, char *buf, size_t size)
+@@ -4347,16 +4356,16 @@ static void vsync_wait_until(int64_t at)
+     }
+ }
+ 
+-static double vsync_pace_device_default(int64_t period, int *dir)
++static bool vsync_first_gen(void)
+ {
+-    bool first_gen = false;
+ #if TARGET_OS_TV
+     char model[64] = {0};
+     size_t size = sizeof(model) - 1;
+-    first_gen = sysctlbyname("hw.machine", model, &size, NULL, 0) == 0 &&
+-                strcmp(model, "AppleTV6,2") == 0;
++    return sysctlbyname("hw.machine", model, &size, NULL, 0) == 0 &&
++           strcmp(model, "AppleTV6,2") == 0;
++#else
++    return false;
+ #endif
+-    return avf_vsync_pace_first(first_gen, period, dir);
+ }
+ 
+ // --avfoundation-vsync-snap-pace-file (avf_vsync_pace_file_read()): read
+@@ -4412,11 +4421,12 @@ static void vsync_pace_setup(struct vo *vo, int64_t period)
+     if (opt >= 0) {
+         avf_vsync_pace_start(&p->vsync_pace, opt, -1);
+         p->vsync_pace_origin = "option";
+-    } else if (vsync_pace_load(vo, period)) {
++    } else if (vsync_pace_load(vo, period) &&
++               avf_vsync_pace_saved(vsync_first_gen(), period, p->vsync_pace.phase)) {
+         p->vsync_pace_origin = "file";
+     } else {
+         int dir;
+-        double phase = vsync_pace_device_default(period, &dir);
++        double phase = avf_vsync_pace_first(vsync_first_gen(), period, &dir);
+         avf_vsync_pace_start(&p->vsync_pace, phase, dir);
+         p->vsync_pace_origin = "default";
+     }
+@@ -10447,7 +10457,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         .vsync_snap_lead = 0.25,
+         // No one enqueue point is clean on every Apple TV (see "avf vsync
+         // snap"): the point is the one auto pacing saved for the display
+-        // mode, else the device's default (vsync_pace_device_default()),
++        // mode, else the device's default (avf_vsync_pace_first()),
+         // and auto moves it when the layer drops frames there.
+         .vsync_snap_pace = AVF_VSYNC_PACE_AUTO,
+         .vsync_snap_pace_phase = -1,
