@@ -1,0 +1,52 @@
+From: luoye-cpu <3412829159@qq.com>
+Date: Mon, 16 Nov 2026 10:09:14 +0800
+Subject: [PATCH] avutil/hdr_dynamic_metadata: tolerate zero padding past the
+ payload
+
+Backport of upstream df1bb639853d577296972ed41ccf2eb6c398f262 (without its
+change to the libavutil unit test, which n8.0.1 does not have).
+
+Some phone-recorded HDR10+ HEVC streams fail to decode entirely.
+av_dynamic_hdr_plus_from_t35() returns AVERROR(EINVAL) for a payload
+longer than AV_HDR_PLUS_MAX_PAYLOAD_SIZE (907 bytes). The HEVC SEI path
+only skips AVERROR_INVALIDDATA NAL units (unless AV_EF_EXPLODE is set),
+so the EINVAL aborts the packet and every picture after it.
+
+Accept an oversized payload only when every byte beyond the limit is
+zero, then parse the first 907 bytes; a non-zero excess byte returns
+AVERROR_INVALIDDATA. The retained bytes still go through the existing
+field validation, and the clamp precedes memcpy(), so the stack buffer
+stays bounded as before.
+
+scripts/test_hevc_padded_metadata.sh.
+---
+ libavutil/hdr_dynamic_metadata.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/libavutil/hdr_dynamic_metadata.c b/libavutil/hdr_dynamic_metadata.c
+index 7033f06..dc64637 100644
+--- a/libavutil/hdr_dynamic_metadata.c
++++ b/libavutil/hdr_dynamic_metadata.c
+@@ -63,13 +63,20 @@ int av_dynamic_hdr_plus_from_t35(AVDynamicHDRPlus *s, const uint8_t *data,
+ {
+     uint8_t padded_buf[AV_HDR_PLUS_MAX_PAYLOAD_SIZE + AV_INPUT_BUFFER_PADDING_SIZE];
+     GetBitContext gbc, *gb = &gbc;
++    size_t i;
+     int ret;
+ 
+     if (!s)
+         return AVERROR(ENOMEM);
+ 
+-    if (size > AV_HDR_PLUS_MAX_PAYLOAD_SIZE)
+-        return AVERROR(EINVAL);
++    if (size > AV_HDR_PLUS_MAX_PAYLOAD_SIZE) {
++        /* Tolerate an all-zero excess beyond the maximum payload size. */
++        for (i = AV_HDR_PLUS_MAX_PAYLOAD_SIZE; i < size; i++) {
++            if (data[i])
++                return AVERROR_INVALIDDATA;
++        }
++        size = AV_HDR_PLUS_MAX_PAYLOAD_SIZE;
++    }
+ 
+     memcpy(padded_buf, data, size);
+     // Zero-initialize the buffer padding to avoid overreads into uninitialized data.

@@ -43,3 +43,10 @@
 # A frame 0030 started without its software tables is never decoded in
 # software (test test_hevc_hwaccel_tables.sh).
 0302-hevc-refuse-software-slice-decoding-without-its-tables.patch
+# A seek in a converted (HLS) stream lands on the segment its target is in
+# (test test_hls_seek.sh).
+0305-hls-land-on-the-right-segment-after-a-seek.patch
+# HDR10+ messages and Dolby Vision RPUs with zero padding behind them (test
+# test_hevc_padded_metadata.sh).
+0306-hdr10plus-tolerate-zero-padding-past-the-payload.patch
+0307-dovi-rpudec-strip-zero-padding.patch
