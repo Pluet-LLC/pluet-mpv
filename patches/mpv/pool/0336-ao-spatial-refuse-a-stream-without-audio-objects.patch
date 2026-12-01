@@ -1,0 +1,139 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:00:00 +0000
+Subject: [PATCH] ao_spatial: refuse a stream without audio objects when it
+ opens
+
+The spatial output (0039, 0317) takes Dolby Atmos and DTS:X only. Its
+renderer finds out once it decoded the stream, after playback began: the
+output was closed, the decoder switched to PCM, a second output opened and
+the file seeked to where it was, at every start of every TrueHD track
+without Atmos and every DTS-HD track without DTS:X.
+
+ad_spdif now says when its first packet proves that there are no objects,
+with the renderer's own conditions (SpatialAudioBridge, decode.rs): a TrueHD
+major sync with less than four substreams, or a DTS-HD frame whose lossless
+layer was decoded and has no DTS:X extension (or is high resolution, not
+lossless). ao_spatial refuses that at init, and the track is decoded from
+the start, as E-AC-3 and DTS core are. Anything not proved opens as before,
+and Atmos, DTS:X, Force Dolby MAT and other outputs are untouched.
+
+scripts/test_ad_spdif_objects.sh.
+---
+ audio/decode/ad_spdif.c | 29 +++++++++++++++++++++++++++++
+ audio/out/ao.h          |  3 +++
+ audio/out/ao_spatial.m  |  8 ++++++++
+ demux/stheader.h        |  4 ++++
+ player/audio.c          |  5 +++++
+ 5 files changed, 49 insertions(+)
+
+diff --git a/audio/decode/ad_spdif.c b/audio/decode/ad_spdif.c
+index a237047fc..0d632fd9a 100644
+--- a/audio/decode/ad_spdif.c
++++ b/audio/decode/ad_spdif.c
+@@ -119,6 +119,32 @@ static bool truehd_has_major_sync(const AVPacket *pkt)
+     return pkt->size >= 8 && AV_RB32(pkt->data + 4) == 0xf8726fba;
+ }
+ 
++// The number of substreams a TrueHD major sync announces; Dolby Atmos is the
++// fourth. 0: not known.
++static int truehd_substreams(const uint8_t *data, int size)
++{
++    // Access unit header (4 bytes), then the major sync: format_sync 4,
++    // format_info 4, signature 2, flags 2, reserved 2, data rate 2 bytes.
++    if (size < 21 || AV_RB32(data + 4) != 0xf8726fba || AV_RB16(data + 12) != 0xb752)
++        return 0;
++    return data[20] >> 4;
++}
++
++// Whether the stream has no audio objects for sure, by its first packet: a
++// TrueHD stream with less than four substreams, a DTS-HD frame whose lossless
++// layer (or high resolution extension) was decoded and has no DTS:X in it.
++// Anything else, a frame that could not be decoded included, is "not known".
++static bool no_audio_objects(enum AVCodecID codec, int profile,
++                             const uint8_t *data, int size)
++{
++    if (codec == AV_CODEC_ID_TRUEHD) {
++        int substreams = truehd_substreams(data, size);
++        return substreams > 0 && substreams < 4;
++    }
++    return codec == AV_CODEC_ID_DTS && (profile == AV_PROFILE_DTS_HD_MA ||
++                                        profile == AV_PROFILE_DTS_HD_HRA);
++}
++
+ static void determine_codec_params(struct mp_filter *da, AVPacket *pkt,
+                                    int *out_profile, int *out_rate)
+ {
+@@ -226,6 +252,9 @@ static int init_filter(struct mp_filter *da)
+         determine_codec_params(da, pkt, &spdif_ctx->codec_profile,
+                                &spdif_ctx->codec_rate);
+         spdif_ctx->codec_params_probed = true;
++        spdif_ctx->codec->no_audio_objects =
++            no_audio_objects(spdif_ctx->codec_id, spdif_ctx->codec_profile,
++                             pkt->data, pkt->size);
+         MP_VERBOSE(da, "In: profile=%d samplerate=%d\n",
+                    spdif_ctx->codec_profile, spdif_ctx->codec_rate);
+         if (codec_params_warning_needed(spdif_ctx, spdif_ctx->codec_profile,
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+index bf490eb9b..9aeed11a1 100644
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -60,6 +60,9 @@ enum {
+     AO_INIT_EXCLUSIVE = 1 << 3,
+     // Initialize with music role.
+     AO_INIT_MEDIA_ROLE_MUSIC = 1 << 4,
++    // The compressed stream is known to have no audio objects (no Dolby Atmos,
++    // no DTS:X). Without the flag nothing is known.
++    AO_INIT_NO_AUDIO_OBJECTS = 1 << 5,
+ };
+ 
+ struct ao_device_desc {
+diff --git a/audio/out/ao_spatial.m b/audio/out/ao_spatial.m
+index c1a15a8c4..48711c397 100644
+--- a/audio/out/ao_spatial.m
++++ b/audio/out/ao_spatial.m
+@@ -262,6 +262,14 @@ static int init(struct ao *ao)
+         MP_VERBOSE(ao, "Force Dolby MAT: linear PCM failed on this player\n");
+         return -1;
+     }
++    // The renderer takes audio objects only and says so once it decoded the
++    // stream, which is after playback began: the output would be closed, the
++    // track decoded and the file seeked. Refused here, it is decoded from the
++    // start.
++    if (codec && (ao->init_flags & AO_INIT_NO_AUDIO_OBJECTS)) {
++        MP_VERBOSE(ao, "no Dolby Atmos or DTS:X in this stream\n");
++        return -1;
++    }
+ 
+ #if TARGET_OS_IPHONE
+     // As mpv's other Apple outputs do when they open; before the route is
+diff --git a/demux/stheader.h b/demux/stheader.h
+index 18f274aed..42946066c 100644
+--- a/demux/stheader.h
++++ b/demux/stheader.h
+@@ -129,6 +129,10 @@ struct mp_codec_params {
+     // Corresponding codec profile
+     const char *_Atomic codec_profile;
+ 
++    // The audio is known to have no objects (Dolby Atmos, DTS:X); set by
++    // ad_spdif from its first packet.
++    _Atomic bool no_audio_objects;
++
+     // E.g. "h264" (usually corresponds to AVCodec.name)
+     const char *_Atomic decoder;
+ 
+diff --git a/player/audio.c b/player/audio.c
+index 432977152..7794310d2 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -583,6 +583,11 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+     if (!has_video_track(mpctx))
+         ao_flags |= AO_INIT_MEDIA_ROLE_MUSIC;
+ 
++    // Set by ad_spdif before its first frame, which this output is opened for.
++    if (spdif_fallback && ao_c->track && ao_c->track->stream &&
++        ao_c->track->stream->codec->no_audio_objects)
++        ao_flags |= AO_INIT_NO_AUDIO_OBJECTS;
++
+     mpctx->ao_filter_fmt = out_fmt;
+ 
+     mpctx->ao = ao_init_best(mpctx->global, ao_flags, mp_wakeup_core_cb,

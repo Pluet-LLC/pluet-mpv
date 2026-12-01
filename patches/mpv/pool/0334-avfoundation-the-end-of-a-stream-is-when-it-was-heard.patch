@@ -1,0 +1,361 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:00:00 +0000
+Subject: [PATCH] avfoundation: the end of a stream is when it was heard
+
+The AVPlayer sink is fed seconds ahead (8, and 16 while it starts), the PCM
+renderer about two. Their EOF was taken as the end when it was read:
+- Pausing in that stretch stopped the picture and not the sound (the core
+  no longer told the driver), and playing on left the rest silent.
+- A passthrough track without a video, or longer than its video, ended that
+  much early (a 12 s file after 1 s).
+- A passthrough file played again or followed by another through the kept
+  output (--loop-file, gapless) was never fed again and stood still.
+
+The compressed sink now stays "playing" until its playhead reached the end
+of the stream, or stopped within a second of it (AVPlayer stops about 0.1 s
+short), and the core ends the audio then; a file after it opens a new item.
+The PCM sink stops asking for data at EOF, as before, and its queued rest is
+paused and resumed. While the video goes on, pausing no longer plays out
+the audio first (and with it blocks the core). Other outputs are as they
+were.
+---
+ audio/out/ao.c              |  7 ++++++
+ audio/out/ao.h              |  1 +
+ audio/out/ao_avfoundation.m | 55 +++++++++++++++++++++++++++++++++++++++++++--
+ audio/out/buffer.c          | 46 ++++++++++++++++++++++++++++++++++++-
+ audio/out/internal.h        |  6 +++++
+ player/audio.c              |  6 +++--
+ player/playloop.c           |  5 ++++-
+ 7 files changed, 120 insertions(+), 6 deletions(-)
+
+diff --git a/audio/out/ao.c b/audio/out/ao.c
+index 4e25a983e..c1ea7c6ee 100644
+--- a/audio/out/ao.c
++++ b/audio/out/ao.c
+@@ -390,6 +390,13 @@ void ao_request_reload(struct ao *ao)
+ 
+ // Report that the AO cannot play its passthrough stream: the player core
+ // destroys the AO and decodes the track to PCM. Fully thread-safe.
++// Whether the AO plays on for seconds after it read the end of the audio, and
++// says itself when that is over (ao_is_playing()).
++bool ao_drains_itself(struct ao *ao)
++{
++    return ao->drains_itself;
++}
++
+ void ao_request_pcm_fallback(struct ao *ao)
+ {
+     ao_add_events(ao, AO_EVENT_PASSTHROUGH_FAILED);
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+index 57d3d7b8e..bf490eb9b 100644
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -109,6 +109,7 @@ struct mp_async_queue *ao_get_queue(struct ao *ao);
+ int ao_query_and_reset_events(struct ao *ao, int events);
+ void ao_request_reload(struct ao *ao);
+ void ao_request_pcm_fallback(struct ao *ao);
++bool ao_drains_itself(struct ao *ao);
+ bool ao_get_route_id(char *buf, size_t size);
+ struct ao_route_watch;
+ struct ao_route_watch *ao_route_watch_create(void);
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index cd6769b79..e310b0a79 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -156,6 +156,7 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     // in feed(), paused by set_pause(). Only touched on p->queue.
+     bool pcm_started;
+     bool pcm_paused;
++    bool pcm_eof;                // ended by EOF; what was queued plays on
+ 
+     // Compressed AC3/EAC3 sink. The raw elementary stream is served to an
+     // AVPlayer through an AVAssetResourceLoader; the system's own Dolby
+@@ -197,6 +198,9 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     bool avp_rate_applied;       // rate 1 has been handed to AVPlayer
+     bool avp_start_seeked;       // seek-to-start workaround already tried
+     bool avp_eof;
++    // After EOF: where the playhead last moved to, and when (mp_time_ns()).
++    int64_t avp_end_pos;
++    int64_t avp_end_moved;
+     bool avp_loader_asked;       // the current item's loader has been called
+     int64_t avp_start_deadline;  // mp_time_ns() deadline; -1 = healthy
+     int64_t avp_primed_pts;      // es_pts at the last observed priming progress
+@@ -280,6 +284,10 @@ - (void)handleRouteChange:(NSNotification *)notification;
+ // Stream that must be buffered ahead of the playhead for the stall watchdog
+ // to expect it to move: less, and the source is starving it, not AVPlayer.
+ #define AVP_STALL_MIN_AHEAD_NS MP_TIME_S_TO_NS(1)
++// At the end of the stream: how long a playhead short of it by less than that
++// may stand still, and one further away (the stall watchdog acts before that).
++#define AVP_END_STOP_NS     MP_TIME_MS_TO_NS(300)
++#define AVP_END_STUCK_NS    MP_TIME_S_TO_NS(60)
+ // History kept behind the loader's read position for offset-0 restarts.
+ #define AVP_ES_HISTORY_BYTES (2 * 1024 * 1024)
+ // Byte budget per second of lead when sizing the ES window: the highest
+@@ -488,8 +496,9 @@ static bool avp_pull(struct ao *ao)
+     int real_sample_count = ao_read_data(ao, data, request_sample_count,
+         written_ns - cur_time_av + cur_time_mp + time_delta, &eof, false, true);
+     if (eof) {
++        // The player holds seconds that were not heard yet: avp_check_end().
+         p->avp_eof = true;
+-        ao_stop_streaming(ao);
++        p->avp_end_pos = -1;
+     }
+     if (real_sample_count == 0)
+         return false;
+@@ -736,6 +745,35 @@ static void avp_supervise_playback(struct ao *ao)
+     }
+ }
+ 
++// The end of the stream, once it was read: the playhead reaches it, or stops
++// shortly before it (what is left is less than the player wants to go on).
++static void avp_check_end(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (!p->avp_eof || !p->avp_playing || p->avp_interrupted ||
++        p->spdif_reload_requested)
++        return;
++    int64_t now = mp_time_ns();
++    int64_t pos = avp_current_time_ns(ao);
++    if (pos > p->avp_end_pos) {
++        p->avp_end_pos = pos;
++        p->avp_end_moved = now;
++    }
++    int64_t left = p->es_pts - pos;
++    int64_t still = now - p->avp_end_moved;
++    bool stopped = p->avp_start_deadline < 0 &&
++                   (left < AVP_STALL_MIN_AHEAD_NS ? still >= AVP_END_STOP_NS
++                                                  : still >= AVP_END_STUCK_NS);
++    if (left > 0 && !stopped)
++        return;
++    MP_VERBOSE(ao, "end of the stream: played %.3fs of %.3fs\n", pos / 1e9,
++               p->es_pts / 1e9);
++    avp_timer_idle(p);
++    p->avp_playing = false;
++    ao_finish_streaming(ao);
++}
++
+ // Main driver for the compressed sink; runs on p->queue (timer tick or a
+ // new loading request).
+ static void feed_avp(struct ao *ao)
+@@ -807,6 +845,7 @@ static void feed_avp(struct ao *ao)
+     avp_serve_requests(ao);
+     avp_update_transport(ao);
+     avp_supervise_playback(ao);
++    avp_check_end(ao);
+ }
+ 
+ // Build a fresh asset/item pair. An elementary stream cannot signal
+@@ -977,7 +1016,8 @@ static void feed(struct ao *ao)
+     if (eof) {
+         [p->renderer stopRequestingMediaData];
+         p->pcm_started = false;
+-        ao_stop_streaming(ao);
++        p->pcm_eof = true;
++        ao_stop_streaming_tail(ao);
+     }
+     if (real_sample_count == 0) {
+         goto finish;
+@@ -1067,6 +1107,7 @@ static void start(struct ao *ao)
+     void (^pcm_start_block)(void) = ^{
+         p->pcm_started = true;
+         p->pcm_paused = false;
++        p->pcm_eof = false;
+         p->end_time_av = -1;
+         [p->synchronizer setRate:1];
+ #if TARGET_OS_OSX
+@@ -1102,6 +1143,7 @@ static void stop(struct ao *ao)
+         [p->renderer flush];
+         [p->synchronizer setRate:0];
+         p->pcm_started = false;
++        p->pcm_eof = false;
+ #if TARGET_OS_OSX
+         // A frozen clock never drains the queue, so leave nothing scheduled;
+         // start() turns feeding back on.
+@@ -1122,6 +1164,8 @@ static bool set_pause(struct ao *ao, bool paused)
+     if (p->spdif) {
+         void (^pause_block)(void) = ^{
+             p->avp_playing = !paused;
++            // The same for the end of the stream.
++            p->avp_end_pos = -1;
+             // No check runs while paused (the timer is idle), so close the
+             // window here, and open a fresh one on resume: time spent paused
+             // must not count as a stall.
+@@ -1151,6 +1195,11 @@ static bool set_pause(struct ao *ao, bool paused)
+ 
+     void (^pcm_pause_block)(void) = ^{
+         p->pcm_paused = paused;
++        if (!paused && p->pcm_eof) {
++            // Only the rest of what was queued before EOF is played.
++            [p->synchronizer setRate:1];
++            return;
++        }
+         if (!paused && !p->pcm_started) {
+             // A restart notification stopped the sink while it was paused
+             // (handleRestartNotification), so resuming starts it afresh.
+@@ -1539,6 +1588,8 @@ static int init(struct ao *ao)
+         p->es_size = AVP_ES_HISTORY_BYTES + 1024 * 1024 +
+                      (int)(2 * p->opt_compressed_lead * AVP_ES_LEAD_BYTES_PER_S);
+         p->es_buf = talloc_size(ao, p->es_size);
++        // EOF is read the lead before it is heard (avp_check_end())
++        ao->drains_itself = true;
+         // the lead bound is what actually paces the stream
+         ao->device_buffer = ao->samplerate * 2;
+ 
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+index f2767409b..e8403705d 100644
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -62,6 +62,10 @@ struct buffer_state {
+     bool hw_paused;             // driver->set_pause() was used successfully
+ 
+     int64_t end_time_ns;        // absolute output time of last played sample
++    bool tail;                  // pull AOs: no longer streaming after EOF, but
++                                // the device still plays what it was given
++    bool tail_paused;           // driver->set_pause() was used on the tail
++
+     int64_t queued_time_ns;     // duration of samples that have been queued to
+                                 // the device but have not been played.
+                                 // This field is only set in ao_set_paused(),
+@@ -186,7 +190,9 @@ static int ao_read_data_locked(struct ao *ao, void **data, int samples,
+     if (pos > 0)
+         p->end_time_ns = out_time_ns;
+ 
+-    if (pos < samples && p->playing && !p->paused) {
++    if (pos < samples && p->playing && !p->paused &&
++        !(*eof && ao->drains_itself))
++    {
+         p->playing = false;
+         ao->wakeup_cb(ao->wakeup_ctx);
+         // For ao_drain().
+@@ -290,6 +296,32 @@ void ao_stop_streaming(struct ao *ao)
+     p->streaming = false;
+ }
+ 
++// Like ao_stop_streaming(), for a driver whose device goes on playing what it
++// was given before EOF: until that is over (the end time of the last read),
++// pausing still reaches the driver's set_pause().
++void ao_stop_streaming_tail(struct ao *ao)
++{
++    struct buffer_state *p = ao->buffer_state;
++    mp_mutex_lock(&p->lock);
++    p->streaming = false;
++    p->tail = true;
++    mp_mutex_unlock(&p->lock);
++}
++
++// Called by drivers with drains_itself set, once everything read before EOF
++// has been played.
++void ao_finish_streaming(struct ao *ao)
++{
++    struct buffer_state *p = ao->buffer_state;
++    mp_mutex_lock(&p->lock);
++    p->streaming = false;
++    p->playing = false;
++    // For ao_drain().
++    mp_cond_broadcast(&p->wakeup);
++    mp_mutex_unlock(&p->lock);
++    ao->wakeup_cb(ao->wakeup_ctx);
++}
++
+ int ao_control(struct ao *ao, enum aocontrol cmd, void *arg)
+ {
+     struct buffer_state *p = ao->buffer_state;
+@@ -360,6 +392,7 @@ void ao_reset(struct ao *ao)
+     p->playing = false;
+     p->recover_pause = false;
+     p->hw_paused = false;
++    p->tail = p->tail_paused = false;
+     p->end_time_ns = 0;
+ 
+     mp_mutex_unlock(&p->lock);
+@@ -386,6 +419,7 @@ void ao_start(struct ao *ao)
+ 
+     if (!ao->driver->write && !p->paused && !p->streaming) {
+         p->streaming = true;
++        p->tail = p->tail_paused = false;
+         do_start = true;
+     }
+ 
+@@ -430,8 +464,17 @@ void ao_set_paused(struct ao *ao, bool paused, bool eof)
+                 p->streaming = false;
+                 is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
+             }
++        } else if (p->tail && !eof && ao->driver->set_pause &&
++                   p->end_time_ns > mp_time_ns())
++        {
++            do_change_state = is_hw_paused = p->tail_paused = true;
+         }
+         wakeup = true;
++    } else if (p->tail_paused && p->paused && !paused && !p->playing) {
++        // The rest of the tail. (With new data the AO is started instead.)
++        do_change_state = is_hw_paused = true;
++        p->tail_paused = false;
++        wakeup = true;
+     } else if (p->playing && p->paused && !paused) {
+         if (ao->driver->write) {
+             if (p->hw_paused)
+@@ -441,6 +484,7 @@ void ao_set_paused(struct ao *ao, bool paused, bool eof)
+             if (!p->streaming)
+                 do_change_state = true;
+             p->streaming = true;
++            p->tail = p->tail_paused = false;
+             is_hw_paused = p->hw_paused;
+             p->hw_paused = false;
+         }
+diff --git a/audio/out/internal.h b/audio/out/internal.h
+index f95373ff8..8da0e70e9 100644
+--- a/audio/out/internal.h
++++ b/audio/out/internal.h
+@@ -45,6 +45,10 @@ struct ao {
+     void *wakeup_ctx;
+     struct mp_log *log; // Using e.g. "[ao/coreaudio]" as prefix
+     int init_flags; // AO_INIT_* flags
++    // Pull AOs: the device holds far more than the core's buffers, so EOF from
++    // ao_read_data() is not the end of playback: the AO stays "playing" until
++    // the driver calls ao_finish_streaming(). Set by the driver's init().
++    bool drains_itself;
+     bool stream_silence;        // if audio inactive, just play silence
+ 
+     // The device as selected by the user, usually using ao_device_desc.name
+@@ -249,5 +253,7 @@ int ao_read_data_converted(struct ao *ao, struct ao_convert_fmt *fmt,
+                            void **data, int samples, int64_t out_time_ns);
+ 
+ void ao_stop_streaming(struct ao *ao);
++void ao_stop_streaming_tail(struct ao *ao);
++void ao_finish_streaming(struct ao *ao);
+ 
+ #endif
+diff --git a/player/audio.c b/player/audio.c
+index 4d9be9035..432977152 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -1207,8 +1207,10 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+ 
+     if (mpctx->audio_status == STATUS_DRAINING) {
+         // Wait until the AO has played all queued data. In the gapless case,
+-        // we trigger EOF immediately, and let it play asynchronously.
+-        if (!ao_c->ao || (!ao_is_playing(ao_c->ao) || opts->gapless_audio))
++        // we trigger EOF immediately, and let it play asynchronously. Not with
++        // an AO that holds seconds and cannot take another stream after them.
++        if (!ao_c->ao || (!ao_is_playing(ao_c->ao) ||
++                          (opts->gapless_audio && !ao_drains_itself(ao_c->ao))))
+         {
+             MP_VERBOSE(mpctx, "audio EOF reached\n");
+             mpctx->audio_status = STATUS_EOF;
+diff --git a/player/playloop.c b/player/playloop.c
+index 346e251a4..afc9dc2bb 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -182,7 +182,10 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+         mpctx->paused = internal_paused;
+ 
+         if (mpctx->ao) {
+-            bool eof = mpctx->audio_status == STATUS_EOF;
++            // Audio that is all handed over while the video goes on is
++            // still heard: paused like any other, not played out first.
++            bool eof = mpctx->audio_status == STATUS_EOF &&
++                       mpctx->video_status == STATUS_EOF;
+             ao_set_paused(mpctx->ao, internal_paused, eof);
+         }
+ 

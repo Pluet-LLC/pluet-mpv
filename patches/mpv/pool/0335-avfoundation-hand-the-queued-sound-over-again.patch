@@ -1,0 +1,226 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:00:00 +0000
+Subject: [PATCH] avfoundation: hand the queued sound over again when the
+ output changes
+
+On AVSampleBufferAudioRenderer's WasFlushedAutomatically and
+OutputConfigurationDidChange notifications (AirPods or a HomePod connecting,
+a receiver waking) the PCM sink was stopped and started: what the renderer
+held, up to two seconds of it, was dropped, the next samples took its place,
+and the video skipped ahead by as much. The sink now keeps what it handed
+over until it has been played, empties the renderer and enqueues the same
+buffers at the same times, as the notification asks for; the timeline does
+not move. A paused sink, and one past EOF, keeps its sound as well.
+
+macOS, the renderer emptied and each notification posted by a test library:
+A/V difference 1.87 s before and 0.0003 after (paused: 1.71 and 0.0000).
+The picture waits about 0.15 s each time, for as long as the sound does.
+---
+ audio/out/ao_avfoundation.m | 110 +++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 87 insertions(+), 23 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index e310b0a79..831eab211 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -157,6 +157,12 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     bool pcm_started;
+     bool pcm_paused;
+     bool pcm_eof;                // ended by EOF; what was queued plays on
++    // What the renderer was given and has not played yet, for handing it over
++    // again when the system empties the renderer. Only touched on p->queue.
++    NSMutableArray *pcm_queued;
++    // The renderer was emptied while the sink was paused: ask for data again
++    // on resume.
++    bool pcm_rearm;
+ 
+     // Compressed AC3/EAC3 sink. The raw elementary stream is served to an
+     // AVPlayer through an AVAssetResourceLoader; the system's own Dolby
+@@ -983,6 +989,21 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
+ }
+ #endif  // TARGET_OS_OSX
+ 
++// Forget what has been played. An array, but short: the renderer holds about
++// 2 s in buffers of 0.1 s.
++static void pcm_drop_played(struct priv *p)
++{
++    int64_t now = CMTimeGetNanoseconds([p->synchronizer currentTime]);
++    while (p->pcm_queued.count) {
++        CMSampleBufferRef b = (CMSampleBufferRef)p->pcm_queued[0];
++        CMTime end = CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(b),
++                               CMSampleBufferGetDuration(b));
++        if (CMTimeGetNanoseconds(end) > now)
++            break;
++        [p->pcm_queued removeObjectAtIndex:0];
++    }
++}
++
+ static void feed(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+@@ -1063,6 +1084,8 @@ static void feed(struct ao *ao)
+     }
+ 
+     [p->renderer enqueueSampleBuffer:sample_buffer];
++    pcm_drop_played(p);
++    [p->pcm_queued addObject:(id)sample_buffer];
+ 
+     time_delta = CMTimeGetNanoseconds(CMTimeMake(real_sample_count, samplerate));
+     p->end_time_av = end_time_av + time_delta;
+@@ -1077,6 +1100,22 @@ static void feed(struct ao *ao)
+     if (sample_buffer) CFRelease(sample_buffer);
+ }
+ 
++// Have the renderer ask for data: feed().
++static void pcm_request_data(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++#if TARGET_OS_OSX
++    if (p->pcm_lookahead_ns) {
++        pcm_set_feeding(ao, true);
++        return;
++    }
++#endif
++    [p->renderer requestMediaDataWhenReadyOnQueue:p->queue usingBlock:^{
++        feed(ao);
++    }];
++}
++
+ static void start(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+@@ -1108,18 +1147,11 @@ static void start(struct ao *ao)
+         p->pcm_started = true;
+         p->pcm_paused = false;
+         p->pcm_eof = false;
++        p->pcm_rearm = false;
++        [p->pcm_queued removeAllObjects];
+         p->end_time_av = -1;
+         [p->synchronizer setRate:1];
+-#if TARGET_OS_OSX
+-        // With no bound there is nothing to gate, so arm exactly as before.
+-        if (p->pcm_lookahead_ns) {
+-            pcm_set_feeding(ao, true);
+-            return;
+-        }
+-#endif
+-        [p->renderer requestMediaDataWhenReadyOnQueue:p->queue usingBlock:^{
+-            feed(ao);
+-        }];
++        pcm_request_data(ao);
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+         pcm_start_block();
+@@ -1144,6 +1176,8 @@ static void stop(struct ao *ao)
+         [p->synchronizer setRate:0];
+         p->pcm_started = false;
+         p->pcm_eof = false;
++        p->pcm_rearm = false;
++        [p->pcm_queued removeAllObjects];
+ #if TARGET_OS_OSX
+         // A frozen clock never drains the queue, so leave nothing scheduled;
+         // start() turns feeding back on.
+@@ -1201,8 +1235,6 @@ static bool set_pause(struct ao *ao, bool paused)
+             return;
+         }
+         if (!paused && !p->pcm_started) {
+-            // A restart notification stopped the sink while it was paused
+-            // (handleRestartNotification), so resuming starts it afresh.
+             start(ao);
+             return;
+         }
+@@ -1217,9 +1249,14 @@ static bool set_pause(struct ao *ao, bool paused)
+ #endif
+         } else {
+ #if TARGET_OS_OSX
+-            if (p->pcm_lookahead_ns)
++            if (p->pcm_lookahead_ns) {
+                 pcm_set_feeding(ao, true);
++                p->pcm_rearm = false;
++            }
+ #endif
++            if (p->pcm_rearm)
++                pcm_request_data(ao);
++            p->pcm_rearm = false;
+             [p->synchronizer setRate:1];
+         }
+     };
+@@ -1291,19 +1328,41 @@ - (instancetype)initWithAO:(struct ao*)_ao {
+ - (void)handleRestartNotification:(NSNotification*)notification {
+     struct priv *p = ao->priv;
+     char *name = cfstr_get_cstr((CFStringRef)notification.name);
+-    MP_WARN(ao, "restarting due to system notification; this will cause desync\n");
+     MP_VERBOSE(ao, "notification name: %s\n", name);
+     talloc_free(name);
+-    // Start again only a sink the core has running. One it paused, or that
+-    // reached EOF, has nothing to read: feed() would enqueue nothing, so the
+-    // renderer would stay ready and call it again at once, spinning a core
+-    // until playback resumed. A paused sink starts again on resume
+-    // (set_pause()), a stopped one when the core starts it.
++    // The output changed, and the renderer may have dropped what it held.
++    // Hand it over again at its own times, so nothing but what was due in
++    // between is lost and the clock does not move. Ask for more only for a
++    // sink the core has running: one it paused, or that reached EOF, has
++    // nothing to read, so the renderer would stay ready and call feed() again
++    // at once, spinning a core until playback resumed. A paused sink asks on
++    // resume (set_pause()).
+     void (^restart_block)(void) = ^{
+-        bool running = p->pcm_started && !p->pcm_paused;
+-        stop(ao);
+-        if (running)
+-            start(ao);
++        if (!p->pcm_started && !p->pcm_eof)
++            return;
++        if (p->renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
++            MP_WARN(ao, "the renderer failed after a change of the output\n");
++            ao_request_reload(ao);
++            return;
++        }
++        [p->renderer stopRequestingMediaData];
++#if TARGET_OS_OSX
++        pcm_cancel_pending_feed(p);
++#endif
++        [p->synchronizer setRate:0];
++        [p->renderer flush];
++        pcm_drop_played(p);
++        for (id b in p->pcm_queued)
++            [p->renderer enqueueSampleBuffer:(CMSampleBufferRef)b];
++        MP_WARN(ao, "the audio output changed; %d queued buffers handed over again\n",
++                (int)p->pcm_queued.count);
++        if (p->pcm_paused) {
++            p->pcm_rearm = p->pcm_started;
++            return;
++        }
++        [p->synchronizer setRate:1];
++        if (p->pcm_started)
++            pcm_request_data(ao);
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+         restart_block();
+@@ -1643,6 +1702,7 @@ static int init(struct ao *ao)
+     }
+ 
+     [p->synchronizer addRenderer:p->renderer];
++    p->pcm_queued = [[NSMutableArray alloc] init];
+ #if HAVE_MACOS_11_3_FEATURES
+     if (@available(tvOS 14.5, iOS 14.5, macOS 11.3, *)) {
+         [p->synchronizer setDelaysRateChangeUntilHasSufficientMediaData:NO];
+@@ -1720,6 +1780,8 @@ static int init(struct ao *ao)
+ #endif
+     if (p->player) [p->player release];
+     if (p->renderer) [p->renderer release];
++    [p->pcm_queued release];
++    p->pcm_queued = nil;
+     if (p->synchronizer) [p->synchronizer release];
+     if (p->queue) dispatch_release(p->queue);
+     if (p->format_description) CFRelease(p->format_description);
+@@ -1781,6 +1843,8 @@ static void uninit(struct ao *ao)
+ #endif
+         [p->renderer release];
+         [p->synchronizer release];
++        [p->pcm_queued release];
++        p->pcm_queued = nil;
+         dispatch_release(p->queue);
+         CFRelease(p->format_description);
+ 

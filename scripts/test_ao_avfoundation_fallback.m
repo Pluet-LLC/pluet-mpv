@@ -42,6 +42,8 @@ int64_t mp_time_ns(void) { return atomic_load(&clock_ns); }
 void ao_request_reload(struct ao *ao) { reloads++; }
 void ao_request_pcm_fallback(struct ao *ao) { fallbacks++; }
 void ao_stop_streaming(struct ao *ao) { streaming_stops++; }
+void ao_stop_streaming_tail(struct ao *ao) { streaming_stops++; }
+void ao_finish_streaming(struct ao *ao) { streaming_stops++; }
 void ao_set_end_time_ns(struct ao *ao, int64_t out_time_ns)
 {
     anchors++;

@@ -119,3 +119,11 @@
 # requests, no lasting loss of connections, and the read goes on when it is
 # back (test_http_parallel.sh).
 0333-stream-lavf-ride-out-a-server-that-is-away.patch
+# The end of a stream is when it was heard: pausing in the last seconds,
+# looping and tracks without a video with passthrough.
+0334-avfoundation-the-end-of-a-stream-is-when-it-was-heard.patch
+# A change of the output keeps the sound that was queued.
+0335-avfoundation-hand-the-queued-sound-over-again.patch
+# No second start for TrueHD without Atmos and DTS-HD without DTS:X
+# (test_ad_spdif_objects.sh).
+0336-ao-spatial-refuse-a-stream-without-audio-objects.patch

@@ -114,9 +114,9 @@ static void *serve_conn(void *arg)
         }
         if (atomic_load(&s->failing)) {
             atomic_fetch_add(&s->errors, 1);
-            const char *error = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            const char *error = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
             send(c->fd, error, strlen(error), 0);
-            goto done;
+            continue;
         }
         int n = snprintf(head, sizeof(head),
             "HTTP/1.1 206 Partial Content\r\nContent-Length: %" PRId64 "\r\nAccept-Ranges: bytes\r\n"
