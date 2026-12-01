@@ -1,0 +1,92 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] vo_avfoundation: pacing: the 1st generation's start point at 60 Hz
+
+The point the 1st generation Apple TV 4K starts from, 0.05 of a refresh, was
+found at 23.976 Hz (2.1 ms). At 59.94 Hz it is 0.8 ms and drops 2.3% of
+59.94 fps frames; the search left it in steps and held clean at 0.25 (4.2 ms):
+1 drop in 5,100 frames over two runs (LR TV, 2026-12-01, the only device and
+mode measured). It starts there now at refreshes over 57 Hz when nothing was
+saved for the mode. 50 Hz (not measured), 24 Hz and every other device as
+before.
+
+Simulated with that TV's rates: 67 drops in the first minute -> 3
+(test_avf_vsync_snap.sh). On the TV itself: to be measured.
+---
+ video/out/vo_avfoundation.m | 44 ++++++++++++++++++++++++++------------------
+ 1 file changed, 26 insertions(+), 18 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 233e861..4384665 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -1874,6 +1874,26 @@ static int avf_vsync_pace_judge(struct avf_vsync_pace *s,
+     return avf_vsync_pace_feed(s, shown, w->dropped - out - ex);
+ }
+ 
++// The point a device starts from when nothing was saved for it and the mode,
++// and the way the search walks from it first (*dir). The 1st generation Apple
++// TV 4K (AppleTV6,2) takes hand-overs near the display link's instant. At
++// 23.976 Hz: 0.05 (2.1 ms past it), its band about 20 to 36 ms, clean from
++// about 37 ms round to 19, 36 to 41 unmeasured; it walks later first, towards
++// the 4.8 ms measured clean, not earlier into the unmeasured stretch. At
++// 59.94 Hz it is not the same share of the refresh, nor the same time
++// (59.94 fps, 2026-12-01, frames dropped of those handed over there):
++// 2.3% of 2,400 at 0.8 to 1.4 ms, 1.1% of 1,500 at 2.1, 0.4% of 2,400 at 2.8
++// and of 900 at 3.5, 1 of 5,100 at 4.2 (0.25). Every other device starts at
++// 0.42 (17.5 ms on 23.976 Hz; the 2nd generation is clean from 8.6 to 39 ms,
++// and at 7.0 ms on 59.94 Hz) and walks earlier first.
++static double avf_vsync_pace_first(bool first_gen, int64_t period_ns, int *dir)
++{
++    *dir = first_gen ? 1 : -1;
++    if (!first_gen)
++        return 0.42;
++    return period_ns < 17500000 ? 0.25 : 0.05;
++}
++
+ // The search's state as one line of text (no newline), for the VO to keep
+ // between runs per display mode, and back. Rates are per million frames.
+ static int avf_vsync_pace_print(const struct avf_vsync_pace *s, char *buf, size_t size)
+@@ -4327,28 +4347,16 @@ static void vsync_wait_until(int64_t at)
+     }
+ }
+ 
+-// The point a device starts from when nothing was saved for it, and the way
+-// auto pacing walks from it first (*dir). The 1st generation Apple TV 4K
+-// (AppleTV6,2) takes hand-overs near the display link's instant: 0.05 (2.1
+-// ms past it), its band about 20 to 36 ms, clean from about 37 ms round to
+-// 19, 36 to 41 unmeasured; it walks later first, towards the 4.8 ms measured
+-// clean, not earlier into the unmeasured stretch. Every other device starts
+-// at 0.42 (17.5 ms on 23.976 Hz; the 2nd generation is clean from 8.6 to 39
+-// ms) and walks earlier first, as before.
+-static double vsync_pace_device_default(int *dir)
++static double vsync_pace_device_default(int64_t period, int *dir)
+ {
+-    *dir = -1;
++    bool first_gen = false;
+ #if TARGET_OS_TV
+     char model[64] = {0};
+     size_t size = sizeof(model) - 1;
+-    if (sysctlbyname("hw.machine", model, &size, NULL, 0) == 0 &&
+-        strcmp(model, "AppleTV6,2") == 0)
+-    {
+-        *dir = 1;
+-        return 0.05;
+-    }
++    first_gen = sysctlbyname("hw.machine", model, &size, NULL, 0) == 0 &&
++                strcmp(model, "AppleTV6,2") == 0;
+ #endif
+-    return 0.42;
++    return avf_vsync_pace_first(first_gen, period, dir);
+ }
+ 
+ // --avfoundation-vsync-snap-pace-file (avf_vsync_pace_file_read()): read
+@@ -4408,7 +4416,7 @@ static void vsync_pace_setup(struct vo *vo, int64_t period)
+         p->vsync_pace_origin = "file";
+     } else {
+         int dir;
+-        double phase = vsync_pace_device_default(&dir);
++        double phase = vsync_pace_device_default(period, &dir);
+         avf_vsync_pace_start(&p->vsync_pace, phase, dir);
+         p->vsync_pace_origin = "default";
+     }

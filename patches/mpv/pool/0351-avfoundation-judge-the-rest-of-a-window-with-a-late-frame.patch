@@ -1,0 +1,212 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] vo_avfoundation: pacing: judge the rest of a window with a late frame
+
+Auto pacing left out every 5 s window in which a frame's lead was a whole
+refresh over another's: those drops may be the late frame's. At one frame per
+refresh, though, a late frame's lead never comes back (the VO hands over one
+frame a refresh and is never ahead again), so on a TV with a late frame every
+few seconds nearly every window is such a one, and the search stood still on a
+bad point: 1st generation Apple TV 4K, 59.94 fps, 2026-12-01: 7 drops in every
+5 s (2.3%) for 25 s with the point unmoved, 40 s until it left.
+
+It is known when each such frame was handed over. Only the drops seen from
+0.5 s before to 2.5 s after one are left out now, as beside a subtitle, and
+the frames of that stretch with them. Windows with more such frames than are
+kept (8) are left out whole as before.
+
+Simulated (that TV's drop rates at each point, a late frame every 4 s, 300
+runs of 5 min): drops a run 145 -> 80, in the first minute 67 -> 45, runs that
+end on a bad point 37 -> 9; a clean point with as many late frames is kept in
+200 of 200 (test_avf_vsync_snap.sh). Nothing changes in windows without one.
+---
+ video/out/vo_avfoundation.m | 101 +++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 85 insertions(+), 16 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 433b56b..233e861 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -1766,6 +1766,7 @@ static int avf_vsync_pace_feed(struct avf_vsync_pace *s, int64_t shown,
+ // One report window as auto pacing judges it (avf_vsync_pace_judge()).
+ #define AVF_PACE_DROP_MARKS 6
+ #define AVF_PACE_OSD_MARKS 24
++#define AVF_PACE_SLOT_MARKS 16
+ struct avf_pace_window {
+     int64_t shown, dropped;     // the layer's counts over the window
+     // No new lock and every frame on a refresh, with enough frames to say.
+@@ -1782,6 +1783,12 @@ static int avf_vsync_pace_feed(struct avf_vsync_pace *s, int64_t shown,
+     // the one before (s into this window: negative for the one before).
+     int osd_marks;
+     float osd_at_s[AVF_PACE_OSD_MARKS];
++    // When a frame's lead was a whole refresh from the one's before, in this
++    // window and the one before, and the window's length (s): more than fit
++    // or none are known, and an irregular window is not judged.
++    int slot_marks;
++    float slot_at_s[AVF_PACE_SLOT_MARKS];
++    double len_s;
+ };
+ 
+ // A drop seen this long around a subtitle enqueue (from 0.5 s before it to
+@@ -1790,6 +1797,29 @@ static int avf_vsync_pace_feed(struct avf_vsync_pace *s, int64_t shown,
+ #define AVF_PACE_OSD_BEFORE_S 0.5
+ #define AVF_PACE_OSD_AFTER_S 2.5
+ 
++static bool avf_pace_beside(double drop_at_s, const float *at_s, int n)
++{
++    for (int i = 0; i < n; i++) {
++        double d = drop_at_s - at_s[i];
++        if (d >= -AVF_PACE_OSD_BEFORE_S && d <= AVF_PACE_OSD_AFTER_S)
++            return true;
++    }
++    return false;
++}
++
++// The share of the window that is beside none of the marks (in order).
++static double avf_pace_clear_share(double len_s, const float *at_s, int n)
++{
++    double end = 0, clear = 0;
++    for (int i = 0; i < n && end < len_s; i++) {
++        double from = fmin(at_s[i] - AVF_PACE_OSD_BEFORE_S, len_s);
++        clear += fmax(from - end, 0);
++        end = fmax(end, at_s[i] + AVF_PACE_OSD_AFTER_S);
++    }
++    clear += fmax(len_s - end, 0);
++    return len_s > 0 ? clear / len_s : 0;
++}
++
+ // Auto pacing's judgement of one window: avf_vsync_pace_feed() with only the
+ // drops the point can be blamed for. Build 49 walked both Apple TVs off clean
+ // points on drops that came with subtitle changes, a slot irregularity, or
+@@ -1798,7 +1828,12 @@ static int avf_vsync_pace_feed(struct avf_vsync_pace *s, int64_t shown,
+ //     frames without a refresh) and the two after it are not judged: those
+ //     drop frames of their own, and the counts read after one still hold
+ //     them;
+-//   - nor is a window with a slot irregularity;
++//   - nor are the stretches beside a slot irregularity, where they are known,
++//     else the window. (The whole window was left out before. At one frame
++//     per refresh a late frame's lead never comes back, and a TV that has a
++//     late frame every few seconds was then never judged at all: 1st
++//     generation Apple TV 4K, 59.94 fps, 2026-12-01: 2.3% of frames dropped
++//     for 25 s with the point unmoved.);
+ //   - drops beside a subtitle enqueue are set aside (*excused), unless the
+ //     drop marks overflowed: that many is a bad point whatever the
+ //     subtitles do.
+@@ -1811,24 +1846,32 @@ static int avf_vsync_pace_judge(struct avf_vsync_pace *s,
+         s->settle = s->settle > 2 ? s->settle : 2;
+         return 0;
+     }
+-    if (w->shown < 0 || w->dropped < 0 || w->slot_irregular)
++    if (w->shown < 0 || w->dropped < 0 || (w->slot_irregular && w->slot_marks <= 0))
+         return 0;
+-    int64_t ex = 0;
++    // Frames beside a slot irregularity say nothing either way.
++    double clear = avf_pace_clear_share(w->len_s, w->slot_at_s, w->slot_marks);
++    int64_t ex = 0, out = 0;
+     if (w->drop_marks < AVF_PACE_DROP_MARKS) {
+         for (int i = 0; i < w->drop_marks; i++) {
+-            for (int j = 0; j < w->osd_marks; j++) {
+-                double d = w->drop_at_s[i] - w->osd_at_s[j];
+-                if (d >= -AVF_PACE_OSD_BEFORE_S && d <= AVF_PACE_OSD_AFTER_S) {
+-                    ex += w->drop_n[i];
+-                    break;
+-                }
+-            }
++            if (avf_pace_beside(w->drop_at_s[i], w->slot_at_s, w->slot_marks))
++                out += w->drop_n[i];
++            else if (avf_pace_beside(w->drop_at_s[i], w->osd_at_s, w->osd_marks))
++                ex += w->drop_n[i];
+         }
+-    }
+-    if (ex > w->dropped)
+-        ex = w->dropped;
+-    *excused = (int)ex;
+-    return avf_vsync_pace_feed(s, w->shown + ex, w->dropped - ex);
++    } else if (w->slot_irregular) {
++        // Too many drops to have all their times: those beside the
++        // irregularities in proportion.
++        out = (int64_t)ceil(w->dropped * (1 - clear));
++    }
++    if (out > w->dropped)
++        out = w->dropped;
++    if (ex > w->dropped - out)
++        ex = w->dropped - out;
++    *excused = (int)(ex + out);
++    int64_t shown = w->shown + ex;
++    if (w->slot_marks > 0)
++        shown = (int64_t)(shown * clear);
++    return avf_vsync_pace_feed(s, shown, w->dropped - out - ex);
+ }
+ 
+ // The search's state as one line of text (no newline), for the VO to keep
+@@ -2174,6 +2217,10 @@ static void avf_phase_get(const struct avf_phase_stat *s, double period,
+     float osd_at_s[AVF_PACE_OSD_MARKS / 2];
+     int prev_osd_marks;
+     float prev_osd_at_s[AVF_PACE_OSD_MARKS / 2];
++    // The same of frames whose lead was a whole refresh from the one's before
++    // (all of them counted, the first ones' times kept).
++    int slot_marks, prev_slot_marks;
++    float slot_at_s[AVF_PACE_SLOT_MARKS / 2], prev_slot_at_s[AVF_PACE_SLOT_MARKS / 2];
+     // Drops auto pacing set aside (avf_vsync_pace_judge()), and whether the
+     // window was left unjudged for a slot irregularity.
+     int pace_excused;
+@@ -2475,6 +2522,7 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     // when, on which refresh period.
+     int64_t vsync_pace_until_ns, vsync_pace_planned_at_ns, vsync_pace_period_ns;
+     int64_t vsync_last_enqueue_ns;  // the last snapped video enqueue (0: none since a flush)
++    double vsync_last_lead_ns;      // and its lead before its stamp
+     // The drop recorder (avf_rec_ring): filled only at the verbose log level
+     // and with --avfoundation-vsync-snap-record; rec_cur is this frame's
+     // record (NULL: none).
+@@ -3745,7 +3793,18 @@ static void vsync_snap_report(struct vo *vo, int64_t now)
+             w.osd_at_s[w.osd_marks++] = st->prev_osd_at_s[i];
+         for (int i = 0; i < st->osd_marks; i++)
+             w.osd_at_s[w.osd_marks++] = st->osd_at_s[i];
+-        st->pace_irregular = w.steady && w.slot_irregular;
++        w.len_s = (now - st->window_start_ns) / 1e9;
++        if (st->slot_marks > (int)MP_ARRAY_SIZE(st->slot_at_s) ||
++            st->prev_slot_marks > (int)MP_ARRAY_SIZE(st->prev_slot_at_s))
++        {
++            w.slot_irregular = true;        // too many to say where
++        } else {
++            for (int i = 0; i < st->prev_slot_marks; i++)
++                w.slot_at_s[w.slot_marks++] = st->prev_slot_at_s[i];
++            for (int i = 0; i < st->slot_marks; i++)
++                w.slot_at_s[w.slot_marks++] = st->slot_at_s[i];
++        }
++        st->pace_irregular = w.steady && w.slot_irregular && !w.slot_marks;
+         double before_phase = p->vsync_pace.phase;
+         bool before_held = p->vsync_pace.held;
+         int64_t stay_frames = p->vsync_pace.frames, stay_drops = p->vsync_pace.drops;
+@@ -3903,7 +3962,10 @@ static void vsync_snap_report(struct vo *vo, int64_t now)
+         .layer_total0 = total,
+         .layer_dropped0 = dropped,
+         .prev_osd_marks = st->osd_marks,
++        .prev_slot_marks = st->slot_marks,
+     };
++    for (int i = 0; i < (int)MP_ARRAY_SIZE(st->slot_at_s); i++)
++        next.prev_slot_at_s[i] = st->slot_at_s[i] - (now - st->window_start_ns) / 1e9;
+     for (int i = 0; i < st->osd_marks; i++)
+         next.prev_osd_at_s[i] = st->osd_at_s[i] - (now - st->window_start_ns) / 1e9;
+     *st = next;
+@@ -4546,6 +4608,12 @@ static void vsync_note_enqueue(struct vo *vo, int64_t ready_wait_ns, int64_t now
+         r->lead_ms = lead / 1e6;
+         r->ready_ms = ready_wait_ns / 1e6;
+     }
++    if (p->vsync_last_lead_ns && fabs(lead - p->vsync_last_lead_ns) >= period * 3 / 4.0) {
++        if (st->slot_marks < (int)MP_ARRAY_SIZE(st->slot_at_s))
++            st->slot_at_s[st->slot_marks] = (now - st->window_start_ns) / 1e9;
++        st->slot_marks++;
++    }
++    p->vsync_last_lead_ns = lead;
+     st->lead_min = st->enq ? MPMIN(st->lead_min, lead) : lead;
+     st->lead_max = st->enq ? MPMAX(st->lead_max, lead) : lead;
+     st->lead_sum += lead;
+@@ -10206,6 +10274,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         p->vsync_pace_slot_ns = 0;
+         p->pace_lead.on = false;
+         p->vsync_last_enqueue_ns = 0;
++        p->vsync_last_lead_ns = 0;
+         p->rec_prev_shown = 0;
+         p->rec_flip_return_ns = 0;
+         if (p->presentation_host && p->timebase) {

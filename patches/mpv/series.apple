@@ -151,3 +151,8 @@
 # layer's colours, and 4:2:0 frames say where their chroma is
 # (test_avf_chroma_place.sh).
 0350-avfoundation-software-frames-base-layer-colour-and-chroma-place.patch
+# Auto pacing at one frame per refresh: a late frame in a window no longer
+# hides the window's other drops; and where the 1st generation Apple TV 4K
+# starts at 59.94 Hz (test_avf_vsync_snap.sh).
+0351-avfoundation-judge-the-rest-of-a-window-with-a-late-frame.patch
+0352-avfoundation-first-generation-start-point-at-60-hz.patch

@@ -525,6 +525,78 @@ static struct pace_run pace_run(struct avf_vsync_pace *s, double (*map)(double),
     return r;
 }
 
+// The 1st generation Apple TV 4K at 59.94 fps, as its log of 2026-12-01 has
+// it: 2.3% of frames dropped with the hand-over 0.8 to 1.4 ms past the
+// refresh, 1.1% at 2.1, 0.4% at 2.8 and 3.5, 1 in 5,100 at 4.2; and a frame
+// 20 ms late every late_s seconds or so, which costs the lead a refresh that
+// does not come back (down from 95 ms to 27, then once more and straight
+// back). Windows as the VO gives them to the judge: the drops seen once a
+// second, up to a second after they were. Drops from 4 to 8 ms are not
+// measured there; none here. Returns the drops in `windows` windows.
+static double map_lr60(double e)
+{
+    return e < 1.75 || e > 16 ? 0.023 : e < 2.4 ? 0.010 : e < 3.1 ? 0.004 :
+           e < 3.8 ? 0.004 : 0;
+}
+
+static long pace_run60(struct avf_vsync_pace *s, int windows, double late_s, bool marks,
+                       int *moves, int *at_end)
+{
+    const double period = 16.683;
+    double lead = 95.3;
+    long drops = 0;
+    struct avf_pace_window w = {0};
+    float prev[8];
+    int got = 0;
+    int nprev = 0, late = 0;
+    for (int n = 0; n < windows; n++) {
+        double lo = lead, hi = lead;
+        float at[8];
+        int nat = 0;
+        w = (struct avf_pace_window){.steady = true, .len_s = 5};
+        for (int i = 0; i < 300; i++) {
+            double e = s->phase * period + 0.2 * rnd();
+            // Dropped when its stamp comes, 0.1 s on.
+            if ((rnd() + 1) / 2 < map_lr60(e))
+                *(i % 60 < 54 ? &got : &late) += 1;
+            if ((rnd() + 1) / 2 < 1 / (late_s * 60)) {
+                bool low = lead < 30;
+                lead -= low ? 0 : period;
+                if (low && (rnd() + 1) / 2 < 0.3)
+                    *(i % 60 < 54 ? &got : &late) += 1;
+                lo = fmin(lo, low ? lead - period : lead);
+                hi = fmax(hi, lead);
+                for (int k = 0; k < (low ? 2 : 1) && nat < 8; k++)
+                    at[nat++] = (float)(i + k) / 60;
+            }
+            if (i % 60 == 59) {
+                int seen = got;
+                got = late;
+                late = 0;
+                if (seen && w.drop_marks < AVF_PACE_DROP_MARKS) {
+                    w.drop_at_s[w.drop_marks] = (i + 1) / 60.0f;
+                    w.drop_n[w.drop_marks++] = seen;
+                }
+                w.dropped += seen;
+            }
+        }
+        drops += w.dropped;
+        w.shown = 300 - w.dropped;
+        w.slot_irregular = hi - lo >= period * 3 / 4;
+        for (int k = 0; marks && k < nprev; k++)
+            w.slot_at_s[w.slot_marks++] = prev[k] - 5;
+        for (int k = 0; marks && k < nat; k++)
+            w.slot_at_s[w.slot_marks++] = at[k];
+        nprev = nat;
+        memcpy(prev, at, sizeof(prev));
+        int ex;
+        *moves += avf_vsync_pace_judge(s, &w, &ex) == 1;
+        if (n < 12)
+            *at_end = (int)drops;
+    }
+    return drops;
+}
+
 static bool rates_match(const struct avf_vsync_pace *a, const struct avf_vsync_pace *b)
 {
     for (int i = 0; i < AVF_PACE_BINS; i++) {
@@ -766,6 +838,87 @@ static int pace_cases(void)
             check(avf_vsync_pace_judge(&t, &irr, &ex) == 0 && t.frames == 0,
                   "pace judge: a slot-irregular window is not judged");
         }
+
+        // ... but where it is known when a frame's lead changed by a refresh,
+        // only the drops beside that are left out, and the frames with them.
+        {
+            struct avf_vsync_pace t = {0};
+            avf_vsync_pace_start(&t, 0.42, -1);
+            struct avf_pace_window irr = {.shown = 290, .dropped = 9, .steady = true,
+                                          .slot_irregular = true, .len_s = 5,
+                                          .slot_marks = 1, .slot_at_s = {0.5f},
+                                          .drop_marks = 4,
+                                          .drop_at_s = {1.1f, 2.9f, 3.1f, 4.1f},
+                                          .drop_n = {3, 1, 4, 1}};
+            int ex = 0;
+            check(avf_vsync_pace_judge(&t, &irr, &ex) == 1 && ex == 4 &&
+                  t.rate[avf_vsync_pace_bin(0.42)] > 0.04f &&
+                  t.rate[avf_vsync_pace_bin(0.42)] < 0.05f,
+                  "pace judge: drops away from a slot irregularity move the point, at their frames' rate");
+            avf_vsync_pace_start(&t, 0.42, -1);
+            irr.drop_marks = 0;
+            irr.dropped = 0;
+            avf_vsync_pace_judge(&t, &irr, &ex);
+            check(t.frames > 115 && t.frames < 120,
+                  "pace judge: only the frames away from a slot irregularity count as clean");
+            irr.slot_at_s[0] = -2.4f;
+            avf_vsync_pace_judge(&t, &irr, &ex);
+            check(t.frames > 115 + 280,
+                  "pace judge: an irregularity in the window before reaches into this one");
+        }
+    }
+
+    // That TV at 59.94 with a late frame every 4 s: with the irregular windows
+    // left out whole the search stands still on the bad point; with where they
+    // were irregular it does not. 300 runs of 5 minutes.
+    {
+        uint64_t rng = rng_state;      // the cases after these see the same noise as without
+        long sum[2] = {0}, first[2] = {0};
+        int over[2] = {0}, moves[2] = {0};
+        for (int k = 0; k < 600; k++) {
+            struct avf_vsync_pace t = {0};
+            avf_vsync_pace_start(&t, 0.05, 1);
+            int m = k & 1, minute = 0;
+            sum[m] += pace_run60(&t, 60, 4, m, &moves[m], &minute);
+            first[m] += minute;
+            over[m] += t.phase * 16.683 < 3.1;
+        }
+        printf("59.94 on the 1st generation, late frame every 4 s, 300 runs of 5 min: drops a run "
+               "%.1f (first minute %.1f), still under 3.1 ms at the end %d; with the irregular "
+               "windows judged %.1f (%.1f), %d\n", sum[0] / 300.0, first[0] / 300.0, over[0],
+               sum[1] / 300.0, first[1] / 300.0, over[1]);
+        check(sum[1] * 3 < sum[0] * 2 && over[1] * 3 < over[0], "pace 59.94: the search leaves the bad point "
+              "though a frame is late in nearly every window");
+        // From where it starts there (0352).
+        {
+            long d = 0;
+            int m = 0, minute = 0, dir = 0, early = 0;
+            for (int k = 0; k < 300; k++) {
+                struct avf_vsync_pace t = {0};
+                avf_vsync_pace_start(&t, avf_vsync_pace_first(true, 16683000, &dir), dir);
+                d += pace_run60(&t, 60, 4, true, &m, &minute);
+                early += minute;
+            }
+            printf("59.94 on the 1st generation from its own start: %.1f a run (%.1f), all beside "
+                   "late frames\n", d / 300.0, early / 300.0);
+            check(dir == 1 && m == 0 && d * 4 < sum[0], "pace 59.94: the 1st generation's start is clean");
+            check(avf_vsync_pace_first(true, 41709000, &dir) == 0.05 && dir == 1 &&
+                  avf_vsync_pace_first(true, 20000000, &dir) == 0.05 && dir == 1 &&
+                  avf_vsync_pace_first(false, 16683000, &dir) == 0.42 && dir == -1 &&
+                  avf_vsync_pace_first(false, 41709000, &dir) == 0.42 && dir == -1,
+                  "pace: every other start as it was");
+        }
+        // A clean device whose leads change as often keeps its point.
+        int kept = 0, moved = 0, minute = 0;
+        for (int k = 0; k < 200; k++) {
+            struct avf_vsync_pace t = {0};
+            avf_vsync_pace_start(&t, 0.42, -1);
+            pace_run60(&t, 60, 4, true, &moved, &minute);
+            kept += t.phase == 0.42;
+        }
+        printf("59.94 at a clean point, late frame every 4 s: %d of 200 runs of 5 min kept it\n", kept);
+        check(kept == 200, "pace 59.94: drops beside late frames do not move a clean point");
+        rng_state = rng;
     }
 
     // The pace file: only "pace2" lines are read; a save keeps the other
