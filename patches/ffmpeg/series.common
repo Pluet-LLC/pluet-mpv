@@ -50,3 +50,5 @@
 # test_hevc_padded_metadata.sh).
 0306-hdr10plus-tolerate-zero-padding-past-the-payload.patch
 0307-dovi-rpudec-strip-zero-padding.patch
+# Retries at an even pace, for mpv 0333. Off by default.
+0308-http-retry-at-an-even-pace.patch

@@ -1,0 +1,127 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:00:00 +0000
+Subject: [PATCH] avformat/http: reconnect_poll, retry at an even pace
+
+Retries wait 0, 1, 3, 7... seconds: a server that is back after five is
+noticed after eleven. With reconnect_poll=N no wait is longer than N
+seconds, and the retries go on at least as long, and at least as often, as
+the growing waits up to reconnect_delay_max would have. Off (0) by default,
+which changes nothing. mpv 0333 sets it.
+
+Loopback server refusing connections for 5 s: no bytes for 11.1 s before and
+5.1 after with one connection, 10.2 and 4.2 with four.
+---
+ libavformat/http.c | 41 +++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 37 insertions(+), 4 deletions(-)
+
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 6a1f7ec..b07273f 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -149,6 +149,7 @@ typedef struct HTTPContext {
+     unsigned int retry_after;
+     int reconnect_max_retries;
+     int reconnect_delay_total_max;
++    int reconnect_poll;
+     uint64_t initial_request_size;
+     uint64_t request_size;
+     int initial_requests; /* whether or not to limit requests to initial_request_size */
+@@ -208,6 +209,7 @@ static const AVOption http_options[] = {
+     { "reconnect_delay_max", "max reconnect delay in seconds after which to give up", OFFSET(reconnect_delay_max), AV_OPT_TYPE_INT, { .i64 = 120 }, 0, UINT_MAX/1000/1000, D },
+     { "reconnect_max_retries", "the max number of times to retry a connection", OFFSET(reconnect_max_retries), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, INT_MAX, D },
+     { "reconnect_delay_total_max", "max total reconnect delay in seconds after which to give up", OFFSET(reconnect_delay_total_max), AV_OPT_TYPE_INT, { .i64 = 256 }, 0, UINT_MAX/1000/1000, D },
++    { "reconnect_poll", "retry every so many seconds at least, for as long as the growing delays up to reconnect_delay_max would (0: never)", OFFSET(reconnect_poll), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 3600, D },
+     { "respect_retry_after", "respect the Retry-After header when retrying connections", OFFSET(respect_retry_after), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, D },
+     { "listen", "listen on HTTP", OFFSET(listen), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 2, D | E },
+     { "resource", "The resource requested by a client", OFFSET(resource), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, E },
+@@ -410,6 +412,31 @@ static int is_end_of_resource(HTTPContext *s, int err, uint64_t off)
+             s->filesize_from_content_range <= off);
+ }
+ 
++/* Whether retries end here: the delay before the next one, how many attempts
++ * were made, and when the first one failed. */
++static int reconnect_ends(HTTPContext *s, int delay, int attempts, int64_t since)
++{
++    int tries = 0;
++    int64_t total = 0;
++
++    if (!s->reconnect_poll)
++        return delay > s->reconnect_delay_max;
++
++    /* The delays 0, 1, 3, 7... up to the maximum: no fewer attempts than
++     * those, and no sooner. */
++    for (int64_t d = 0; d <= s->reconnect_delay_max; d = 1 + 2 * d) {
++        tries++;
++        total += d;
++    }
++    return attempts > tries && av_gettime_relative() - since >= total * 1000000;
++}
++
++static int reconnect_next_delay(HTTPContext *s, int delay)
++{
++    delay = 1 + 2 * delay;
++    return s->reconnect_poll ? FFMIN(delay, s->reconnect_poll) : delay;
++}
++
+ /* Return non zero if error. With end_is_eof, the caller reports the end of a
+  * resource of unknown size as EOF, and the 416 that marks it is retried only
+  * if reconnect_on_http_error lists 416 by number. */
+@@ -420,6 +447,7 @@ static int http_open_cnx(URLContext *h, AVDictionary **options, int end_is_eof)
+     int ret, conn_attempts = 1, auth_attempts = 0, redirects = 0;
+     int reconnect_delay = 0;
+     int reconnect_delay_total = 0;
++    int64_t failed_since = 0;
+     uint64_t off = s->off;
+     uint64_t filesize = s->filesize;
+     uint64_t oc_filesize = s->oc_filesize;
+@@ -454,10 +482,12 @@ redo:
+     s->http_code = 0;
+     ret = http_open_cnx_internal(h, options);
+     if (ret < 0) {
++        if (!failed_since)
++            failed_since = av_gettime_relative();
+         if (!http_should_reconnect(s, ret) ||
+             (end_is_eof && is_end_of_resource(s, ret, off) &&
+              !av_match_list("416", s->reconnect_on_http_error, ',')) ||
+-            reconnect_delay > s->reconnect_delay_max ||
++            reconnect_ends(s, reconnect_delay, conn_attempts, failed_since) ||
+             (s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
+             reconnect_delay_total > s->reconnect_delay_total_max)
+             goto fail;
+@@ -477,7 +507,7 @@ redo:
+         if (ret != AVERROR(ETIMEDOUT))
+             goto fail;
+         reconnect_delay_total += reconnect_delay;
+-        reconnect_delay = 1 + 2 * reconnect_delay;
++        reconnect_delay = reconnect_next_delay(s, reconnect_delay);
+         s->nb_reconnects++;
+         conn_attempts++;
+ 
+@@ -1967,6 +1997,7 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+     int64_t seek_ret;
+     int reconnect_delay = 0;
+     int reconnect_delay_total = 0;
++    int64_t failed_since = 0;
+     int conn_attempts = 1;
+ 
+     if (s->end_of_resource)
+@@ -2029,7 +2060,9 @@ retry:
+                 break;
+         }
+ 
+-        if (reconnect_delay > s->reconnect_delay_max || (s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
++        if (!failed_since)
++            failed_since = av_gettime_relative();
++        if (reconnect_ends(s, reconnect_delay, conn_attempts, failed_since) || (s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
+             reconnect_delay_total > s->reconnect_delay_total_max)
+             return AVERROR(EIO);
+ 
+@@ -2039,7 +2072,7 @@ retry:
+         if (err != AVERROR(ETIMEDOUT))
+             return err;
+         reconnect_delay_total += reconnect_delay;
+-        reconnect_delay = 1 + 2*reconnect_delay;
++        reconnect_delay = reconnect_next_delay(s, reconnect_delay);
+         conn_attempts++;
+         seek_ret = http_seek_internal(h, target, SEEK_SET, 1);
+         if (seek_ret >= 0 && seek_ret != target) {

@@ -56,6 +56,9 @@ struct server {
     int latency_ms;        // before each reply's first byte
     int max_connections;   // refuse beyond this many at once, 0: any
     atomic_int cut_once;   // cut the next reply after 300 KiB
+    atomic_int failing;    // answer 502 and cut every reply
+    atomic_int missing;    // answer 404 and cut every reply
+    atomic_int errors;     // answered so
     atomic_int open_now, connections, requests;
 };
 
@@ -104,6 +107,17 @@ static void *serve_conn(void *arg)
         have -= hlen;
         sleep_s(s->latency_ms / 1000.0);
         char head[512];
+        if (atomic_load(&s->missing)) {
+            const char *error = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(c->fd, error, strlen(error), 0);
+            goto done;
+        }
+        if (atomic_load(&s->failing)) {
+            atomic_fetch_add(&s->errors, 1);
+            const char *error = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(c->fd, error, strlen(error), 0);
+            goto done;
+        }
         int n = snprintf(head, sizeof(head),
             "HTTP/1.1 206 Partial Content\r\nContent-Length: %" PRId64 "\r\nAccept-Ranges: bytes\r\n"
             "Content-Range: bytes %" PRId64 "-%" PRId64 "/%lld\r\n%s\r\n",
@@ -114,7 +128,7 @@ static void *serve_conn(void *arg)
         int64_t sent = 0;
         uint8_t buf[16384];
         while (from + sent <= to) {
-            if (cut && sent >= 300 * 1024) goto done;
+            if ((cut && sent >= 300 * 1024) || atomic_load(&s->failing) || atomic_load(&s->missing)) goto done;
             int64_t k = to - from - sent + 1;
             if (k > (int64_t)sizeof(buf)) k = sizeof(buf);
             for (int i = 0; i < k; i++) buf[i] = byte_at(from + sent + i);
@@ -273,6 +287,18 @@ static double read_plain(struct server *s, int64_t len)
     return now() - t0;
 }
 
+struct fail_for { struct server *s; double seconds; };
+
+static void *fail_server(void *arg)
+{
+    struct fail_for *f = arg;
+    sleep_s(0.4);
+    atomic_store(&f->s->failing, 1);
+    sleep_s(f->seconds);
+    atomic_store(&f->s->failing, 0);
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -386,6 +412,40 @@ int main(int argc, char **argv)
         mp_http_parallel_get_stats(p, &st);
         mp_http_parallel_destroy(p);
         CHECK(ok && st.wasted < 6 * MiB, "a seek away leaves %" PRId64 " KiB unread", st.wasted / 1024);
+    }
+
+    // 7. The server answers with errors for a while (a restart behind a
+    // proxy): no flood of requests, the read goes on after it, and every
+    // connection is used again (patch 0333).
+    {
+        struct server *proxy = start_server(4000000, 30, 0);
+        struct mp_http_parallel *p = open_parallel(proxy, 4, 1 * MiB);
+        bool ok = read_check(p, 0, 12 * MiB);
+        struct fail_for f = {proxy, 3.5};
+        pthread_t t;
+        pthread_create(&t, NULL, fail_server, &f);
+        ok = ok && read_check(p, 12 * MiB, 20 * MiB);
+        pthread_join(t, NULL);
+        int errors = atomic_load(&proxy->errors);
+        double t0 = now();
+        ok = ok && read_check(p, 32 * MiB, 24 * MiB);
+        double rate = 24 * MiB / (now() - t0) / 1e6;
+        mp_http_parallel_destroy(p);
+        CHECK(ok && errors < 60 && rate > 11, "an outage of 3.5 s: %d requests answered with an error, "
+              "%.1f MB/s after it (one connection gives 4)", errors, rate);
+    }
+
+    // 8. A server that is never back: the read fails, in bounded time.
+    {
+        struct server *gone = start_server(4000000, 5, 0);
+        struct mp_http_parallel *p = open_parallel(gone, 4, 1 * MiB);
+        bool ok = read_check(p, 0, 6 * MiB);
+        atomic_store(&gone->missing, 1);
+        double t0 = now();
+        bool more = read_check(p, 6 * MiB, 40 * MiB);
+        double took = now() - t0;
+        mp_http_parallel_destroy(p);
+        CHECK(ok && !more && took < 60, "a resource that is gone (404) fails the read (after %.1f s)", took);
     }
 
     printf(failures ? "%d FAILED\n" : "http parallel: all passed\n", failures);

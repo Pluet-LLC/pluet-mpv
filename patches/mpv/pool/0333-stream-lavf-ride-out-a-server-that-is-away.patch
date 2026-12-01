@@ -1,0 +1,251 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:00:00 +0000
+Subject: [PATCH] stream_lavf: ride out a server that is away, and use every
+ connection after it
+
+On 0318:
+- A request turned down while another connection existed lowered the number
+  of connections for the rest of the file, also when the server only
+  restarted. It now counts as the server's limit only if that server sent
+  bytes on another connection meanwhile, and one more connection is tried
+  again after half a minute, and after twice as long each time that is
+  refused.
+- The worker turned down asked again at once, for as long as another
+  connection object existed (even one waiting to reconnect), and the waits
+  after other failures ended with the next wakeup, of which a waiting reader
+  sends fifty a second. Every request now keeps its distance from the
+  worker's failed one (250 ms, doubling, at most 4 s; a seek asks at once).
+- 5xx and 429 no longer fail a chunk for good after a few seconds: the
+  server, or a proxy in front of it, is asked for five minutes, while
+  playback buffers. Every other error ends as before.
+- FFmpeg's reconnects ask every second (FFmpeg 0308) instead of after 0, 1,
+  3 and 7 seconds.
+
+Loopback, four connections of 12 MB/s read at 30 and 40 MB/s:
+502 for 4 s: 30 -> 20 MB/s for the rest before (129 requests answered with
+the error), 41 MB/s after it now (18 requests). 502 for 15 s: the read ended
+with EIO after 10.5 s; it goes on now. Refused connections for 5 s: 10.2 s
+without bytes, now 4.2 (one connection: 11.1 and 5.1). A silent server of
+4 s and normal reading are as before.
+
+scripts/test_http_parallel.sh.
+---
+ stream/http_parallel.c | 111 +++++++++++++++++++++++++++++++++++++++++--------
+ stream/stream_lavf.c   |   3 ++
+ 2 files changed, 96 insertions(+), 18 deletions(-)
+
+diff --git a/stream/http_parallel.c b/stream/http_parallel.c
+index cbe9a9cfa..1db06a170 100644
+--- a/stream/http_parallel.c
++++ b/stream/http_parallel.c
+@@ -29,9 +29,11 @@
+ // A connection carries on from where its last reply ended: FFmpeg's http
+ // protocol (patches 0080/0081) continues a bounded reply on the same
+ // connection, or sends the next ranged request over it once a reply was read
+-// to its end. A failed fetch is retried with backoff on a new connection; a
+-// server that refuses more connections while others work makes the reader
+-// use fewer from then on.
++// to its end. A failed fetch is retried with backoff on a new connection. A
++// server that refuses a connection while it sends on others makes the reader
++// use fewer, and one more again every half minute or (while that is refused)
++// longer. One that answers with an error (5xx, 429: it or what is behind a
++// proxy restarts) is asked again, less often, for some minutes.
+ 
+ #include <errno.h>
+ #include <pthread.h>
+@@ -49,6 +51,12 @@
+ 
+ #define MAX_CONNECTIONS 8
+ #define MAX_ATTEMPTS 4
++#define BACKOFF_MS 250
++#define BACKOFF_MAX_MS 4000
++#define RAISE_LIMIT_MS 30000
++#define RAISE_LIMIT_MAX_MS 480000
++// How long a server may answer with errors only.
++#define BUSY_MS 300000
+ 
+ struct chunk {
+     int64_t index;      // -1: free
+@@ -79,6 +87,11 @@ struct worker {
+     int64_t chunk;
+     bool open_ended;
+     bool adopted;
++    // When it last received bytes, and when it may ask again after a failure
++    // (ms, see now_ms()).
++    int64_t received;
++    int64_t not_before;
++    int failures;       // in a row, for the backoff
+ };
+ 
+ struct mp_http_parallel {
+@@ -94,8 +107,12 @@ struct mp_http_parallel {
+     int num_chunks;
+     struct worker workers[MAX_CONNECTIONS];
+     int num_workers;
+-    // Workers allowed to fetch; lowered when the server turns connections down.
++    // Workers allowed to fetch; lowered when the server turns connections
++    // down, and raised again by one at raise_at.
+     int active_limit;
++    int64_t raise_at, raise_after;
++    // Since when the server has answered with errors only, or 0.
++    int64_t busy_since;
+     bool threads_started[MAX_CONNECTIONS];
+ 
+     int64_t pos;
+@@ -149,6 +166,36 @@ static void timed_wait(struct mp_http_parallel *p, int64_t ms)
+     pthread_cond_timedwait(&p->wakeup, &p->lock, &ts);
+ }
+ 
++static int64_t now_ms(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
++}
++
++// A worker's next request is at least this far from its failed one, whoever
++// wakes it up in between. Lock held.
++static void back_off(struct worker *w)
++{
++    int64_t ms = BACKOFF_MAX_MS;
++    if (w->failures < 4)
++        ms = BACKOFF_MS << w->failures;
++    w->failures++;
++    w->not_before = now_ms() + ms;
++}
++
++static bool backing_off(struct worker *w)
++{
++    return now_ms() < w->not_before;
++}
++
++// The server (or a proxy in front of it) cannot answer now, which says
++// nothing about the resource.
++static bool server_busy(int err)
++{
++    return err == AVERROR_HTTP_SERVER_ERROR || err == AVERROR_HTTP_TOO_MANY_REQUESTS;
++}
++
+ static int64_t num_chunks_total(struct mp_http_parallel *p)
+ {
+     return (p->params.size + p->chunk_size - 1) / p->chunk_size;
+@@ -228,7 +275,12 @@ static struct chunk *slot_for(struct mp_http_parallel *p, int64_t index)
+ static struct chunk *pick(struct worker *w)
+ {
+     struct mp_http_parallel *p = w->p;
+-    if (w->id >= p->active_limit || p->pos >= p->params.size)
++    if (p->active_limit < p->num_workers && now_ms() >= p->raise_at) {
++        p->active_limit++;
++        p->raise_at = now_ms() + p->raise_after;
++        logf_(p, AV_LOG_VERBOSE, "trying %d connections again\n", p->active_limit);
++    }
++    if (w->id >= p->active_limit || p->pos >= p->params.size || backing_off(w))
+         return NULL;
+     int64_t first, last;
+     window(p, &first, &last);
+@@ -347,6 +399,7 @@ static void fetch(struct worker *w, struct chunk *c)
+         bool open_ended = c->index == p->pos / p->chunk_size &&
+                           p->pos - p->run_start < p->params.sequential_threshold;
+         pthread_mutex_unlock(&p->lock);
++        int64_t asked = now_ms();
+         int err = connect_at(w, start, open_ended ? 0 : end);
+         pthread_mutex_lock(&p->lock);
+         w->open_ended = err >= 0 && open_ended;
+@@ -364,6 +417,9 @@ static void fetch(struct worker *w, struct chunk *c)
+             w->pos += r;
+             c->filled += r;
+             p->stats.bytes += r;
++            w->received = now_ms();
++            w->failures = 0;
++            p->busy_since = 0;
+             bool stop = w->abort || p->closing;
+             pthread_cond_broadcast(&p->wakeup);
+             pthread_mutex_unlock(&p->lock);
+@@ -381,26 +437,41 @@ static void fetch(struct worker *w, struct chunk *c)
+             break;
+         }
+         // The connection failed: retry on a new one, with backoff. A server
+-        // that turns this connection down while others work has a limit.
++        // that turns this connection down while it sends on others has a
++        // limit.
+         pthread_mutex_unlock(&p->lock);
+         close_connection(w);
+         pthread_mutex_lock(&p->lock);
++        // Playback is being stopped: nothing failed.
++        if (p->params.interrupt && p->params.interrupt(p->params.interrupt_ctx))
++            break;
++        back_off(w);
++        if (server_busy(err) && !p->busy_since)
++            p->busy_since = asked;
+         int working = 0;
+-        for (int n = 0; n < p->num_workers; n++)
+-            working += n != w->id && p->workers[n].avio != NULL;
++        bool sending = false;
++        for (int n = 0; n < p->num_workers; n++) {
++            struct worker *o = &p->workers[n];
++            working += o != w && o->avio;
++            sending = sending || (o != w && o->avio && o->received >= asked);
++        }
+         if (got == 0 && working > 0) {
+-            // Refused while other connections work: the server has a limit.
+-            // Use as many as work now; this chunk goes to one of them.
+-            if (working < p->active_limit)
++            // Refused. This chunk goes to a connection that works. If one was
++            // sent bytes meanwhile, the server has a limit: use as many as
++            // work now.
++            if (sending && working < p->active_limit) {
+                 p->active_limit = working;
+-            logf_(p, AV_LOG_WARNING, "server refused another connection (%s); using %d from now on\n",
+-                  av_err2str(err), p->active_limit);
++                // From a second refusal on it is asked for less often.
++                p->raise_after = p->raise_after ? FFMIN(p->raise_after * 2, RAISE_LIMIT_MAX_MS) :
++                                                  RAISE_LIMIT_MS;
++                p->raise_at = now_ms() + p->raise_after;
++                logf_(p, AV_LOG_WARNING, "server refused another connection (%s); using %d for now\n",
++                      av_err2str(err), p->active_limit);
++            }
+             break;
+         }
+-        // Playback is being stopped: nothing failed.
+-        if (p->params.interrupt && p->params.interrupt(p->params.interrupt_ctx))
+-            break;
+-        if (++attempts >= MAX_ATTEMPTS) {
++        bool busy = server_busy(err) && p->busy_since && now_ms() - p->busy_since < BUSY_MS;
++        if (!busy && ++attempts >= MAX_ATTEMPTS) {
+             logf_(p, AV_LOG_ERROR, "chunk at %lld failed: %s\n", (long long)start, av_err2str(err));
+             c->failed = true;
+             break;
+@@ -408,7 +479,8 @@ static void fetch(struct worker *w, struct chunk *c)
+         p->stats.retries++;
+         logf_(p, AV_LOG_WARNING, "connection %d failed at %lld (%s), retrying\n", w->id + 1,
+               (long long)(start + got), av_err2str(err));
+-        timed_wait(p, 250LL << (attempts - 1));
++        while (backing_off(w) && !p->closing && !w->abort)
++            timed_wait(p, 20);
+     }
+     c->fetcher = -1;
+     w->chunk = -1;
+@@ -561,6 +633,9 @@ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos)
+     if (pos != p->pos) {
+         p->pos = pos;
+         p->run_start = pos;
++        // The wait after a failure is for another place in the resource.
++        for (int n = 0; n < p->num_workers; n++)
++            p->workers[n].failures = p->workers[n].not_before = 0;
+         for (int n = 0; n < p->num_chunks; n++) {
+             struct chunk *c = &p->chunks[n];
+             // A failed chunk gets another try once asked for again.
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+index eccaab23f..588325a3c 100644
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -458,6 +458,9 @@ static int open_f(stream_t *stream)
+ 
+     av_dict_set(&dict, "reconnect", "1", 0);
+     av_dict_set(&dict, "reconnect_delay_max", "7", 0);
++    // Ask again every second for as long as the delays up to that would have
++    // taken: a server that is back is noticed within the second.
++    av_dict_set(&dict, "reconnect_poll", "1", 0);
+ 
+     // Keep the connection across seeks where that is cheap: a reply that
+     // was read to its end (the index at the end of a file) hands its

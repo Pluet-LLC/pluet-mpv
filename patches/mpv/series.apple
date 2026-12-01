@@ -115,3 +115,7 @@
 # its lead in refreshes instead of taking the next pacing point; what was
 # asked of the layer is logged at every cadence (test_avf_vsync_snap.sh).
 0323-avfoundation-keep-the-hand-overs-whole-refresh-lead.patch
+# A server that is away for a while (refusing, or answering 5xx): no flood of
+# requests, no lasting loss of connections, and the read goes on when it is
+# back (test_http_parallel.sh).
+0333-stream-lavf-ride-out-a-server-that-is-away.patch
