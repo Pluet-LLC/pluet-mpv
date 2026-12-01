@@ -20,6 +20,7 @@ enum { noErr = 0, kVTInvalidSessionErr = -12903,
 #define AVERROR_EXTERNAL    -2
 #define AVERROR_INVALIDDATA -3
 #define AV_LOG_WARNING 0
+#define FFMIN(a, b) ((a) < (b) ? (a) : (b))
 static void av_log(void *c, int l, const char *f, ...) { (void)c; (void)l; (void)f; }
 #define av_freep(p) (free(*(void **)(p)), *(void **)(p) = NULL)
 
@@ -165,6 +166,7 @@ static void reset(bool hevc)
     session.hevc = hevc;
     videotoolbox_start(&avctx);
     vt.bitstream = calloc(1, 40 << 20);
+    vt.proven = true;
     sessions = decoded_again = 0;
     not_taken = -1;
     session_ms = 0;
@@ -292,24 +294,30 @@ int main(void)
         CHECK(!decoded_again);
         CHECK(gop(10, 10, 5, true, NULL) == 10 - !hevc);
 
-        // A stream that is refused all the time: eight times up to the next
-        // keyframe, and in no more than three GOPs in a row.
+        // A stream that is refused all the time: eight times, and then as
+        // it was without this, until it was decoded for a while.
         reset(hevc);
-        for (int g = 0; g < 6; g++) {
-            sessions = 0;
+        for (int g = 0; g < 4; g++) {
+            decoded_again = 0;
             for (int i = 0; i < 20; i++)
                 send_((Pic){ .id = g * 20 + i, .ref = i - 1, .key = !i, .idr = !i, .damaged = i > 5 }, false, false);
-            if (g < 3)
-                CHECK(sessions >= 8);
-            else
-                CHECK(vt.recoveries && !decoded_again);
-            if (!g)
-                CHECK(decoded_again == (hevc ? 6 + 7 + 8 + 9 + 10 + 11 + 12 + 13 : 8 * 6));
-            if (g == 2)
-                decoded_again = 0;
-            if (g == 5)
-                CHECK(vt.damaged_starts >= 3);
+            CHECK(decoded_again == (g ? 0 : hevc ? 6 + 7 + 8 + 9 + 10 + 11 + 12 + 13 : 8 * 6));
+            CHECK(!vt.proven);
         }
+        for (int i = 0; i < 47; i++)
+            CHECK(send_((Pic){ .id = 100 + i, .ref = 99 + i, .key = !i, .idr = !i }, false, false) == 0);
+        CHECK(!vt.proven);
+        CHECK(send_((Pic){ .id = 147, .ref = 146 }, false, false) == 0);
+        CHECK(vt.proven);
+        CHECK((send_((Pic){ .id = 148, .ref = 147, .damaged = 1 }, false, false) == 0) == hevc);
+        CHECK(decoded_again == 48);
+
+        // From the beginning: the player is to find out that it won't do.
+        reset(hevc);
+        vt.proven = false;
+        CHECK(send_((Pic){ .id = 0, .ref = -1, .key = 1, .idr = 1 }, false, false) == 0);
+        CHECK(send_((Pic){ .id = 1, .ref = 0, .damaged = 1 }, false, false) < 0);
+        CHECK(!decoded_again);
 
         // Or two seconds, which is when no other one is begun.
         reset(hevc);
