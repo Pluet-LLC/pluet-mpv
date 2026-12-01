@@ -58,3 +58,6 @@
 # One timeline across EXT-X-DISCONTINUITY, live and VOD (test
 # test_hls_discontinuity.sh).
 0312-hls-one-timeline-across-discontinuities.patch
+# HLS pieces (fMP4) with other initialization sections, for mpv 0354 (test
+# test_hls_init_section.sh).
+0314-hls-open-the-mov-demuxer-again-for-another-init-section.patch

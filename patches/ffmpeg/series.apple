@@ -45,3 +45,10 @@
 # picture up to the next keyframe (tests test_hevc_skip_picture.sh,
 # test_vt_recover.sh).
 0311-videotoolbox-go-on-after-a-refused-picture-or-a-lost-session.patch
+# An HEVC access unit lost whole or unreadable no longer costs every picture up
+# to the next keyframe (test_hevc_missing_ref.sh).
+0313-videotoolbox-hevc-go-on-after-a-lost-access-unit.patch
+# 0311 on devices that go on by themselves, or that need H.264's missing
+# reference pictures (tests test_vt_recover_devices.sh,
+# test_h264_skip_picture.sh).
+0315-videotoolbox-a-refused-picture-on-devices-that-differ.patch

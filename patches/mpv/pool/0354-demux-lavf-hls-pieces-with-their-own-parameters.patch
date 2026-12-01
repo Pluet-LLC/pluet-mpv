@@ -1,0 +1,130 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] demux_lavf: HLS pieces with parameters of their own
+
+FFmpeg's hls demuxer opens its mov demuxer again for a piece with another
+initialization section (FFmpeg 0314), which puts other parameters in the same
+stream. Packets of an HLS stream whose parameters are in its header carry them
+now, as a segment's of an EDL do: the decoder is drained and made anew where
+they change, in playing as after a seek, in the cache too (where no side data of
+an earlier packet is seen again). Streams that don't change keep their decoder,
+whose parameters are the ones it was made with; MPEG-TS, which carries its
+parameters itself, and other containers are as before.
+
+Three pieces of 20 s with other parameter sets, another size and time scale, or
+other sound, in software and with VideoToolbox: 481 of 1439 pictures shown and
+A/V 20 s apart -> 1439; exact seeks 0 wrong of 28 each, start= as with one
+section. (Where the sound's rate changes the picture stands 0.4 s while the
+output is drained and opened again, as at any change of format.)
+---
+ demux/demux_lavf.c | 83 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 83 insertions(+)
+
+diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
+index 37e1d0d..a522b0b 100644
+--- a/demux/demux_lavf.c
++++ b/demux/demux_lavf.c
+@@ -264,6 +264,10 @@ struct stream_info {
+     double highest_pts;
+     double ts_offset;
+     struct mp_dovi_split *dovi_split;
++    // HLS: the parameters packets have been coded with so far (sh->codec is the
++    // first), and the last packet's.
++    struct mp_codec_params **codecs;
++    int num_codecs, codec;
+ };
+ 
+ struct avio_cookie {
+@@ -1817,6 +1821,77 @@ static void update_key_distance(lavf_priv_t *priv, double distance)
+     }
+ }
+ 
++static bool same_codecpar(const AVCodecParameters *a, const AVCodecParameters *b)
++{
++    return a->codec_id == b->codec_id && a->width == b->width &&
++           a->height == b->height && a->sample_rate == b->sample_rate &&
++           a->ch_layout.nb_channels == b->ch_layout.nb_channels &&
++           a->extradata_size == b->extradata_size &&
++           (!a->extradata_size || !memcmp(a->extradata, b->extradata, a->extradata_size));
++}
++
++// The pieces of an HLS stream may be coded with parameters of their own (other
++// initialization sections, FFmpeg's hls.c), which libavformat puts in the same
++// stream. Return the ones of the packets that come now, as a segment's
++// (demux_packet.codec): so the decoder is made anew with them where they
++// change, also after a seek in the cache.
++static struct mp_codec_params *hls_codec_params(struct stream_info *info, AVStream *st)
++{
++    struct sh_stream *sh = info->sh;
++    AVCodecParameters *par = st->codecpar;
++
++    if (!sh->codec->lav_codecpar)
++        return NULL;
++    if (!info->num_codecs)
++        MP_TARRAY_APPEND(sh, info->codecs, info->num_codecs, sh->codec);
++    if (same_codecpar(info->codecs[info->codec]->lav_codecpar, par))
++        return info->codecs[info->codec];
++    for (int n = 0; n < info->num_codecs; n++) {
++        if (same_codecpar(info->codecs[n]->lav_codecpar, par)) {
++            info->codec = n;
++            return info->codecs[n];
++        }
++    }
++
++    AVCodecParameters **lavp = talloc_ptrtype(NULL, lavp);
++    *lavp = avcodec_parameters_alloc();
++    if (!*lavp || avcodec_parameters_copy(*lavp, par) < 0) {
++        avcodec_parameters_free(lavp);
++        talloc_free(lavp);
++        return info->codecs[info->codec];
++    }
++    talloc_set_destructor(lavp, avcodec_par_destructor);
++
++    struct mp_codec_params *c = talloc_ptrtype(sh, c);
++    *c = *sh->codec;
++    talloc_steal(c, lavp);
++    c->lav_codecpar = *lavp;
++    c->codec_profile = NULL;
++    c->codec_desc = NULL;
++    mp_codec_info_from_avcodecpar(par, c);
++    c->codec_tag = par->codec_tag;
++    if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
++        c->disp_w = par->width;
++        c->disp_h = par->height;
++        c->codec_profile = mp_codec_profile_from_extradata(c->codec, par->extradata,
++                                                           par->extradata_size);
++        const AVPacketSideData *sd =
++            av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
++                                    AV_PKT_DATA_DOVI_CONF);
++        const AVDOVIDecoderConfigurationRecord *cfg = sd ? (void *)sd->data : NULL;
++        c->dovi = !!cfg;
++        c->dv_profile = cfg ? cfg->dv_profile : 0;
++        c->dv_level = cfg ? cfg->dv_level : 0;
++        c->dv_el_present = cfg && cfg->bl_present_flag && cfg->el_present_flag;
++    } else {
++        mp_chmap_from_av_layout(&c->channels, &par->ch_layout);
++        c->samplerate = par->sample_rate;
++    }
++    MP_TARRAY_APPEND(sh, info->codecs, info->num_codecs, c);
++    info->codec = info->num_codecs - 1;
++    return c;
++}
++
+ static bool read_packet(struct demuxer *demux, struct demux_packet **mp_pkt)
+ {
+     lavf_priv_t *priv = demux->priv;
+@@ -1898,6 +1973,14 @@ static bool read_packet(struct demuxer *demux, struct demux_packet **mp_pkt)
+     }
+     av_packet_free(&pkt);
+ 
++    // (MPEG-TS pieces carry their parameters in the packets.)
++    if (matches_avinputformat_name(priv, "hls") && st->codecpar->extradata_size &&
++        (stream->type == STREAM_VIDEO || stream->type == STREAM_AUDIO))
++    {
++        dp->codec = hls_codec_params(info, st);
++        dp->segmented = !!dp->codec;
++    }
++
+     if (priv->format_hack.clear_filepos)
+         dp->pos = -1;
+ 

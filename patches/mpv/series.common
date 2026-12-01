@@ -106,3 +106,6 @@
 # refresh seek at the end of the file goes on reading
 # (test_audio_decoder_change.sh).
 0353-player-change-the-audio-decoder-as-a-track-is-switched.patch
+# HLS pieces with other initialization sections (FFmpeg 0314): their decoders
+# are made with their own parameters.
+0354-demux-lavf-hls-pieces-with-their-own-parameters.patch

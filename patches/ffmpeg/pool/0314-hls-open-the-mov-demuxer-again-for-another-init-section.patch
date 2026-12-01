@@ -1,0 +1,231 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] avformat/hls: open the mov demuxer again for another initialization section
+
+Segments behind an EXT-X-MAP whose contents are others than the first one's (an
+inserted piece, an encoder that started anew) were read with the first one's
+parameters, time scales and track order, because the mov demuxer takes a moov
+box once: nothing of them could be shown, or it was garbage.
+
+When the section changes (compared by contents), tell the demuxer the end of the
+stream, close it and open another with the new section. Its streams go on in the
+same streams by kind, in what order they come, their time stamps on the streams'
+time base, and the streams' parameters are the new ones from the next packet on.
+Seeks, which fetch the section again, the same way. Up to 512 packets are held
+at a discontinuity for the first video packet to say where it goes (0312: 64,
+fewer than a fragment's that begins with the sound has).
+
+Upstream (master 2026-12) ignores the new section. For mpv 0354
+(test_hls_init_section.sh).
+---
+ libavformat/hls.c | 139 +++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 137 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 952da48..e3e9849 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -151,6 +151,11 @@ struct playlist {
+     unsigned int init_sec_buf_size;
+     unsigned int init_sec_data_len;
+     unsigned int init_sec_buf_read_offset;
++    /* The one the demuxer was opened with, and whether the next one is another:
++     * the demuxer is told the end of the stream, and opened again with it. */
++    uint8_t *opened_init;
++    unsigned int opened_init_len;
++    int     other_init;
+ 
+     char key_url[MAX_URL_SIZE];
+     uint8_t key[16];
+@@ -190,7 +195,7 @@ struct playlist {
+     int64_t stream_dts[16];
+     /* Packets behind a discontinuity, held until the first video packet says
+      * where it goes. */
+-    AVPacket *held[64];
++    AVPacket *held[512];
+     int     nb_held;
+     int     holding;
+     int64_t seek_timestamp;
+@@ -279,6 +284,7 @@ static void forget_discontinuity(struct playlist *pls)
+     pls->discontinuity    = -1;
+     pls->contiguous       = 0;
+     pls->at_discontinuity = 0;
++    pls->other_init       = 0;
+     pls->holding          = 0;
+     for (int i = 0; i < pls->nb_held; i++)
+         av_packet_free(&pls->held[i]);
+@@ -330,6 +336,7 @@ static void free_playlist_list(HLSContext *c)
+         av_dict_free(&pls->id3_initial);
+         ff_id3v2_free_extra_meta(&pls->id3_deferred_extra);
+         av_freep(&pls->init_sec_buf);
++        av_freep(&pls->opened_init);
+         av_packet_free(&pls->pkt);
+         av_freep(&pls->pb.pub.buffer);
+         ff_format_io_close(c->ctx, &pls->input);
+@@ -1578,6 +1585,22 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
+     return 0;
+ }
+ 
++/* Whether the initialization section that was just read is another one than
++ * the demuxer was opened with (the first one it was opened with, if none). */
++static int other_init_section(struct playlist *pls)
++{
++    if (pls->opened_init && pls->opened_init_len == pls->init_sec_data_len &&
++        !memcmp(pls->opened_init, pls->init_sec_buf, pls->init_sec_data_len))
++        return 0;
++    if (pls->opened_init && pls->ctx && pls->ctx->iformat && pls->n_main_streams &&
++        strstr(pls->ctx->iformat->name, "mov"))
++        return 1;
++    av_freep(&pls->opened_init);
++    pls->opened_init     = av_memdup(pls->init_sec_buf, pls->init_sec_data_len);
++    pls->opened_init_len = pls->init_sec_data_len;
++    return 0;
++}
++
+ static int64_t default_reload_interval(struct playlist *pls)
+ {
+     return pls->n_segments > 0 ?
+@@ -1780,6 +1803,13 @@ restart:
+ 
+         /* load/update Media Initialization Section, if any */
+         ret = update_init_section(v, seg);
++        if (!ret && v->init_sec_data_len && !v->init_sec_buf_read_offset &&
++            other_init_section(v)) {
++            /* (The demuxer has given out all of the fragments before.) */
++            v->at_discontinuity = 1;
++            v->other_init       = 1;
++            return AVERROR_EOF;
++        }
+         if (ret) {
+             if (segment_retries < max_segment_retries(c, ret)) {
+                 segment_retries++;
+@@ -2830,6 +2860,100 @@ static int join_discontinuity(HLSContext *c, struct playlist *pls)
+     return 0;
+ }
+ 
++/* Open the mov demuxer again, for segments with another Media Initialization
++ * Section, which it reads in its header only: the streams' parameters, time
++ * bases and order may be others. */
++static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
++{
++    HLSContext *c = s->priv_data;
++    const AVInputFormat *in_fmt = pls->ctx->iformat;
++    AVIOContext *const pb = &pls->pb.pub;
++    struct segment *seg = current_segment(pls);
++    AVDictionary *options = NULL;
++    AVFormatContext *ctx;
++    int64_t end[FF_ARRAY_ELEMS(pls->stream_end)];
++    AVStream *seek_st = pls->seek_stream_index >= 0 && pls->seek_stream_index < pls->n_main_streams ?
++                        pls->main_streams[pls->seek_stream_index] : NULL;
++    int ret;
++
++    pls->other_init = 0;
++    av_freep(&pls->opened_init); /* this one, when it is read */
++
++    pls->ctx->pb = NULL;
++    avformat_close_input(&pls->ctx);
++
++    pb->eof_reached = 0;
++    pb->error       = 0;
++    pb->buf_end     = pb->buf_ptr = pb->buffer;
++    pb->pos         = 0;
++
++    ctx = avformat_alloc_context();
++    if (!ctx)
++        return AVERROR(ENOMEM);
++    ctx->probesize            = s->probesize > 0 ? s->probesize : 1024 * 4;
++    ctx->max_analyze_duration = s->max_analyze_duration > 0 ? s->max_analyze_duration : 4 * AV_TIME_BASE;
++    ctx->interrupt_callback   = s->interrupt_callback;
++    ctx->pb       = pb;
++    ctx->io_open  = nested_io_open;
++    ctx->flags   |= s->flags & ~AVFMT_FLAG_CUSTOM_IO;
++    if ((ret = ff_copy_whiteblacklists(ctx, s)) < 0) {
++        avformat_free_context(ctx);
++        return ret;
++    }
++    if (seg && seg->key_type == KEY_SAMPLE_AES) {
++        char key[33];
++        ff_data_to_hex(key, pls->key, sizeof(pls->key), 0);
++        av_dict_set(&options, "decryption_key", key, 0);
++    }
++    av_dict_copy(&options, c->seg_format_opts, 0);
++    ret = avformat_open_input(&ctx, seg ? seg->url : pls->segments[0]->url, in_fmt, &options);
++    av_dict_free(&options);
++    if (ret < 0)
++        return ret;
++    pls->ctx = ctx;
++
++    /* Its streams are the ones there were, in what order they come now. */
++    memcpy(end, pls->stream_end, sizeof(end));
++    for (int i = 0; i < FF_ARRAY_ELEMS(pls->stream_end); i++)
++        pls->stream_end[i] = pls->stream_dts[i] = AV_NOPTS_VALUE;
++    for (int i = 0; i < ctx->nb_streams && i < pls->n_main_streams; i++) {
++        AVCodecParameters *par = ctx->streams[i]->codecpar;
++        AVStream *st;
++        int j = i;
++
++        while (j < pls->n_main_streams &&
++               pls->main_streams[j]->codecpar->codec_type != par->codec_type)
++            j++;
++        if (j == pls->n_main_streams)
++            j = i;
++        st = pls->main_streams[j];
++        memmove(&pls->main_streams[i + 1], &pls->main_streams[i], (j - i) * sizeof(st));
++        pls->main_streams[i] = st;
++        if (j < FF_ARRAY_ELEMS(end)) {
++            int64_t e = end[j];
++            memmove(&end[i + 1], &end[i], (j - i) * sizeof(e));
++            pls->stream_end[i] = end[i] = e;
++        }
++
++        if (st->codecpar->codec_type != par->codec_type)
++            return AVERROR_PATCHWELCOME;
++        if (st->codecpar->codec_id == par->codec_id) {
++            /* (The time base is the first one's: see hls_read_packet().) */
++            if ((ret = avcodec_parameters_copy(st->codecpar, par)) < 0)
++                return ret;
++            ffstream(st)->need_context_update = 1;
++        }
++    }
++    for (int i = 0; i < pls->n_main_streams && seek_st; i++) {
++        if (pls->main_streams[i] == seek_st)
++            pls->seek_stream_index = i;
++    }
++    av_log(s, AV_LOG_VERBOSE, "Playlist %d goes on with another initialization section\n",
++           pls->index);
++
++    return 0;
++}
++
+ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+ {
+     HLSContext *c = s->priv_data;
+@@ -2852,6 +2976,12 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+                 else
+                     ret = read_packet(c, pls);
+                 if (ret < 0) {
++                    if (ret == AVERROR_EOF && pls->other_init) {
++                        pls->at_discontinuity = 2;
++                        if ((ret = reopen_demuxer(s, pls)) < 0)
++                            return ret;
++                        continue;
++                    }
+                     if (ret == AVERROR_EOF && pls->at_discontinuity == 1) {
+                         /* Everything before it is out: go on behind it. */
+                         ff_read_frame_flush(pls->ctx);
+@@ -2999,9 +3129,14 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+         av_packet_move_ref(pkt, pls->pkt);
+         pkt->stream_index = st->index;
+ 
++        /* (Opened again, its time base may be another.) */
++        if (!pls->is_id3_timestamped && av_cmp_q(ist->time_base, st->time_base) &&
++            st->codecpar->codec_id == ist->codecpar->codec_id)
++            av_packet_rescale_ts(pkt, ist->time_base, st->time_base);
++
+         if (pkt->dts != AV_NOPTS_VALUE)
+             c->cur_timestamp = av_rescale_q(pkt->dts,
+-                                            ist->time_base,
++                                            pls->is_id3_timestamped ? ist->time_base : st->time_base,
+                                             AV_TIME_BASE_Q);
+ 
+         /* There may be more situations where this would be useful, but this at least

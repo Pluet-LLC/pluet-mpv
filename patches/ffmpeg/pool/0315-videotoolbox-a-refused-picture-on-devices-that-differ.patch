@@ -1,0 +1,469 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] avcodec/videotoolbox: a refused picture on devices that differ
+
+0311 on an Apple TV 4K of the first generation (A10X, tvOS 26.6, 2026-12-01):
+
+- A damaged P picture of a 4K HEVC stream: 58 pictures decoded again in 490 ms,
+  a hold of 0.42 s and 8 drops, where that device goes on by itself after 0.08 s
+  in the new session it got before 0311. Where decoding the pictures again would
+  take longer than about what the player has decoded ahead lasts (0.2 s, by what
+  a picture has taken), leave the damaged one out and see what the session does
+  with the next one; then a new session without the reference pictures; and only
+  where that refuses it too (A12, M1) decode them again, with a picture in the
+  damaged one's place. Asked once a stream.
+- H.264: unlike an M1's or an A12's, its session does not conceal a missing
+  reference picture: each picture behind the one that was left out was refused
+  and everything decoded again for it, eight times, and then waited for a
+  keyframe (5.9 s). Put a P picture of skipped macroblocks in its place
+  (h264_skip_picture.h) when the next one is refused, and at once after that.
+
+Simulated, from what those logs say of the devices; not seen on one
+(test_vt_recover_devices.sh, test_h264_skip_picture.sh; test_vt_recover.sh as
+before).
+---
+ libavcodec/h264_skip_picture.h | 129 +++++++++++++++++++++++++++++
+ libavcodec/videotoolbox.c      | 180 ++++++++++++++++++++++++++++++++++++++++-
+ libavcodec/vt_internal.h       |  11 +++
+ 3 files changed, 316 insertions(+), 4 deletions(-)
+
+diff --git a/libavcodec/h264_skip_picture.h b/libavcodec/h264_skip_picture.h
+new file mode 100644
+index 0000000..0ccb589
+--- /dev/null
++++ b/libavcodec/h264_skip_picture.h
+@@ -0,0 +1,129 @@
++/*
++ * An H.264 picture that repeats a reference picture
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef AVCODEC_H264_SKIP_PICTURE_H
++#define AVCODEC_H264_SKIP_PICTURE_H
++
++// One P slice of skipped macroblocks: the decoded frame is an exact copy of
++// the reference frame decoded last, and takes the place of a damaged one, with
++// its frame_num, order count and reference marking. Frames only.
++//
++// Self-contained but for the writer of hevc_skip_picture.h, so that a test can
++// compile it (test_h264_skip_picture.sh). Arithmetic coding is HEVC's.
++
++#include "hevc_skip_picture.h"
++
++#define H264_SKIP_MAX_MMCO 66
++
++typedef struct H264SkipPicture {
++    // Of the SPS and the PPS
++    int mbs;                            // in the picture
++    int log2_max_frame_num, poc_type, log2_max_poc_lsb, delta_pic_order_always_zero;
++    int pps_id, cabac, pic_order_present, redundant_pic_cnt_present;
++    int weighted_pred, chroma, deblocking_control;
++    int qp;                             // SliceQPY with a slice_qp_delta of 0
++    // Of the picture
++    int nal_ref_idc, frame_num, poc_lsb, delta_poc_bottom, delta_poc[2];
++    // memory_management_control_operation, difference_of_pic_nums_minus1
++    int adaptive_marking, nb_mmco, mmco[H264_SKIP_MAX_MMCO];
++} H264SkipPicture;
++
++static inline void h264_skip_put_se(HEVCSkipWriter *w, int v)
++{
++    hevc_skip_put_ue(w, v > 0 ? 2 * v - 1 : -2 * v);
++}
++
++// Write the NAL unit (with its header and emulation prevention, without a
++// start code or length) to buf. Returns its size, or -1.
++static inline int h264_skip_picture(const H264SkipPicture *p, uint8_t *buf, int size)
++{
++    HEVCSkipWriter w = { .buf = buf, .size = size };
++
++    if (p->mbs < 1 || size < 2 || p->nb_mmco < 0 || p->nb_mmco > H264_SKIP_MAX_MMCO)
++        return -1;
++
++    hevc_skip_put_byte(&w, p->nal_ref_idc << 5 | 1);    // a slice of a non-IDR picture
++    hevc_skip_put_ue(&w, 0);                            // first_mb_in_slice
++    hevc_skip_put_ue(&w, 5);                            // slice_type: P, all of them
++    hevc_skip_put_ue(&w, p->pps_id);
++    hevc_skip_put_bits(&w, p->log2_max_frame_num, p->frame_num);
++    if (p->poc_type == 0) {
++        hevc_skip_put_bits(&w, p->log2_max_poc_lsb, p->poc_lsb);
++        if (p->pic_order_present)
++            h264_skip_put_se(&w, p->delta_poc_bottom);
++    } else if (p->poc_type == 1 && !p->delta_pic_order_always_zero) {
++        h264_skip_put_se(&w, p->delta_poc[0]);
++        if (p->pic_order_present)
++            h264_skip_put_se(&w, p->delta_poc[1]);
++    }
++    if (p->redundant_pic_cnt_present)
++        hevc_skip_put_ue(&w, 0);
++    hevc_skip_put_bit(&w, 1);                           // num_ref_idx_active_override_flag
++    hevc_skip_put_ue(&w, 0);                            // one reference picture
++    hevc_skip_put_bit(&w, 0);                           // ref_pic_list_modification_flag_l0
++    if (p->weighted_pred) {
++        hevc_skip_put_ue(&w, 0);                        // luma_log2_weight_denom
++        if (p->chroma)
++            hevc_skip_put_ue(&w, 0);                    // chroma_log2_weight_denom
++        hevc_skip_put_bit(&w, 0);                       // luma_weight_l0_flag
++        if (p->chroma)
++            hevc_skip_put_bit(&w, 0);                   // chroma_weight_l0_flag
++    }
++    if (p->nal_ref_idc) {
++        hevc_skip_put_bit(&w, p->adaptive_marking);
++        if (p->adaptive_marking) {
++            for (int i = 0; i < p->nb_mmco; i++) {
++                hevc_skip_put_ue(&w, 1);                // a short-term picture to unused
++                hevc_skip_put_ue(&w, p->mmco[i]);
++            }
++            hevc_skip_put_ue(&w, 0);
++        }
++    }
++    if (p->cabac)
++        hevc_skip_put_ue(&w, 0);                        // cabac_init_idc
++    hevc_skip_put_ue(&w, 0);                            // slice_qp_delta
++    if (p->deblocking_control)
++        hevc_skip_put_ue(&w, 1);                        // disable_deblocking_filter_idc
++
++    if (p->cabac) {
++        // mb_skip_flag, with no neighbour that isn't skipped: context 11
++        HEVCSkipContexts c = { { 0 }, { 0 } };
++        int qp  = p->qp < 0 ? 0 : p->qp > 51 ? 51 : p->qp;
++        int pre = (23 * qp >> 4) + 33;
++
++        pre = pre < 1 ? 1 : pre > 126 ? 126 : pre;
++        c.mps[0]   = pre > 63;
++        c.state[0] = pre > 63 ? pre - 64 : 63 - pre;
++        while (w.nb_bits)
++            hevc_skip_put_bit(&w, 1);                   // cabac_alignment_one_bit
++        hevc_skip_cabac_start(&w);
++        for (int i = 0; i < p->mbs; i++) {
++            hevc_skip_bin(&w, &c, 0, 1);
++            hevc_skip_terminate(&w, i == p->mbs - 1);   // end_of_slice_flag
++        }
++    } else {
++        hevc_skip_put_ue(&w, p->mbs);                   // mb_skip_run
++        hevc_skip_put_bit(&w, 1);
++        hevc_skip_align(&w);
++    }
++    return w.overflow ? -1 : w.pos;
++}
++
++#endif /* AVCODEC_H264_SKIP_PICTURE_H */
+diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
+index f38ab9c..30715ec 100644
+--- a/libavcodec/videotoolbox.c
++++ b/libavcodec/videotoolbox.c
+@@ -41,6 +41,7 @@
+ #include "internal.h"
+ #include "h264dec.h"
+ #include "hevc/hevcdec.h"
++#include "h264_skip_picture.h"
+ #include "hevc_skip_picture.h"
+ #include "hwaccel_internal.h"
+ #include "mpegvideo.h"
+@@ -560,10 +561,14 @@ static void videotoolbox_stop(AVCodecContext *avctx)
+ static int videotoolbox_hevc_skip_picture(const HEVCContext *s, HEVCSkipPicture *p,
+                                           int nal_unit_type, int temporal_id);
+ 
++static int videotoolbox_h264_repeat_picture(AVCodecContext *avctx, uint8_t **data, int *size);
++
+ static void videotoolbox_forget_pictures(VTContext *vtctx)
+ {
+     for (int i = 0; i < vtctx->nb_kept; i++)
+         av_freep(&vtctx->kept[i].data);
++    av_freep(&vtctx->pending.data);
++    vtctx->waiting       = false;
+     vtctx->nb_kept       = 0;
+     vtctx->kept_size     = 0;
+     vtctx->kept_complete = false;
+@@ -1607,6 +1612,10 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *avctx, AVFrame *frame)
+ #define PROVEN_PICTURES     48
+ #define MAX_RECOVERIES      8           // until the next keyframe, or
+ #define MAX_RECOVERY_TIME   2000000     // us, after which no other is begun
++// What the player has decoded ahead lasts about this long. Where decoding the
++// pictures again takes longer, it is seen first what the session does with the
++// next picture: the hardware of some devices goes on by itself (Apple A10X).
++#define MAX_HOLD_TIME       200000      // us
+ 
+ typedef struct VTPicture {
+     unsigned flushes;
+@@ -1615,6 +1624,9 @@ typedef struct VTPicture {
+     bool reference;
+     bool leading;           // shown before the picture decoding started from
+     bool frame;             // not a field
++    // H.264: writes a picture that repeats another in this one's place, where
++    // that can be done (in the bitstream buffer without data)
++    int (*repeat)(AVCodecContext *avctx, uint8_t **data, int *size);
+     const HEVCContext *hevc;
+     int nal_unit_type, temporal_id;
+ } VTPicture;
+@@ -1926,13 +1938,53 @@ done:
+ }
+ 
+ // The picture in the bitstream buffer was not decoded (its error is ret).
++static void videotoolbox_make_pending(AVCodecContext *avctx, const VTPicture *pic)
++{
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++
++    av_freep(&vtctx->pending.data);
++    vtctx->pending.leading = 0;
++    vtctx->pending_at      = vtctx->nb_kept;
++    if (!pic->reference)
++        return;
++    if (pic->repeat) {
++        if (pic->repeat(avctx, &vtctx->pending.data, &vtctx->pending.size) < 0)
++            av_freep(&vtctx->pending.data);
++    } else if (pic->hevc && videotoolbox_hevc_repeat_picture(avctx, pic) >= 0) {
++        vtctx->pending.data = av_memdup(vtctx->bitstream, vtctx->bitstream_size);
++        vtctx->pending.size = vtctx->bitstream_size;
++    }
++}
++
++// Put it among the kept pictures.
++static int videotoolbox_keep_pending(VTContext *vtctx)
++{
++    struct VTKeptPicture *kept;
++    int at = vtctx->pending_at;
++
++    if (!vtctx->pending.data || at > vtctx->nb_kept)
++        return 0;
++    kept = av_fast_realloc(vtctx->kept, &vtctx->kept_allocated,
++                           (vtctx->nb_kept + 1) * sizeof(*kept));
++    if (!kept)
++        return 0;
++    vtctx->kept = kept;
++    for (int i = vtctx->nb_kept; i > at; i--)
++        kept[i] = kept[i - 1];
++    kept[at] = vtctx->pending;
++    vtctx->nb_kept++;
++    vtctx->kept_size += vtctx->pending.size;
++    vtctx->pending.data = NULL;
++    return 1;
++}
++
+ static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
+                                 VTPicture *pic, int ret)
+ {
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+     int64_t start = av_gettime_relative();
+     int nb = vtctx->nb_kept;
+-    bool lost = vtctx->lost;
++    bool lost = vtctx->lost, intact = lost;
+     const char *done;
+ 
+     if (vtctx->recoveries >= MAX_RECOVERIES || vtctx->recovery_time >= MAX_RECOVERY_TIME)
+@@ -1941,6 +1993,38 @@ static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
+         return ret;
+     vtctx->recoveries++;
+ 
++    if (vtctx->waiting && !lost) {
++        // The session refuses the one after it too. Another one, without the
++        // reference pictures, takes it or not, at once; where not, it won't
++        // be tried again, and they are decoded again.
++        vtctx->waiting = false;
++        videotoolbox_stop(avctx);
++        if (videotoolbox_start(avctx) == 0 &&
++            videotoolbox_decode_bitstream(avctx) == noErr && vtctx->frame) {
++            videotoolbox_keep_pending(vtctx);
++            done = "went on in a new session";
++            ret  = 0;
++            nb   = 0;
++            goto done;
++        }
++        vtctx->replay_only = true;
++        videotoolbox_keep_pending(vtctx);
++        nb     = vtctx->nb_kept;
++        intact = true;
++    } else if (!lost && !vtctx->replay_only && !pic->leading && (pic->hevc || pic->repeat) &&
++               vtctx->timed >= PROVEN_PICTURES && nb * vtctx->decode_time > MAX_HOLD_TIME) {
++        videotoolbox_make_pending(avctx, pic);
++        vtctx->waiting         = true;
++        vtctx->reconfig_needed = false;
++        av_log(avctx, AV_LOG_WARNING, "VideoToolbox refused a picture: left it out.\n");
++        return ret;
++    } else if (videotoolbox_keep_pending(vtctx)) {
++        // H.264: a picture was left out shortly before, and is missed.
++        vtctx->needs_refs = true;
++        nb     = vtctx->nb_kept;
++        intact = true;
++    }
++
+     if (videotoolbox_decode_again(avctx) < 0)
+         goto fail;
+ 
+@@ -1951,15 +2035,22 @@ static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
+         goto done;
+     }
+ 
+-    if (lost) {
++    if (intact) {
+         // Nothing is wrong with the picture itself.
+-        done = "nothing lost";
++        done = lost ? "nothing lost" : "and what was left out repeats another";
+         if (videotoolbox_decode_bitstream(avctx) == noErr && vtctx->frame)
+             ret = 0;
+         else if (videotoolbox_decode_again(avctx) < 0)
+             goto fail;
+     }
+-    if (ret < 0 && pic->hevc) {
++    if (ret < 0 && pic->repeat && vtctx->needs_refs) {
++        done = "repeated another in its place";
++        if (pic->repeat(avctx, NULL, NULL) < 0 ||
++            videotoolbox_decode_bitstream(avctx) != noErr || !vtctx->frame)
++            goto fail;
++        pic->start = pic->idr = false;
++        ret = 0;
++    } else if (ret < 0 && pic->hevc) {
+         done = "repeated another in its place";
+         if (videotoolbox_hevc_repeat_picture(avctx, pic) < 0 ||
+             videotoolbox_decode_bitstream(avctx) != noErr || !vtctx->frame)
+@@ -1968,6 +2059,8 @@ static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
+         ret = 0;
+     } else if (ret < 0) {
+         done = "left it out";
++        if (pic->repeat)
++            videotoolbox_make_pending(avctx, pic);
+     }
+ 
+ done:
+@@ -1992,6 +2085,7 @@ static int videotoolbox_end_frame(AVCodecContext *avctx, AVFrame *frame,
+                                   VTPicture *pic)
+ {
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    int64_t start;
+     int ret;
+ 
+     if (vtctx->flushes != pic->flushes) {
+@@ -2013,7 +2107,19 @@ static int videotoolbox_end_frame(AVCodecContext *avctx, AVFrame *frame,
+     }
+ 
+     vtctx->lost = false;
++    start = av_gettime_relative();
+     ret = ff_videotoolbox_common_end_frame(avctx, frame);
++    if (ret >= 0) {
++        int64_t time = av_gettime_relative() - start;
++
++        vtctx->timed        = FFMIN(vtctx->timed + 1, PROVEN_PICTURES);
++        vtctx->decode_time += (time - vtctx->decode_time) / vtctx->timed;
++        if (vtctx->waiting) {
++            // It went on by itself.
++            vtctx->waiting = false;
++            videotoolbox_keep_pending(vtctx);
++        }
++    }
+     vtctx->decoded = ret < 0 ? 0 : FFMIN(vtctx->decoded + 1, PROVEN_PICTURES);
+     if (vtctx->decoded == PROVEN_PICTURES)
+         vtctx->proven = true;
+@@ -2050,11 +2156,77 @@ static int videotoolbox_h264_end_frame(AVCodecContext *avctx)
+     pic.start   = h->picture_idr || (pkt && (pkt->flags & AV_PKT_FLAG_KEY) && pic.reference &&
+                                       cur->f->pict_type == AV_PICTURE_TYPE_I);
+     pic.leading = !pic.start && cur->poc < vtctx->poc_start;
++    if (pic.frame && !pic.idr)
++        pic.repeat = videotoolbox_h264_repeat_picture;
+     if (pic.start)
+         vtctx->poc_start = cur->poc;
+     return videotoolbox_end_frame(avctx, cur->f, &pic);
+ }
+ 
++// In the place of the current picture one that repeats the reference picture
++// before it, with the length before each NAL unit that the session takes.
++static int videotoolbox_h264_repeat_picture(AVCodecContext *avctx, uint8_t **data, int *size)
++{
++    const H264Context *h = avctx->priv_data;
++    const PPS *pps = h->ps.pps;
++    const SPS *sps = h->ps.sps;
++    const H264SliceContext *sl = h->slice_ctx;
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    uint8_t *out;
++    int n;
++    H264SkipPicture p = {
++        .mbs                         = sps->mb_width * sps->mb_height,
++        .log2_max_frame_num          = sps->log2_max_frame_num,
++        .poc_type                    = sps->poc_type,
++        .log2_max_poc_lsb            = sps->log2_max_poc_lsb,
++        .delta_pic_order_always_zero = sps->delta_pic_order_always_zero_flag,
++        .pps_id                      = pps->pps_id,
++        .cabac                       = pps->cabac,
++        .pic_order_present           = pps->pic_order_present,
++        .redundant_pic_cnt_present   = pps->redundant_pic_cnt_present,
++        .weighted_pred               = pps->weighted_pred,
++        .chroma                      = sps->chroma_format_idc > 0,
++        .deblocking_control          = pps->deblocking_filter_parameters_present,
++        .qp                          = pps->init_qp - 6 * (sps->bit_depth_luma - 8),
++        .nal_ref_idc                 = h->nal_ref_idc,
++        .frame_num                   = h->poc.frame_num,
++        .poc_lsb                     = h->poc.poc_lsb,
++        .delta_poc_bottom            = h->poc.delta_poc_bottom,
++        .delta_poc                   = { h->poc.delta_poc[0], h->poc.delta_poc[1] },
++        .adaptive_marking            = h->explicit_ref_marking,
++    };
++
++    if (!sps->frame_mbs_only_flag || sps->residual_color_transform_flag || h->picture_idr ||
++        pps->slice_group_count > 1 || (h->is_avc == 1 && h->nal_length_size != 4))
++        return AVERROR_PATCHWELCOME;
++    for (int i = 0; p.adaptive_marking && i < h->nb_mmco; i++) {
++        if (h->mmco[i].opcode != MMCO_SHORT2UNUSED || p.nb_mmco == H264_SKIP_MAX_MMCO)
++            return AVERROR_PATCHWELCOME;
++        p.mmco[p.nb_mmco++] = (sl->curr_pic_num - h->mmco[i].short_pic_num - 1) &
++                              (sl->max_pic_num - 1);
++    }
++
++    out = av_malloc(p.mbs / 8 + 1024);
++    if (!out)
++        return AVERROR(ENOMEM);
++    n = h264_skip_picture(&p, out + 4, p.mbs / 8 + 1020);
++    if (n < 0) {
++        av_free(out);
++        return AVERROR_PATCHWELCOME;
++    }
++    AV_WB32(out, n);
++    if (data) {
++        *data = out;
++        *size = n + 4;
++    } else {
++        av_free(vtctx->bitstream);
++        vtctx->bitstream      = out;
++        vtctx->bitstream_size = n + 4;
++        vtctx->allocated_size = p.mbs / 8 + 1024;
++    }
++    return 0;
++}
++
+ // HEVC hwaccel hands VideoToolbox the parameter sets and the VCL slices of
+ // an access unit and nothing else, so the decoder never sees the prefix SEI
+ // messages that carry the HDR signalling: mastering display colour volume,
+diff --git a/libavcodec/vt_internal.h b/libavcodec/vt_internal.h
+index b5dee7d..3c8462a 100644
+--- a/libavcodec/vt_internal.h
++++ b/libavcodec/vt_internal.h
+@@ -81,6 +81,17 @@ typedef struct VTContext {
+     int                         poc_start;      // H.264: of the picture decoding can start from
+     int                         recover_errors;
+ 
++    // A picture that repeats another in the place of a refused one, which was
++    // left out: to be put among the kept ones (at pending_at) for the pictures
++    // behind it, if they are refused too.
++    struct VTKeptPicture        pending;
++    int                         pending_at;
++    bool                        waiting;        // for what becomes of the next one
++    bool                        replay_only;    // the next ones are refused
++    bool                        needs_refs;     // H.264: a missing one is not concealed
++    int                         timed;          // pictures, and what one takes
++    int64_t                     decode_time;    // (us, running mean)
++
+     // Of the last reference picture, for a damaged one that has none itself:
+     // HEVC's POCs, in the order the session saw them.
+     int                         poc_last_ref, poc_last_tid0, poc_offset;
