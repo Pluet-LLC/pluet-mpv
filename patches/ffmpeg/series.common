@@ -55,3 +55,6 @@
 # HLS segments are asked for again after a pause, for mpv 0342 (test
 # test_hls_retry.sh). Off by default.
 0310-hls-pause-before-a-segment-is-asked-for-again.patch
+# One timeline across EXT-X-DISCONTINUITY, live and VOD (test
+# test_hls_discontinuity.sh).
+0312-hls-one-timeline-across-discontinuities.patch

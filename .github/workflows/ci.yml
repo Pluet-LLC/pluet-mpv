@@ -153,6 +153,8 @@ jobs:
                 # 0311: after a picture VideoToolbox refused, or a lost session.
                 subprocess.run(['bash', 'scripts/test_vt_recover.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_hevc_skip_picture.sh', str(dest)], check=True)
+                # 0312: HLS discontinuities (series.common).
+                subprocess.run(['bash', 'scripts/test_hls_discontinuity.sh', str(dest)], check=True)
                 # 0310: HLS segments whose requests fail (series.common).
                 subprocess.run(['bash', 'scripts/test_hls_retry.sh', str(dest)], check=True)
                 # The RPU check before libdovi, over libdovi's own test RPUs

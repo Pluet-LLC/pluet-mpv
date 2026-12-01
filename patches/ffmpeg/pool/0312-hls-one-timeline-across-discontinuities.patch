@@ -1,0 +1,468 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 06:00:00 +0000
+Subject: [PATCH] avformat/hls: one timeline across discontinuities
+
+Segments behind an EXT-X-DISCONTINUITY are on a clock of their own (inserted
+pieces, channels that restart their encoder). Packets came out with it: the
+position jumped, a seek went to another piece, beyond the first piece to the
+end of the file, and a fragmented MP4 piece whose clock is behind the one
+before lost its first fragment, which the mov demuxer marks to be discarded.
+
+Number the segments (EXT-X-DISCONTINUITY-SEQUENCE, or counted on from what they
+were before a reload where a live playlist does not say), and bring every piece
+onto the first one's timeline: its first video packet goes where the video
+before it ended, or, after a seek, where the durations of the segments say;
+the sound and other playlists go with it. An offset that is known stays, so
+playing and seeking agree.
+
+A demuxer that looks ahead (MPEG-TS and all but mov) is told the end of the
+stream at the end of a piece, to give out what it holds. Playlists without a
+discontinuity are read as before. Subtitle playlists, raw audio with ID3
+timestamps, and a later initialization section that differs from the first one
+(the mov demuxer ignores it) stay as they were. Upstream numbers the segments
+for subtitles only (master, 2026-11).
+
+(test_hls_discontinuity.sh)
+---
+ libavformat/hls.c | 300 +++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 297 insertions(+), 3 deletions(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index ba8c026..952da48 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -82,10 +82,20 @@ struct segment {
+     char *key;
+     enum KeyType key_type;
+     uint8_t iv[16];
++    /* Discontinuity Sequence Number: segments with the same one are on the
++     * same clock, in every playlist */
++    int64_t discontinuity;
+     /* associated Media Initialization Section, treated as a segment */
+     struct segment *init_section;
+ };
+ 
++/* What is added to the timestamps of the segments with a Discontinuity
++ * Sequence Number (AV_TIME_BASE). */
++struct discontinuity {
++    int64_t number;
++    int64_t offset;
++};
++
+ struct rendition;
+ 
+ enum PlaylistType {
+@@ -162,6 +172,27 @@ struct playlist {
+     /* Constant offset of this playlist's baseline relative to
+      * c->first_timestamp. Only known for finished playlists. */
+     int64_t ts_offset;
++
++    /* The Discontinuity Sequence Number that is being read (-1: none yet,
++     * after opening and seeking; -2: was read up to
++     * its end), what to add to its packets' timestamps,
++     * and whether what was before it was read up to its end. */
++    int64_t discontinuity;
++    int64_t discontinuity_offset;
++    int     discontinuity_offset_known;
++    int     contiguous;
++    /* The end of the segments before a discontinuity was passed on as the end
++     * of the stream, so that the demuxer gives out everything it holds. */
++    int     at_discontinuity;
++    /* Where the packets of each stream end, with the offsets; and their last
++     * dts, for packets that do not say how long they are. */
++    int64_t stream_end[16];
++    int64_t stream_dts[16];
++    /* Packets behind a discontinuity, held until the first video packet says
++     * where it goes. */
++    AVPacket *held[64];
++    int     nb_held;
++    int     holding;
+     int64_t seek_timestamp;
+     int seek_flags;
+     int seek_stream_index; /* into subdemuxer stream array */
+@@ -224,6 +255,8 @@ typedef struct HLSContext {
+     int first_packet;
+     int64_t first_timestamp;
+     struct playlist *first_timestamp_pls; /* only if that is finished */
++    struct discontinuity *discontinuities;
++    int n_discontinuities;
+     int64_t cur_timestamp;
+     AVIOInterruptCB *interrupt_callback;
+     AVDictionary *avio_opts;
+@@ -240,6 +273,20 @@ typedef struct HLSContext {
+     HLSCryptoContext  crypto_ctx;
+ } HLSContext;
+ 
++/* The next packets are of wherever the next segment read is. */
++static void forget_discontinuity(struct playlist *pls)
++{
++    pls->discontinuity    = -1;
++    pls->contiguous       = 0;
++    pls->at_discontinuity = 0;
++    pls->holding          = 0;
++    for (int i = 0; i < pls->nb_held; i++)
++        av_packet_free(&pls->held[i]);
++    pls->nb_held = 0;
++    for (int i = 0; i < FF_ARRAY_ELEMS(pls->stream_end); i++)
++        pls->stream_end[i] = pls->stream_dts[i] = AV_NOPTS_VALUE;
++}
++
+ static void free_segment_dynarray(struct segment **segments, int n_segments)
+ {
+     int i;
+@@ -274,6 +321,7 @@ static void free_playlist_list(HLSContext *c)
+     int i;
+     for (i = 0; i < c->n_playlists; i++) {
+         struct playlist *pls = c->playlists[i];
++        forget_discontinuity(pls);
+         free_segment_list(pls);
+         free_init_section_list(pls);
+         av_freep(&pls->main_streams);
+@@ -339,6 +387,7 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
+     pls->ts_offset = AV_NOPTS_VALUE;
+     pls->seek_timestamp = AV_NOPTS_VALUE;
+     pls->first_read_seq_no = -1;
++    forget_discontinuity(pls);
+ 
+     pls->is_id3_timestamped = -1;
+     pls->id3_mpegts_timestamp = AV_NOPTS_VALUE;
+@@ -809,6 +858,7 @@ static int parse_playlist(HLSContext *c, const char *url,
+     struct segment **prev_segments = NULL;
+     int prev_n_segments = 0;
+     int64_t prev_start_seq_no = -1;
++    int64_t discontinuity = 0;
+ 
+     if (is_http && !in && c->http_persistent && c->playlist_pb) {
+         in = c->playlist_pb;
+@@ -977,6 +1027,10 @@ static int parse_playlist(HLSContext *c, const char *url,
+         } else if (av_strstart(line, "#EXTINF:", &ptr)) {
+             is_segment = 1;
+             duration   = atof(ptr) * AV_TIME_BASE;
++        } else if (av_strstart(line, "#EXT-X-DISCONTINUITY-SEQUENCE:", &ptr)) {
++            discontinuity = FFMAX(strtoll(ptr, NULL, 10), 0);
++        } else if (!strcmp(line, "#EXT-X-DISCONTINUITY")) {
++            discontinuity = av_sat_add64(discontinuity, 1);
+         } else if (av_strstart(line, "#EXT-X-BYTERANGE:", &ptr)) {
+             seg_size = strtoll(ptr, NULL, 10);
+             ptr = strchr(ptr, '@');
+@@ -1072,11 +1126,31 @@ static int parse_playlist(HLSContext *c, const char *url,
+                     seg_offset = 0;
+                 }
+ 
+-                seg->init_section = cur_init_section;
++                seg->init_section  = cur_init_section;
++                seg->discontinuity = discontinuity;
+             }
+         }
+     }
+     if (prev_segments) {
++        /* A live playlist without EXT-X-DISCONTINUITY-SEQUENCE counts anew
++         * when a discontinuity has left it: keep the numbers the segments
++         * have. */
++        int64_t first = FFMAX(pls->start_seq_no, prev_start_seq_no);
++
++        if (pls->n_segments && prev_n_segments) {
++            int64_t number, diff;
++
++            if (first < prev_start_seq_no + prev_n_segments &&
++                first < pls->start_seq_no + pls->n_segments) {
++                number = prev_segments[first - prev_start_seq_no]->discontinuity;
++                diff   = number - pls->segments[first - pls->start_seq_no]->discontinuity;
++            } else {
++                number = prev_segments[prev_n_segments - 1]->discontinuity;
++                diff   = FFMAX(number - pls->segments[0]->discontinuity, 0);
++            }
++            for (int i = 0; i < pls->n_segments; i++)
++                pls->segments[i]->discontinuity += diff;
++        }
+         if (pls->start_seq_no > prev_start_seq_no && c->first_timestamp != AV_NOPTS_VALUE) {
+             int64_t prev_timestamp = c->first_timestamp;
+             int i;
+@@ -1665,6 +1739,12 @@ static int read_data_continuous(void *opaque, uint8_t *buf, int buf_size)
+     int just_opened = 0;
+     int segment_retries = 0;
+     struct segment *seg;
++    int resume = v->at_discontinuity == 2;
++
++    /* The demuxer may ask again before hls_read_packet() goes on. */
++    if (v->at_discontinuity == 1)
++        return AVERROR_EOF;
++    v->at_discontinuity = 0;
+ 
+     if (c->http_persistent && v->input_read_done) {
+         ret = reload_playlist(v, c);
+@@ -1672,7 +1752,9 @@ static int read_data_continuous(void *opaque, uint8_t *buf, int buf_size)
+             return ret;
+     }
+ 
+-    v->input_read_done = 0;
++    /* (After the end of a discontinuity the next segment is still to open.) */
++    if (!resume)
++        v->input_read_done = 0;
+ 
+ restart:
+     ret = reload_playlist(v, c);
+@@ -1682,6 +1764,20 @@ restart:
+     seg = current_segment(v);
+ 
+     if (!v->input || (c->http_persistent && v->input_read_done)) {
++        if (seg && v->discontinuity != seg->discontinuity) {
++            /* The mov demuxer gives out all of a fragment before it reads on,
++             * and does not go on after the end of the stream. */
++            int whole = v->ctx && v->ctx->iformat && !strstr(v->ctx->iformat->name, "mov");
++
++            if (v->discontinuity >= 0 && whole && v->is_id3_timestamped != 1) {
++                v->at_discontinuity = 1;
++                return AVERROR_EOF;
++            }
++            v->contiguous    = v->discontinuity != -1;
++            v->discontinuity = seg->discontinuity;
++            v->discontinuity_offset_known = 0;
++        }
++
+         /* load/update Media Initialization Section, if any */
+         ret = update_init_section(v, seg);
+         if (ret) {
+@@ -2158,6 +2254,9 @@ static int hls_close(AVFormatContext *s)
+     if (c->crypto_ctx.aes_ctx)
+         av_free(c->crypto_ctx.aes_ctx);
+ 
++    av_freep(&c->discontinuities);
++    c->n_discontinuities = 0;
++
+     av_dict_free(&c->avio_opts);
+     ff_format_io_close(c->ctx, &c->playlist_pb);
+ 
+@@ -2486,6 +2585,7 @@ static int recheck_discard_flags(AVFormatContext *s, int first)
+             changed = 1;
+             pls->cur_seq_no = select_cur_seq_no(c, pls);
+             pls->first_read_seq_no = -1;
++            forget_discontinuity(pls);
+             pls->pb.pub.eof_reached = 0;
+             if (c->cur_timestamp != AV_NOPTS_VALUE) {
+                 /* catch up */
+@@ -2552,6 +2652,184 @@ static int compare_ts_with_wrapdetect(int64_t ts_a, struct playlist *pls_a,
+     return av_compare_mod(scaled_ts_a, scaled_ts_b, 1LL << 33);
+ }
+ 
++static int64_t find_discontinuity(HLSContext *c, int64_t number, int64_t *offset)
++{
++    for (int i = 0; i < c->n_discontinuities; i++) {
++        if (c->discontinuities[i].number == number) {
++            *offset = c->discontinuities[i].offset;
++            return 1;
++        }
++    }
++    return 0;
++}
++
++/* Segments on both sides of a discontinuity have clocks of their own. Bring
++ * them onto one timeline, which is the first one's: a packet goes where the
++ * stream's packets before it ended, or after a seek where the durations of the
++ * segments say. Once known, the offset stays, for every playlist. */
++static int discontinuity_offset(HLSContext *c, struct playlist *pls, const AVPacket *pkt)
++{
++    int index = pkt->stream_index;
++    int64_t offset = 0;
++
++    if (c->n_discontinuities &&
++        !find_discontinuity(c, pls->discontinuity, &offset)) {
++        int64_t ts = av_rescale_q(pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts,
++                                  pls->ctx->streams[index]->time_base, AV_TIME_BASE_Q);
++        int64_t start = AV_NOPTS_VALUE, end = AV_NOPTS_VALUE;
++        int64_t seg_idx = (pls->contiguous ? pls->cur_seq_no : pls->first_read_seq_no) -
++                          pls->start_seq_no;
++
++        if (c->first_timestamp != AV_NOPTS_VALUE && seg_idx >= 0 &&
++            seg_idx < pls->n_segments) {
++            /* The first segment of it, where that is in the playlist: this
++             * one may have been read through already. */
++            while (pls->contiguous && seg_idx > 0 &&
++                   pls->segments[seg_idx - 1]->discontinuity == pls->discontinuity)
++                seg_idx--;
++            start = c->first_timestamp;
++            if (pls->ts_offset != AV_NOPTS_VALUE)
++                start = av_sat_add64(start, pls->ts_offset);
++            for (int64_t k = 0; k < seg_idx; k++)
++                start = av_sat_add64(start, pls->segments[k]->duration);
++        }
++        if (pls->contiguous && index < FF_ARRAY_ELEMS(pls->stream_end)) {
++            end = pls->stream_end[index];
++            for (int i = 0; end == AV_NOPTS_VALUE && i < FF_ARRAY_ELEMS(pls->stream_end); i++)
++                end = pls->stream_end[i];
++        }
++        if (end != AV_NOPTS_VALUE &&
++            (start == AV_NOPTS_VALUE || (!pls->finished && pls->type != PLS_TYPE_EVENT) ||
++             FFABS(av_sat_sub64(end, start)) < AV_TIME_BASE / 2))
++            start = end;
++        if (start == AV_NOPTS_VALUE)
++            return 0;
++        offset = av_sat_sub64(start, ts);
++    }
++    if (!find_discontinuity(c, pls->discontinuity, &offset)) {
++        struct discontinuity *d =
++            av_dynarray2_add((void **)&c->discontinuities, &c->n_discontinuities,
++                             sizeof(*d), NULL);
++        if (!d)
++            return AVERROR(ENOMEM);
++        d->number = pls->discontinuity;
++        d->offset = offset;
++        if (offset)
++            av_log(c->ctx, AV_LOG_VERBOSE, "Discontinuity %"PRId64": timestamps %+.3f s\n",
++                   d->number, offset / (double)AV_TIME_BASE);
++    }
++    pls->discontinuity_offset       = offset;
++    pls->discontinuity_offset_known = 1;
++
++    return 0;
++}
++
++static int has_timeline(const struct playlist *pls, const AVPacket *pkt)
++{
++    return !pls->is_subtitle && pls->is_id3_timestamped != 1 && pls->discontinuity >= 0 &&
++           pkt->stream_index < pls->ctx->nb_streams &&
++           (pkt->pts != AV_NOPTS_VALUE || pkt->dts != AV_NOPTS_VALUE);
++}
++
++/* The next packet of a playlist's demuxer. */
++static int read_packet(HLSContext *c, struct playlist *pls)
++{
++    AVPacket *pkt = pls->pkt;
++    int64_t offset;
++    int ret;
++
++    for (;;) {
++        int video = 0;
++
++        if (pls->nb_held && !pls->holding) {
++            av_packet_move_ref(pkt, pls->held[0]);
++            av_packet_free(&pls->held[0]);
++            memmove(&pls->held[0], &pls->held[1], --pls->nb_held * sizeof(pls->held[0]));
++            return 0;
++        }
++
++        ret = av_read_frame(pls->ctx, pkt);
++        if (ret < 0) {
++            if (!pls->nb_held || ret == AVERROR_EXIT)
++                return ret;
++            pls->holding = 0; /* and then this again */
++            continue;
++        }
++
++        /* The video decides, so that its frames go on evenly. */
++        if (pls->discontinuity_offset_known || !c->n_discontinuities ||
++            !has_timeline(pls, pkt) || find_discontinuity(c, pls->discontinuity, &offset))
++            video = -1;
++        for (int i = 0; i < pls->ctx->nb_streams && video >= 0; i++) {
++            if (pls->ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
++                video |= i == pkt->stream_index ? 2 : 1;
++        }
++        if (video <= 0 && !pls->holding)
++            return 0;
++        if (video >= 2 && (ret = discontinuity_offset(c, pls, pkt)) < 0) {
++            av_packet_unref(pkt);
++            return ret;
++        }
++        pls->held[pls->nb_held] = av_packet_alloc();
++        if (!pls->held[pls->nb_held]) {
++            av_packet_unref(pkt);
++            return AVERROR(ENOMEM);
++        }
++        av_packet_move_ref(pls->held[pls->nb_held++], pkt);
++        pls->holding = video == 1 && pls->nb_held < FF_ARRAY_ELEMS(pls->held);
++    }
++}
++
++static int join_discontinuity(HLSContext *c, struct playlist *pls)
++{
++    AVPacket *pkt = pls->pkt;
++    int index = pkt->stream_index, ret;
++    int64_t ts;
++    AVRational tb;
++
++    if (!has_timeline(pls, pkt))
++        return 0;
++    if (!pls->discontinuity_offset_known && (ret = discontinuity_offset(c, pls, pkt)) < 0)
++        return ret;
++
++    tb = pls->ctx->streams[index]->time_base;
++    ts = av_rescale_q(pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts, tb, AV_TIME_BASE_Q);
++
++    /* (The mov demuxer takes a fragment whose clock is behind that of the one
++     * before it for a repeated one.) */
++    if (c->n_discontinuities > 1)
++        pkt->flags &= ~AV_PKT_FLAG_DISCARD;
++
++    if (pls->discontinuity_offset) {
++        int64_t offset = av_rescale_q(pls->discontinuity_offset, AV_TIME_BASE_Q, tb);
++
++        if (pkt->pts != AV_NOPTS_VALUE)
++            pkt->pts = av_sat_add64(pkt->pts, offset);
++        if (pkt->dts != AV_NOPTS_VALUE)
++            pkt->dts = av_sat_add64(pkt->dts, offset);
++    }
++
++    if (index < FF_ARRAY_ELEMS(pls->stream_end)) {
++        int64_t end = av_sat_add64(ts, pls->discontinuity_offset);
++        int64_t duration = av_rescale_q(FFMAX(pkt->duration, 0), tb, AV_TIME_BASE_Q);
++
++        if (pkt->dts != AV_NOPTS_VALUE) {
++            int64_t dts = av_rescale_q(pkt->dts, tb, AV_TIME_BASE_Q);
++            int64_t step = pls->stream_dts[index] == AV_NOPTS_VALUE ? 0 :
++                           av_sat_sub64(dts, pls->stream_dts[index]);
++
++            if (!duration && step > 0 && step < AV_TIME_BASE)
++                duration = step;
++            pls->stream_dts[index] = dts;
++        }
++        end = av_sat_add64(end, duration);
++        pls->stream_end[index] = pls->stream_end[index] == AV_NOPTS_VALUE ?
++                                 end : FFMAX(pls->stream_end[index], end);
++    }
++
++    return 0;
++}
++
+ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+ {
+     HLSContext *c = s->priv_data;
+@@ -2572,8 +2850,18 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+                 if (pls->is_subtitle)
+                     ret = read_subtitle_packet(pls, pls->pkt);
+                 else
+-                    ret = av_read_frame(pls->ctx, pls->pkt);
++                    ret = read_packet(c, pls);
+                 if (ret < 0) {
++                    if (ret == AVERROR_EOF && pls->at_discontinuity == 1) {
++                        /* Everything before it is out: go on behind it. */
++                        ff_read_frame_flush(pls->ctx);
++                        pls->pb.pub.eof_reached = 0;
++                        pls->pb.pub.error       = 0;
++                        pls->at_discontinuity   = 2;
++                        pls->contiguous         = 1;
++                        pls->discontinuity      = -2;
++                        continue;
++                    }
+                     if (!avio_feof(&pls->pb.pub) && ret != AVERROR_EOF)
+                         return ret;
+                     break;
+@@ -2584,6 +2872,11 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+                         fill_timing_for_id3_timestamped_stream(pls);
+                     }
+ 
++                    if ((ret = join_discontinuity(c, pls)) < 0) {
++                        av_packet_unref(pls->pkt);
++                        return ret;
++                    }
++
+                     if (pls->is_subtitle) {
+                         /* the first cue says nothing about where a subtitle
+                          * playlist starts: it stays on the shared timeline */
+@@ -2792,6 +3085,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+         ff_format_io_close(pls->parent, &pls->input);
+         pls->input_read_done = 0;
+         pls->first_read_seq_no = -1;
++        forget_discontinuity(pls);
+         ff_format_io_close(pls->parent, &pls->input_next);
+         pls->input_next_requested = 0;
+         av_packet_unref(pls->pkt);

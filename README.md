@@ -237,6 +237,7 @@ header says what it covers. "PR" is `ci.yml`, "main" is `publish.yml`.
 | `test_demux_refresh.sh` | a refresh seek queues nothing twice and keeps the next subtitle (patch 0208) | PR, main |
 | `test_http_persistent.sh` | HTTP keeps its connection across seeks, byte for byte, against servers that keep alive, close, ignore Range, send chunked bodies, redirect, cut a reply short, stall or go silent, and changes nothing on the wire without the new options (FFmpeg patches 0080, 0081; builds a minimal host FFmpeg) | PR, main |
 | `test_http_parallel.sh` | Large http(s) files through several connections (mpv patch 0318), byte for byte through the stream layer's walk at 2, 4 and 8 connections, a reply cut short, a server's connection limit, a seek away; prints the speedup over rate-limited loopback servers (builds a minimal host FFmpeg) | PR, main |
+| `test_hls_discontinuity.sh` | HLS pieces with clocks of their own are one timeline, played and sought, MPEG-TS and fragmented MP4 (FFmpeg 0312; builds a minimal host FFmpeg) | PR |
 | `test_hls_retry.sh` | HLS segments whose requests fail are asked for again, after a pause (FFmpeg 0310, mpv 0342; builds a minimal host FFmpeg) | PR |
 | `test_vt_recover.sh` | hardware decoding goes on after a picture VideoToolbox refuses and after a lost session (FFmpeg 0311), over a model of a session | PR |
 | `test_hevc_skip_picture.sh` | the HEVC picture that takes a refused one's place (FFmpeg 0311), read back by an independent parser and arithmetic decoder | PR |
