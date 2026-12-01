@@ -1,0 +1,520 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:00:00 +0000
+Subject: [PATCH] vo_avfoundation: the subtitle refresh look by IOSurface, off the VO
+ thread, off by default
+
+0312's look compared CVPixelBuffer addresses. copyDisplayedPixelBuffer makes
+a new CVPixelBuffer each time, so a match or a difference of addresses says
+what the allocator did, not which picture is up. Measured 2026-11-29 on a
+2nd generation Apple TV 4K (29.97 on 59.94): 22,688 of 22,688 looks "torn";
+in the tvOS 27.3 simulator every look torn by address and 10 to 21 of about
+1,120 by IOSurface ID, which was always the ID of a buffer handed over.
+
+- What names a buffer is its IOSurface ID, in the rings and in a look.
+- A look is asked of a background queue after both hand-overs and judged on
+  a later frame; nothing between the pacing wait and the hand-over asks a
+  layer what it shows (those reads took up to 9.9 ms there, median of each
+  5 s window's worst 3.6).
+- --avfoundation-subref-look is off unless asked for.
+
+Measurement only: nothing of what is handed to a layer, or when, changes but
+for the reads that no longer delay it. What a look can say is which buffer
+the renderer reports as displayed, not what the television showed. Whether
+the old reads were visible in the picture is not proved.
+---
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 4cc6709..3e5fb17 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -52,6 +52,11 @@
+ #include <sys/sysctl.h>
+ #include <unistd.h>
+ #include <pthread/qos.h>
++#import <IOSurface/IOSurfaceRef.h>
++
++// subref_surface() is the only user of IOSurface.framework, which nothing
++// else here names: the object asks the linker for it itself.
++__asm__(".linker_option \"-framework\", \"IOSurface\"");
+ 
+ #if TARGET_OS_IPHONE
+ #import <UIKit/UIKit.h>
+@@ -1867,16 +1872,21 @@ static void avf_phase_get(const struct avf_phase_stat *s, double period,
+ // timebase and a subtitle change is stamped as its frame, so at any moment
+ // the OSD layer should show the newest OSD sample stamped at or before the
+ // stamp of the video sample the video layer shows. The VO keeps a ring of
+-// what it handed each layer (the pixel buffer, by identity only, its stamp
+-// and when it went), reads which buffer each layer shows
+-// (copyDisplayedPixelBuffer), finds them in the rings, and judges. A sample
++// what it handed each layer (the pixel buffer's IOSurface ID, its stamp and
++// when it went), has another thread read which surface each layer shows
++// (copyDisplayedPixelBuffer), finds them in the rings, and judges. The ID is
++// the identity: copyDisplayedPixelBuffer makes a new CVPixelBuffer each time,
++// so its address is not one of ours except by the allocator reusing one
++// (proved in the tvOS simulator: the same displayed picture by address
++// changed at nearly every look, and by IOSurface ID was always one handed
++// over). A sample
+ // shown at once (a clear after a seek, a primer) replaces everything before
+ // it on its layer, so it is due from then until the next timed one.
+ #define AVF_SUBREF_RING 48
+ #define AVF_SUBREF_AT_ONCE (INT64_MIN / 2)
+ 
+ struct avf_subref_entry {
+-    const void *buf;    // the pixel buffer handed over (identity only)
++    uint32_t buf;       // the IOSurface ID of the buffer handed over (0: none)
+     int64_t stamp_ns;   // its stamp on the layers' timebase, or AVF_SUBREF_AT_ONCE
+     int64_t enq_ns;     // when it went to its layer (mp_time_ns())
+     uint32_t id;        // hand-over order, never 0
+@@ -1898,7 +1908,7 @@ static void avf_phase_get(const struct avf_phase_stat *s, double period,
+ }
+ 
+ static struct avf_subref_entry *avf_subref_push(struct avf_subref_ring *r,
+-                                                const void *buf, int64_t stamp_ns,
++                                                uint32_t buf, int64_t stamp_ns,
+                                                 int64_t enq_ns, bool empty)
+ {
+     if (stamp_ns == AVF_SUBREF_AT_ONCE) {
+@@ -1931,13 +1941,13 @@ static void avf_subref_flush_after(struct avf_subref_ring *r, int64_t t)
+ // The hand-over buf came from: of several (one buffer handed over again),
+ // the one stamped nearest to near_ns.
+ static struct avf_subref_entry *avf_subref_find(struct avf_subref_ring *r,
+-                                                const void *buf, int64_t near_ns)
++                                                uint32_t buf, int64_t near_ns)
+ {
+     struct avf_subref_entry *best = NULL;
+     int64_t best_d = 0;
+     for (int i = 0; i < r->count; i++) {
+         struct avf_subref_entry *e = avf_subref_at(r, i);
+-        if (e->gone || e->buf != buf)
++        if (e->gone || !buf || e->buf != buf)
+             continue;
+         int64_t d = e->stamp_ns == AVF_SUBREF_AT_ONCE ? INT64_MAX / 4
+                   : e->stamp_ns > near_ns ? e->stamp_ns - near_ns : near_ns - e->stamp_ns;
+@@ -1951,13 +1961,14 @@ static void avf_subref_flush_after(struct avf_subref_ring *r, int64_t t)
+ 
+ // What should be up while a frame stamped t is: the newest sample stamped at
+ // or before t (the latest handed over of equal stamps), or the newest shown
+-// at once.
+-static struct avf_subref_entry *avf_subref_due(struct avf_subref_ring *r, int64_t t)
++// at once; of those handed over by seen_ns, when the layers were looked at.
++static struct avf_subref_entry *avf_subref_due(struct avf_subref_ring *r, int64_t t,
++                                               int64_t seen_ns)
+ {
+     struct avf_subref_entry *best = NULL;
+     for (int i = 0; i < r->count; i++) {
+         struct avf_subref_entry *e = avf_subref_at(r, i);
+-        if (e->gone || e->stamp_ns > t)
++        if (e->gone || e->stamp_ns > t || e->enq_ns > seen_ns)
+             continue;
+         if (!best || e->stamp_ns > best->stamp_ns ||
+             (e->stamp_ns == best->stamp_ns && e->id > best->id))
+@@ -1975,7 +1986,8 @@ static void avf_subref_flush_after(struct avf_subref_ring *r, int64_t t)
+ static int avf_subref_judge(int64_t video_ns, const struct avf_subref_entry *shown,
+                             const struct avf_subref_entry *due, int64_t period_ns)
+ {
+-    if (shown == due || shown->buf == due->buf || (shown->empty && due->empty))
++    if (shown == due || (shown->buf && shown->buf == due->buf) ||
++        (shown->empty && due->empty))
+         return 0;
+     if (period_ns <= 0)
+         return shown->stamp_ns > video_ns ? 1 : -1;
+@@ -2034,7 +2046,19 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     double vage_lo, vage_hi, vage_sum;
+ };
+ 
++// What a look saw: each layer's surface (0: none), the video's twice (a
++// refresh between the two makes the look a torn one), when, and what the
++// reads took on the probe's own thread.
++struct avf_subref_seen {
++    uint32_t gen;
++    bool subs;
++    uint32_t v1, o, v2;
++    int64_t at_ns, cost_ns;
++};
++
+ struct avf_subref {
++    uint32_t gen;                   // looks asked before a flush are not judged
++    id probe;                       // MPVSubrefProbe, made with the first look
+     struct avf_subref_ring vid, osd;
+     struct avf_subref_tally win, stretch, total;
+     struct avf_subref_tally *tallies[3];
+@@ -6746,13 +6770,17 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
+ }
+ 
+ // --- subtitle refresh match: the VO's side (measurement only)
+-// See "avf subtitle refresh match". While a subtitle is up (and for 3 s
+-// after the last one went), each frame's hand-over first reads which buffer
+-// each layer shows: the video layer's, the OSD layer's, and the video's again
+-// (a refresh between the reads is a torn look and is not judged). Counted per
+-// 5 s window, per stretch after a start, seek or unpause (10 s of playing),
+-// and per session; logged only at the verbose level (a field build), with no
+-// line per frame. Nothing here changes what is handed to a layer, or when.
++// See "avf subtitle refresh match". Off unless --avfoundation-subref-look=yes
++// (a test switch), and only at the verbose log level. Each frame, after both
++// its samples are with their layers, the VO judges the last look and asks for
++// the next one: a block on a background queue reads which surface each layer
++// shows, the video layer's twice. The VO thread itself never asks a layer
++// what it shows: those reads took up to 9.9 ms there, between the pacing wait
++// and the hand-over (Apple TV 4K, 2026-11-29). While a subtitle is up (and
++// for 3 s after the last one went) every frame is looked at, else every 4th.
++// Counted per 5 s window, per stretch after a start, seek or unpause (10 s of
++// playing), and per session, with no line per frame. Nothing here changes
++// what is handed to a layer, or when.
+ #define AVF_SUBREF_WINDOW_NS MP_TIME_MS_TO_NS(5000)
+ #define AVF_SUBREF_STRETCH_NS MP_TIME_MS_TO_NS(10000)
+ #define AVF_SUBREF_LINGER_NS MP_TIME_MS_TO_NS(3000)
+@@ -6774,6 +6802,25 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
+     }                                                                 \
+ } while (0)
+ 
++// The look in flight or the last one done; kept by the block that fills it.
++@interface MPVSubrefProbe : NSObject {
++@public
++    os_unfair_lock lock;
++    bool busy, done;                // lock
++    struct avf_subref_seen seen;    // lock
++}
++@end
++
++@implementation MPVSubrefProbe
++- (instancetype)init
++{
++    self = [super init];
++    if (self)
++        lock = OS_UNFAIR_LOCK_INIT;
++    return self;
++}
++@end
++
+ static bool subref_on(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+@@ -6798,6 +6845,14 @@ static int64_t subref_period(struct priv *p, int64_t now, int64_t *vsync)
+     return p->subref.frame_ns;
+ }
+ 
++// What names a picture here: the buffer's IOSurface ID, the same for every
++// CVPixelBuffer made around one surface. 0: no surface (not matched).
++static uint32_t subref_surface(CVPixelBufferRef buf)
++{
++    IOSurfaceRef surface = buf ? CVPixelBufferGetIOSurface(buf) : NULL;
++    return surface ? IOSurfaceGetID(surface) : 0;
++}
++
+ static int64_t subref_stamp(CMSampleBufferRef buf)
+ {
+     CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(buf, false);
+@@ -6864,8 +6919,8 @@ static void subref_note_video(struct vo *vo, CMSampleBufferRef buf)
+         sr->frame_ns = stamp - sr->last_video_stamp_ns;
+     if (stamp != AVF_SUBREF_AT_ONCE)
+         sr->last_video_stamp_ns = stamp;
+-    struct avf_subref_entry *v = avf_subref_push(&sr->vid, CMSampleBufferGetImageBuffer(buf),
+-                                                 stamp, now, false);
++    struct avf_subref_entry *v = avf_subref_push(
++        &sr->vid, subref_surface(CMSampleBufferGetImageBuffer(buf)), stamp, now, false);
+     if (!sr->switches_told) {
+         sr->switches_told = true;
+         subref_switches(vo, "first frame");
+@@ -6905,7 +6960,7 @@ static void subref_note_osd(struct vo *vo, CMSampleBufferRef buf, bool enqueued,
+     CVImageBufferRef img = CMSampleBufferGetImageBuffer(buf);
+     bool empty = !img || img != p->cachedSubtitleBuffer || !p->has_subtitle;
+     int64_t stamp = subref_stamp(buf);
+-    struct avf_subref_entry *o = avf_subref_push(&sr->osd, img, stamp, now, empty);
++    struct avf_subref_entry *o = avf_subref_push(&sr->osd, subref_surface(img), stamp, now, empty);
+     if (!empty)
+         sr->sub_seen_ns = now;
+     if (stamp == AVF_SUBREF_AT_ONCE)
+@@ -6919,107 +6974,139 @@ static void subref_note_osd(struct vo *vo, CMSampleBufferRef buf, bool enqueued,
+     }
+ }
+ 
+-// One look: which frame and which subtitle the layers show now.
++// Judge what a look saw: which frame and which subtitle the layers showed.
++static void subref_judge_look(struct vo *vo, const struct avf_subref_seen *seen)
++{
++    struct priv *p = vo->priv;
++    struct avf_subref *sr = &p->subref;
++    const int64_t now = seen->at_ns;
++    int64_t period = subref_period(p, mp_time_ns(), NULL);
++
++    // The video frame shown against its stamp (host mode: stamps are
++    // mp_time_ns()).
++    struct avf_subref_entry *v = avf_subref_find(&sr->vid, seen->v1, now);
++    if (v && v->stamp_ns == AVF_SUBREF_AT_ONCE)
++        v = NULL;
++    if (p->presentation_host && seen->v1 && period > 0) {
++        struct avf_subref_entry *vdue = avf_subref_due(&sr->vid, now, now);
++        if (!v || !vdue) {
++            SUBREF_ALL(p, t, { t->vlooks++; t->vunknown++; });
++        } else {
++            int64_t d = vdue->stamp_ns - v->stamp_ns;
++            int k = v->stamp_ns > now ? 0
++                  : 1 + (int)MPMIN((d + period / 2) / period, 2);
++            double age = (now - v->stamp_ns) / (double)period;
++            SUBREF_ALL(p, t, {
++                if (!(t->vlooks - t->vunknown))
++                    t->vage_lo = t->vage_hi = age;
++                t->vlooks++;
++                t->vlate[k]++;
++                t->vage_lo = MPMIN(t->vage_lo, age);
++                t->vage_hi = MPMAX(t->vage_hi, age);
++                t->vage_sum += age;
++            });
++        }
++    }
++    if (!seen->subs)
++        return;
++
++    SUBREF_ALL(p, t, {
++        t->looks++;
++        t->look_max_ns = MPMAX(t->look_max_ns, seen->cost_ns);
++    });
++    if (!seen->v1 || !seen->o) {
++        SUBREF_ALL(p, t, t->nulls++);
++        return;
++    }
++    if (seen->v1 != seen->v2) {
++        SUBREF_ALL(p, t, t->torn++);
++        return;
++    }
++    if (!v) {
++        SUBREF_ALL(p, t, t->unknown++);
++        return;
++    }
++    struct avf_subref_entry *due = avf_subref_due(&sr->osd, v->stamp_ns, now);
++    struct avf_subref_entry *shown = avf_subref_find(&sr->osd, seen->o, v->stamp_ns);
++    if (!due || !shown) {
++        SUBREF_ALL(p, t, t->unknown++);
++        return;
++    }
++    int j = avf_subref_judge(v->stamp_ns, shown, due, period);
++    if (!j) {
++        SUBREF_ALL(p, t, t->match++);
++        return;
++    }
++    int n = MPMIN(j < 0 ? -j : j, 3) - 1;
++    struct avf_subref_entry *blame = j < 0 ? due : shown;
++    bool first = !blame->bad;
++    blame->bad = true;
++    SUBREF_ALL(p, t, {
++        if (j > 0)
++            t->ahead[n]++;
++        else
++            t->behind[n]++;
++        if (first)
++            t->changes_bad++;
++    });
++}
++
++// After the frame's samples went to their layers: judge the last look, if it
++// is done, and ask for the next (one at a time).
+ static void subref_look(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+     struct avf_subref *sr = &p->subref;
+     if (!subref_on(vo))
+         return;
+-    int64_t now = mp_time_ns();
+-    bool subs = p->has_subtitle ||
+-                (sr->sub_seen_ns && now - sr->sub_seen_ns < AVF_SUBREF_LINGER_NS);
+-    if (!subs && (++sr->vlook_skip % 4))
+-        return;
+     if (@available(iOS 17.4, tvOS 17.4, macOS 14.4, *)) {
++        if (!sr->probe)
++            sr->probe = [[MPVSubrefProbe alloc] init];
++        MPVSubrefProbe *probe = sr->probe;
++        struct avf_subref_seen seen;
++        bool done, busy;
++        os_unfair_lock_lock(&probe->lock);
++        done = probe->done;
++        busy = probe->busy;
++        seen = probe->seen;
++        probe->done = false;
++        os_unfair_lock_unlock(&probe->lock);
++        if (done && seen.gen == sr->gen)
++            subref_judge_look(vo, &seen);
++        if (busy)
++            return;
++        int64_t now = mp_time_ns();
++        bool subs = p->has_subtitle ||
++                    (sr->sub_seen_ns && now - sr->sub_seen_ns < AVF_SUBREF_LINGER_NS);
++        if (!subs && (++sr->vlook_skip % 4))
++            return;
++        os_unfair_lock_lock(&probe->lock);
++        probe->busy = true;
++        os_unfair_lock_unlock(&probe->lock);
++        uint32_t gen = sr->gen;
++        // The block keeps the probe and the layers' renderers, not the VO.
+         AVSampleBufferVideoRenderer *vr = p->displayLayer.sampleBufferRenderer;
+-        CVPixelBufferRef v1 = [vr copyDisplayedPixelBuffer];
+-        CVPixelBufferRef o = NULL, v2 = NULL;
+-        if (subs) {
+-            AVSampleBufferVideoRenderer *orr = p->osdLayer.sampleBufferRenderer;
+-            o = [orr copyDisplayedPixelBuffer];
+-            v2 = [vr copyDisplayedPixelBuffer];
+-        }
+-        int64_t cost = mp_time_ns() - now;
+-        const void *vb = v1, *ob = o;
+-        bool torn = subs && v1 != v2;
+-        if (v1)
++        AVSampleBufferVideoRenderer *orr = subs ? p->osdLayer.sampleBufferRenderer : nil;
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++            struct avf_subref_seen s = {.gen = gen, .subs = subs, .at_ns = mp_time_ns()};
++            CVPixelBufferRef v1 = [vr copyDisplayedPixelBuffer], o = NULL, v2 = NULL;
++            if (subs) {
++                o = [orr copyDisplayedPixelBuffer];
++                v2 = [vr copyDisplayedPixelBuffer];
++            }
++            s.cost_ns = mp_time_ns() - s.at_ns;
++            s.v1 = subref_surface(v1);
++            s.o = subref_surface(o);
++            s.v2 = subref_surface(v2);
+             CVPixelBufferRelease(v1);
+-        if (o)
+             CVPixelBufferRelease(o);
+-        if (v2)
+             CVPixelBufferRelease(v2);
+-        int64_t period = subref_period(p, now, NULL);
+-
+-        // The video frame shown against its stamp (host mode: stamps are
+-        // mp_time_ns()).
+-        struct avf_subref_entry *v = vb ? avf_subref_find(&sr->vid, vb, now) : NULL;
+-        if (v && v->stamp_ns == AVF_SUBREF_AT_ONCE)
+-            v = NULL;
+-        if (p->presentation_host && vb && period > 0) {
+-            struct avf_subref_entry *vdue = avf_subref_due(&sr->vid, now);
+-            if (!v || !vdue) {
+-                SUBREF_ALL(p, t, { t->vlooks++; t->vunknown++; });
+-            } else {
+-                int64_t d = vdue->stamp_ns - v->stamp_ns;
+-                int k = v->stamp_ns > now ? 0
+-                      : 1 + (int)MPMIN((d + period / 2) / period, 2);
+-                double age = (now - v->stamp_ns) / (double)period;
+-                SUBREF_ALL(p, t, {
+-                    if (!(t->vlooks - t->vunknown))
+-                        t->vage_lo = t->vage_hi = age;
+-                    t->vlooks++;
+-                    t->vlate[k]++;
+-                    t->vage_lo = MPMIN(t->vage_lo, age);
+-                    t->vage_hi = MPMAX(t->vage_hi, age);
+-                    t->vage_sum += age;
+-                });
+-            }
+-        }
+-        if (!subs)
+-            return;
+-
+-        SUBREF_ALL(p, t, {
+-            t->looks++;
+-            t->look_max_ns = MPMAX(t->look_max_ns, cost);
++            os_unfair_lock_lock(&probe->lock);
++            probe->seen = s;
++            probe->done = true;
++            probe->busy = false;
++            os_unfair_lock_unlock(&probe->lock);
+         });
+-        if (!vb || !ob) {
+-            SUBREF_ALL(p, t, t->nulls++);
+-            return;
+-        }
+-        if (torn) {
+-            SUBREF_ALL(p, t, t->torn++);
+-            return;
+-        }
+-        if (!v) {
+-            SUBREF_ALL(p, t, t->unknown++);
+-            return;
+-        }
+-        struct avf_subref_entry *due = avf_subref_due(&sr->osd, v->stamp_ns);
+-        struct avf_subref_entry *shown = avf_subref_find(&sr->osd, ob, v->stamp_ns);
+-        if (!due || !shown) {
+-            SUBREF_ALL(p, t, t->unknown++);
+-            return;
+-        }
+-        int j = avf_subref_judge(v->stamp_ns, shown, due, period);
+-        if (!j) {
+-            SUBREF_ALL(p, t, t->match++);
+-            return;
+-        }
+-        int n = MPMIN(j < 0 ? -j : j, 3) - 1;
+-        struct avf_subref_entry *blame = j < 0 ? due : shown;
+-        bool first = !blame->bad;
+-        blame->bad = true;
+-        SUBREF_ALL(p, t, {
+-            if (j > 0)
+-                t->ahead[n]++;
+-            else
+-                t->behind[n]++;
+-            if (first)
+-                t->changes_bad++;
+-        });
+-    } else {
+-        SUBREF_ALL(p, t, t->nulls++);
+     }
+ }
+ 
+@@ -7189,6 +7276,7 @@ static void subref_flushed(struct vo *vo)
+     struct avf_subref *sr = &p->subref;
+     if (!p->timebase)
+         return;
++    sr->gen++;
+     int64_t t = cm_time_to_ns(CMTimebaseGetTime(p->timebase));
+     avf_subref_flush_after(&sr->vid, t);
+     avf_subref_flush_after(&sr->osd, t);
+@@ -7290,8 +7378,8 @@ static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
+         return false;
+     }
+ 
+-    bool wants_flush = subref_on(vo) && sample_buffer_renderer_requires_flush(osdLayer);
+     sample_buffer_renderer_enqueue(osdLayer, buf);
++    bool wants_flush = subref_on(vo) && sample_buffer_renderer_requires_flush(osdLayer);
+     [osdLayer release];
+     subref_note_osd(vo, buf, true, wants_flush);
+ 
+@@ -9001,7 +9089,6 @@ static void flip_page(struct vo *vo)
+         int64_t ready_start = mp_time_ns();
+         if (video_buf && wait_until_ready_for_more_media_data(vo, p->next_present_host_ns)) {
+             int64_t ready_wait = mp_time_ns() - ready_start;
+-            subref_look(vo);
+             if (!p->presentation_host)
+                 update_media_timebase_for_frame(vo);
+ 
+@@ -9030,6 +9117,7 @@ static void flip_page(struct vo *vo)
+             CFRelease(video_buf);
+ 
+         p->perf.frames++;
++        subref_look(vo);
+         subref_tick(vo);
+     }
+ 
+@@ -9244,6 +9332,8 @@ static void uninit(struct vo *vo)
+     struct priv *p = vo->priv;
+ 
+     subref_session(vo, "uninit");
++    [p->subref.probe release];
++    p->subref.probe = nil;
+     report_osd_perf(vo);
+     report_ahead_perf(vo);
+     if (p->ahead.started)
+@@ -9510,10 +9600,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     {"osd-after-video", OPT_BOOL(osd_after_video)},
+     {"osd-slots-ahead", OPT_BOOL(osd_slots_ahead)},
+     {"vsync-snap-record", OPT_BOOL(vsync_snap_record)},
+-    // Measurement only, at the verbose log level: read which buffer the video
+-    // and subtitle layers show before each frame's hand-over while a
+-    // subtitle is up, and log how often they were on different refreshes
+-    // (subref lines). -report: any change logs the session's line now (the
++    // Measurement only, a test switch (default no), at the verbose log level:
++    // read, on a background queue after each frame's hand-over, which surface
++    // the video and subtitle layers show, and log how often they were on
++    // different refreshes (subref lines). -report: any change logs the session's line now (the
+     // app sets it before closing the player).
+     {"subref-look", OPT_BOOL(subref_look)},
+     // Upstream 0056 ported onto 0307 (default no: as before): the first
+@@ -9575,7 +9665,6 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         .vsync_snap_sound_early_ms = 25,
+         .vsync_snap_sample = true,
+         .vsync_snap_record = true,
+-        .subref_look = true,
+         .vsync_snap_ask_ms = 1000,
+         .osd_after_video = true,
+     },

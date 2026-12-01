@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Compile vo_avfoundation's subtitle refresh match (the marked "avf subtitle
-# refresh match" region, patch 0312, measurement only) VERBATIM from the
-# final Apple series and check its judgement: in step, a subtitle a refresh
-# late and early, a resent buffer, transparent samples, a flush, a sample
+# refresh match" region, patches 0312 and 0322, measurement only) VERBATIM
+# from the final Apple series and check its judgement, buffers named by their
+# IOSurface IDs: in step, a subtitle a refresh late and early, a resent buffer, transparent samples, a flush, a sample
 # shown at once, and the lead model's zones. Pass an already-patched mpv tree
 # for offline use; otherwise fetch and patch the pinned source.
 set -euo pipefail
