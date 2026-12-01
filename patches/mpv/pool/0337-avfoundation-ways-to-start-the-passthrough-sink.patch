@@ -1,0 +1,286 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:00:00 +0000
+Subject: [PATCH] avfoundation: ways to start the passthrough sink, for
+ comparing on a TV
+
+Every seek opens a new AVPlayer item. The first picture is there within
+150 ms, and then stands still until the playhead moves, about a third of a
+second on an Apple TV. --ao-avfoundation-compressed-start selects how the
+item is started:
+- player (the default, unchanged): the rate is set at once and the playhead
+  watched.
+- clock: once the item is ready, setRate:time:atHostTime: sets its start for
+  50 ms later. Between a ready item and a moving playhead AVPlayer left to
+  itself spends more than 0.1 s; a start at a host time is exact, and known
+  to the clock before it happens.
+- join: video runs from the start, and the item joins in as soon as it is
+  ready, at the stream time that has come by then. The sound of that first
+  moment after a seek is not heard; from there on it is where it belongs.
+An item that does not become ready within the start's grace is started as
+by "player". A pause before the start holds the clock.
+
+macOS (E-AC-3, video and the local output, 8 seeks a run, 3 runs): how far
+the position lags behind the wall clock after a seek, and the longest time
+one picture stays: player 0.15-0.21 s and 0.14-0.19, clock 0.06-0.10 and
+0.10-0.15, join 0.00 and 0.05-0.06 (a frame is 0.042).
+Not shown anywhere but on macOS. What a TV has to show for clock and join:
+that the sound starts with its timebase over HDMI (A/V sync), that Dolby
+Atmos engages as before, and how much of the first sound is lost.
+---
+ audio/out/ao_avfoundation.m | 125 +++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 117 insertions(+), 8 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 831eab211..283008290 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -203,6 +203,14 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     bool avp_playing;            // desired transport state
+     bool avp_rate_applied;       // rate 1 has been handed to AVPlayer
+     bool avp_start_seeked;       // seek-to-start workaround already tried
++    // How a new item starts (opt_compressed_start), when that is not left to
++    // AVPlayer (avp_schedule_start()).
++    bool avp_start_plain;        // given up: left to AVPlayer after all
++    bool avp_fast;               // the timer runs at AVP_FAST_TICK_NS
++    int64_t avp_clock0;          // AVP_START_JOIN: mp_time_ns() at which stream
++                                 // time 0 is due; while paused, how far it is
++    int64_t avp_sched_at;        // mp_time_ns() of the scheduled start, or 0
++    int64_t avp_sched_item;      // the item's time then
+     bool avp_eof;
+     // After EOF: where the playhead last moved to, and when (mp_time_ns()).
+     int64_t avp_end_pos;
+@@ -239,6 +247,7 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     // dropouts over ~4 min fell from 21/min (Plezy 2.15) and 10.6/min
+     // (this AO at 2 s) to zero.
+     double opt_compressed_lead;
++    int opt_compressed_start;
+ #if TARGET_OS_OSX
+     // Player volume last applied by avp_apply_volume(); only touched on
+     // p->queue. The --ao-volume share is set from control() off the queue.
+@@ -279,6 +288,10 @@ - (void)handleRouteChange:(NSNotification *)notification;
+ #define SPDIF_FRAMES_PER_BURST 1536
+ 
+ #define AVP_TICK_NS         MP_TIME_MS_TO_NS(50)
++// The same while a start is being scheduled.
++#define AVP_FAST_TICK_NS    MP_TIME_MS_TO_NS(5)
++// How far ahead a start is scheduled.
++#define AVP_SCHEDULE_NS     MP_TIME_MS_TO_NS(50)
+ // Startup allowance while the playhead has not moved yet: preroll consumes
+ // several seconds before the transport engages, and capping it at the
+ // steady-state lead deadlocks the start against a frozen playhead.
+@@ -300,6 +313,23 @@ - (void)handleRouteChange:(NSNotification *)notification;
+ // legal E-AC-3 rate (6.144 Mb/s) is 768 KiB/s.
+ #define AVP_ES_LEAD_BYTES_PER_S (768 * 1024)
+ 
++// --ao-avfoundation-compressed-start (for comparing on a device; the default
++// is what it always was). A new item is created at every seek, and AVPlayer
++// takes about a third of a second on a TV to start it, half of which is after
++// the item is ready to play.
++// PLAYER: the rate is set at once, and the playhead watched until it moves.
++//   Video stands still until then.
++// CLOCK: once the item is ready its start is set for a host time, so when it
++//   starts is known, and video waits for no more than that.
++// JOIN: video runs from the start. The item joins in as soon as it is ready,
++//   at the time the stream has reached by then: the first part of the sound
++//   after a seek is not heard, everything after it is where it belongs.
++enum {
++    AVP_START_PLAYER,
++    AVP_START_CLOCK,
++    AVP_START_JOIN,
++};
++
+ static char avfoundation_queue_key;
+ 
+ static void feed_avp(struct ao *ao);
+@@ -346,10 +376,11 @@ static void avp_timer_idle(struct priv *p)
+ 
+ static void avp_timer_arm(struct priv *p)
+ {
++    int64_t tick = p->avp_fast ? AVP_FAST_TICK_NS : AVP_TICK_NS;
+     dispatch_source_set_timer(
+         p->avp_timer,
+-        dispatch_time(DISPATCH_TIME_NOW, AVP_TICK_NS),
+-        AVP_TICK_NS, AVP_TICK_NS / 2);
++        dispatch_time(DISPATCH_TIME_NOW, tick),
++        tick, tick / 2);
+ }
+ 
+ // Stop the player and ask the core to decode this track instead. The next
+@@ -459,6 +490,24 @@ static int64_t avp_written_ns(struct ao *ao)
+            p->es_dropped_ns;
+ }
+ 
++// What mpv's clock goes by: the playhead, except while a start is being
++// scheduled, where it is known better than observed (negative before it).
++static int64_t avp_clock_position_ns(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    int64_t now = mp_time_ns();
++
++    if (p->avp_sched_at) {
++        if (now < p->avp_sched_at + AVP_SCHEDULE_NS)
++            return p->avp_sched_item + (now - p->avp_sched_at);
++    } else if (p->opt_compressed_start == AVP_START_JOIN && p->avp_playing &&
++               !p->avp_start_plain && p->avp_clock0)
++    {
++        return MPCLAMP(now - p->avp_clock0, 0, avp_written_ns(ao));
++    }
++    return avp_current_time_ns(ao);
++}
++
+ // Anchor mpv's audio clock to the observed playhead. The clock is the output
+ // time of the last sample pulled (buffer_state.end_time_ns), and audio-slaved
+ // video follows it frame by frame. ao_read_data() only sets it on a read, and
+@@ -473,7 +522,7 @@ static int64_t avp_written_ns(struct ao *ao)
+ static void avp_anchor_clock(struct ao *ao)
+ {
+     ao_set_end_time_ns(ao, mp_time_ns() + avp_written_ns(ao) -
+-                           avp_current_time_ns(ao));
++                           avp_clock_position_ns(ao));
+ }
+ 
+ // One read/unwrap pass: pull IEC 61937 data from mpv and append every
+@@ -492,7 +541,7 @@ static bool avp_pull(struct ao *ao)
+     if (request_sample_count <= 0)
+         return false;
+ 
+-    int64_t cur_time_av = avp_current_time_ns(ao);
++    int64_t cur_time_av = avp_clock_position_ns(ao);
+     int64_t cur_time_mp = mp_time_ns();
+     int64_t time_delta = CMTimeGetNanoseconds(CMTimeMake(request_sample_count, samplerate));
+     // Anchors the clock for this read; avp_anchor_clock() corrects it once
+@@ -639,6 +688,41 @@ static void avp_report_unasked_loader(struct ao *ao, int msgl)
+                "means the host is not servicing the main dispatch queue\n");
+ }
+ 
++// Have the primed item start at a known time (see AVP_START_*). Returns false
++// if starting it is left to AVPlayer.
++static bool avp_schedule_start(struct ao *ao, int64_t now)
++{
++    struct priv *p = ao->priv;
++
++    if (p->opt_compressed_start == AVP_START_PLAYER || p->avp_start_plain)
++        return false;
++    if (!p->avp_start_deadline)
++        p->avp_start_deadline = now + AVP_START_GRACE_NS;
++    int64_t at = now + AVP_SCHEDULE_NS;
++    int64_t item = p->opt_compressed_start == AVP_START_JOIN ? at - p->avp_clock0 : 0;
++    if (p->item.status != AVPlayerItemStatusReadyToPlay ||
++        p->player.status != AVPlayerStatusReadyToPlay ||
++        item > p->es_pts - AVP_START_MIN_NS / 2)
++    {
++        if (now < p->avp_start_deadline)
++            return true;
++        MP_VERBOSE(ao, "not ready to be started at a time (item %d, player %d, %.3fs of %.3fs)\n",
++                   (int)p->item.status, (int)p->player.status, item / 1e9, p->es_pts / 1e9);
++        p->avp_start_plain = true;
++        return false;
++    }
++    [p->player setRate:1 time:CMTimeFromNanoseconds(item)
++            atHostTime:CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()),
++                                 CMTimeFromNanoseconds(at - mp_time_ns()))];
++    MP_VERBOSE(ao, "start at item time %.3fs scheduled, %.3fs after the sink's\n",
++               item / 1e9, p->avp_clock0 ? (at - p->avp_clock0) / 1e9 : 0.0);
++    p->avp_sched_at = at;
++    p->avp_sched_item = item;
++    p->avp_rate_applied = true;
++    p->avp_start_deadline = now + AVP_START_GRACE_NS;
++    return true;
++}
++
+ // Apply the desired transport state, with the startup workaround: prime the
+ // player, and when the playhead refuses to move, first seek to the stream
+ // start, then give up and fall back to PCM.
+@@ -656,6 +740,8 @@ static void avp_update_transport(struct ao *ao)
+             p->avp_start_deadline = now + AVP_START_GRACE_NS;
+             return;
+         }
++        if (avp_schedule_start(ao, now))
++            return;
+         // Not gated on the item becoming ready: while prerolling, the
+         // system may still be waiting on reads (refused probes, a fresh
+         // sequential request) and readiness can lag; the seek-to-start
+@@ -665,6 +751,10 @@ static void avp_update_transport(struct ao *ao)
+         p->avp_start_deadline = now + AVP_START_GRACE_NS;
+         return;
+     }
++    if (p->avp_fast && now >= p->avp_sched_at + AVP_SCHEDULE_NS) {
++        p->avp_fast = false;
++        avp_timer_arm(p);
++    }
+     if (p->avp_start_deadline < 0)
+         return;
+     if (avp_current_time_ns(ao) > 0) {
+@@ -879,6 +969,10 @@ static void avp_create_item(struct ao *ao)
+     p->avp_eof = false;
+     p->avp_rate_applied = false;
+     p->avp_start_seeked = false;
++    p->avp_start_plain = false;
++    p->avp_sched_at = 0;
++    p->avp_clock0 = 0;
++    p->avp_fast = p->opt_compressed_start != AVP_START_PLAYER;
+     p->avp_primed_pts = 0;
+     p->avp_loader_asked = false;
+     p->avp_start_deadline = 0; // armed by avp_update_transport
+@@ -1116,20 +1210,30 @@ static void pcm_request_data(struct ao *ao)
+     }];
+ }
+ 
++// The desired transport state. A start that is not scheduled yet waits with a
++// pause.
++static void avp_set_playing(struct priv *p, bool playing)
++{
++    if (p->item && p->avp_playing != playing && p->avp_clock0)
++        p->avp_clock0 = mp_time_ns() - p->avp_clock0;
++    p->avp_playing = playing;
++}
++
+ static void start(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+ 
+     if (p->spdif) {
+         void (^start_block)(void) = ^{
+-            p->avp_playing = true;
++            avp_set_playing(p, true);
+             // The core starting the sink ends any interruption the session
+             // never reported the end of; the watchdog starts a fresh window.
+             p->avp_interrupted = false;
+             avp_stall_hold(&p->avp_stall);
+-            if (!p->item)
++            if (!p->item) {
+                 avp_create_item(ao);
+-            else if (p->avp_rate_applied)
++                p->avp_clock0 = mp_time_ns();
++            } else if (p->avp_rate_applied)
+                 [p->player setRate:1];
+             avp_timer_arm(p);
+             feed_avp(ao);
+@@ -1197,7 +1301,7 @@ static bool set_pause(struct ao *ao, bool paused)
+ 
+     if (p->spdif) {
+         void (^pause_block)(void) = ^{
+-            p->avp_playing = !paused;
++            avp_set_playing(p, !paused);
+             // The same for the end of the stream.
+             p->avp_end_pos = -1;
+             // No check runs while paused (the timer is idle), so close the
+@@ -1212,6 +1316,8 @@ static bool set_pause(struct ao *ao, bool paused)
+                 // the end of.
+                 p->avp_interrupted = false;
+                 if (p->avp_rate_applied) {
++                    p->avp_sched_at = 0;
++                    p->avp_clock0 = 0;
+                     [p->player setRate:1];
+                     if (p->avp_start_deadline >= 0)
+                         p->avp_start_deadline = mp_time_ns() + AVP_START_GRACE_NS;
+@@ -1999,6 +2105,9 @@ void ao_avfoundation_route_watch_destroy(struct ao_route_watch *w) {}
+ #endif
+         {"accept-compressed", OPT_BOOL(opt_accept_compressed)},
+         {"compressed-lead", OPT_DOUBLE(opt_compressed_lead), M_RANGE(1, 30)},
++        {"compressed-start", OPT_CHOICE(opt_compressed_start,
++            {"player", AVP_START_PLAYER}, {"clock", AVP_START_CLOCK},
++            {"join", AVP_START_JOIN})},
+         {"compressed-stall-timeout", OPT_DOUBLE(opt_compressed_stall_timeout),
+          M_RANGE(0, 60)},
+         {0}

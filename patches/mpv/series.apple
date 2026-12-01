@@ -127,3 +127,6 @@
 # No second start for TrueHD without Atmos and DTS-HD without DTS:X
 # (test_ad_spdif_objects.sh).
 0336-ao-spatial-refuse-a-stream-without-audio-objects.patch
+# --ao-avfoundation-compressed-start, for comparing on a TV how long the
+# picture stands after a seek with passthrough. The default changes nothing.
+0337-avfoundation-ways-to-start-the-passthrough-sink.patch

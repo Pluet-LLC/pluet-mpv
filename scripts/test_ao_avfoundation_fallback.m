@@ -54,7 +54,7 @@ int af_fmt_to_bytes(int format) { return 2; }
 void *(ta_alloc_size)(void *ta_parent, size_t size) { return calloc(1, size); }
 void *ta_dbg_set_loc(void *ptr, const char *name) { return ptr; }
 void ta_free(void *ptr) { free(ptr); }
-const m_option_type_t m_option_type_bool = {0}, m_option_type_double = {0};
+const m_option_type_t m_option_type_bool = {0}, m_option_type_double = {0}, m_option_type_choice = {0};
 // Only the PCM path calls these, and this test opens compressed outputs only.
 int af_fmt_from_planar(int format) { abort(); }
 bool af_fmt_is_planar(int format) { abort(); }
