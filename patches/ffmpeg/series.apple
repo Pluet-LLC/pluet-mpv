@@ -38,3 +38,6 @@
 # attached to VideoToolbox frames as a Dolby Vision HEVC session's output
 # carries it (test test_dovi_rpu_layers.sh).
 0304-av1-export-the-dolby-vision-rpu-and-attach-it-to-videotoolbox-frames.patch
+# Profile 7 RPUs libdovi 3.3.2 does not write because of reserved bits in
+# their level 11 block (libdovi 3.4.0's change, around the prebuilt 3.3.2).
+0309-dovi-convert-level-11-reserved-bits.patch

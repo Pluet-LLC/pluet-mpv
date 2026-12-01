@@ -1,0 +1,244 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:00:00 +0000
+Subject: [PATCH] dovi_convert: convert an RPU whose level 11 block has
+ reserved bits set
+
+libdovi 3.3.2 refuses to write a level 11 (content type) block with byte 2
+set, or with bits above the reference mode flag in byte 1, as some encoders
+do: the profile 7 to 8.1 conversion then failed and the frame lost its RPU.
+libdovi 3.4.0 (dovi_tool 77b5402d51, quietvoid) writes byte 2 as it was and
+drops those bits of byte 1. The Apple build links a prebuilt libdovi, of
+which there is no 3.4.0, so the same is done around it: when the conversion
+fails, it is done without those bits, and byte 2 is put back afterwards, with
+the CRC32 to match. An RPU that converts is untouched.
+
+libdovi's test RPUs with level 11 (cmv40_full_rpu, unordered_l8_blocks) and
+byte 2 set to 80, FF or 41, or byte 1 to 23 or 75, linked to the prebuilt
+3.3.2: refused before; after, converted with byte 2 as it was, the CRC32
+checked by FFmpeg's parser. The other assets convert to what they did.
+---
+ libavcodec/dovi_convert.c | 146 ++++++++++++++++++++++++++++++++++++++++++----
+ libavcodec/dovi_rpu.h     |   6 ++
+ libavcodec/dovi_rpudec.c  |   2 +
+ 3 files changed, 142 insertions(+), 12 deletions(-)
+
+diff --git a/libavcodec/dovi_convert.c b/libavcodec/dovi_convert.c
+index 0c14693..aa037fd 100644
+--- a/libavcodec/dovi_convert.c
++++ b/libavcodec/dovi_convert.c
+@@ -30,6 +30,7 @@
+ #include "libavutil/mem.h"
+ 
+ #include "dovi_convert.h"
++#include "dovi_rpu.h"
+ 
+ // --- dovi p7 rpu check
+ /*
+@@ -165,22 +166,92 @@ static int dovi_rpu_long_enough(const uint8_t *nal, size_t size)
+     return end >= 7;
+ }
+ 
+-int ff_dovi_convert_p7_rpu_to_p81(const uint8_t *nal, size_t size,
+-                                  uint8_t **out, size_t *out_size, void *logctx)
++#if CONFIG_DOVI_RPUDEC
++/*
++ * A copy of the RPU NAL with bytes 1 and 2 of its level 11 (content type) block
++ * set to those given; *bytes receives what they were. Its CRC32 is made to
++ * match. Fails if there is no such block or they are that already.
++ */
++static int dovi_rpu_set_l11(const uint8_t *nal, size_t size, uint8_t bytes[2],
++                            uint8_t **out, size_t *out_size, int keep_byte1)
+ {
+-    DoviRpuOpaque *rpu;
+-    const DoviData *data;
+-    const char *error;
+-    int ret = 0;
++    DOVIContext ctx = { 0 };
++    uint32_t crc = 0xFFFFFFFF;
++    uint8_t was[2], *rpu, *dst;
++    size_t end = 0, pos, zeros = 0;
++    int ret, bit;
+ 
+     *out = NULL;
+-    *out_size = 0;
+-
+-    if (!dovi_rpu_long_enough(nal, size)) {
+-        av_log(logctx, AV_LOG_WARNING,
+-               "Dolby Vision RPU conversion failed: RPU data too short\n");
++    if (size < 25 || size > 64 * 1024)
+         return AVERROR_INVALIDDATA;
++    rpu = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
++    if (!rpu)
++        return AVERROR(ENOMEM);
++    for (size_t i = 2; i < size; i++) {
++        if (i >= 4 && !nal[i - 2] && !nal[i - 1] && nal[i] == 3)
++            continue;
++        rpu[end++] = nal[i];
++    }
++    while (end && !rpu[end - 1])
++        end--;
++
++    ret = ff_dovi_rpu_parse(&ctx, rpu, end, 0);
++    pos = ctx.l11_pos ? 8 + (size_t)ctx.l11_pos : 0;
++    ff_dovi_ctx_unref(&ctx);
++    ret = AVERROR_INVALIDDATA;
++    /* content type, byte 1, byte 2, byte 3, then at least CRC32 and 0x80 */
++    if (!pos || pos + 8 * (4 + 5) > 8 * end)
++        goto end;
++
++    bit = pos & 7;
++    for (int n = 0; n < 2; n++) {
++        uint8_t *p = rpu + pos / 8 + 1 + n;
++        uint8_t byte = bytes[n];
++        was[n] = (p[0] << bit | p[1] >> (8 - bit)) & 0xFF;
++        if (!n && keep_byte1)
++            byte = was[n] & 0x1F;
++        p[0] = (p[0] & ~(0xFF >> bit)) | byte >> bit;
++        if (bit)
++            p[1] = (p[1] & (0xFF >> bit)) | byte << (8 - bit);
++    }
++    if (was[0] == bytes[0] && was[1] == bytes[1])
++        goto end;
++    for (size_t i = 1; i < end - 5; i++)
++        crc = dovi_rpu_crc32_update(crc, rpu[i]);
++    for (int i = 0; i < 4; i++)
++        rpu[end - 5 + i] = crc >> (24 - 8 * i);
++
++    dst = *out = av_malloc(2 + end * 3 / 2 + AV_INPUT_BUFFER_PADDING_SIZE);
++    if (!dst) {
++        ret = AVERROR(ENOMEM);
++        goto end;
++    }
++    *dst++ = nal[0];
++    *dst++ = nal[1];
++    for (size_t i = 0; i < end; i++) {
++        if (zeros >= 2 && rpu[i] <= 3) {
++            *dst++ = 3;
++            zeros = 0;
++        }
++        zeros = rpu[i] ? 0 : zeros + 1;
++        *dst++ = rpu[i];
+     }
++    *out_size = dst - *out;
++    memcpy(bytes, was, 2);
++    ret = 0;
++end:
++    av_free(rpu);
++    return ret;
++}
++#endif
++
++static int dovi_convert_p7_rpu(const uint8_t *nal, size_t size, uint8_t **out,
++                               size_t *out_size, int loglevel, void *logctx)
++{
++    DoviRpuOpaque *rpu;
++    const DoviData *data;
++    const char *error;
++    int ret = 0;
+ 
+     rpu = dovi_parse_unspec62_nalu(nal, size);
+     if (!rpu) {
+@@ -193,7 +264,9 @@ int ff_dovi_convert_p7_rpu_to_p81(const uint8_t *nal, size_t size,
+         error = dovi_rpu_get_error(rpu);
+     data = error ? NULL : dovi_write_unspec62_nalu(rpu);
+     if (!data) {
+-        av_log(logctx, AV_LOG_WARNING, "Dolby Vision RPU conversion failed: %s\n",
++        if (!error)
++            error = dovi_rpu_get_error(rpu);
++        av_log(logctx, loglevel, "Dolby Vision RPU conversion failed: %s\n",
+                error ? error : "unknown error");
+         ret = AVERROR_INVALIDDATA;
+     } else if (data->len > UINT32_MAX) {
+@@ -213,6 +286,55 @@ int ff_dovi_convert_p7_rpu_to_p81(const uint8_t *nal, size_t size,
+     return ret;
+ }
+ 
++int ff_dovi_convert_p7_rpu_to_p81(const uint8_t *nal, size_t size,
++                                  uint8_t **out, size_t *out_size, void *logctx)
++{
++    int ret;
++
++    *out = NULL;
++    *out_size = 0;
++
++    if (!dovi_rpu_long_enough(nal, size)) {
++        av_log(logctx, AV_LOG_WARNING,
++               "Dolby Vision RPU conversion failed: RPU data too short\n");
++        return AVERROR_INVALIDDATA;
++    }
++
++#if CONFIG_DOVI_RPUDEC
++    ret = dovi_convert_p7_rpu(nal, size, out, out_size, AV_LOG_DEBUG, logctx);
++    if (ret == AVERROR_INVALIDDATA) {
++        /* libdovi before 3.4.0 does not write a level 11 block with a bit set
++         * in its byte 2, or above bit 4 of byte 1, which some encoders do.
++         * 3.4.0 leaves byte 2 as it is and drops those bits of byte 1. The
++         * same here: without them for libdovi, byte 2 put back after it. */
++        uint8_t bytes[2] = { 0, 0 }, *plain, *converted, *put_back;
++        size_t plain_size, converted_size, put_back_size;
++
++        if (dovi_rpu_set_l11(nal, size, bytes, &plain, &plain_size, 1) >= 0) {
++            ret = dovi_convert_p7_rpu(plain, plain_size, &converted, &converted_size,
++                                      AV_LOG_WARNING, logctx);
++            av_free(plain);
++            if (ret < 0)
++                return ret;
++            if (dovi_rpu_set_l11(converted, converted_size, bytes, &put_back,
++                                 &put_back_size, 1) >= 0) {
++                av_free(converted);
++                converted = put_back;
++                converted_size = put_back_size;
++            }
++            *out = converted;
++            *out_size = converted_size;
++            return 0;
++        }
++        /* for its message */
++        ret = dovi_convert_p7_rpu(nal, size, out, out_size, AV_LOG_WARNING, logctx);
++    }
++#else
++    ret = dovi_convert_p7_rpu(nal, size, out, out_size, AV_LOG_WARNING, logctx);
++#endif
++    return ret;
++}
++
+ #else
+ 
+ int ff_dovi_convert_p7_rpu_to_p81(const uint8_t *nal, size_t size,
+diff --git a/libavcodec/dovi_rpu.h b/libavcodec/dovi_rpu.h
+index 6fec8e8..c39bf5f 100644
+--- a/libavcodec/dovi_rpu.h
++++ b/libavcodec/dovi_rpu.h
+@@ -85,6 +85,12 @@ typedef struct DOVIContext {
+      */
+     AVDOVIColorMetadata *dm; ///< RefStruct
+     AVDOVIDataMapping *vdr[DOVI_MAX_DM_ID+1]; ///< RefStruct references
++    /**
++     * Where the last parsed RPU has its level 11 block's content: in bits from
++     * the byte after the NAL prefix byte, 0 without one.
++     */
++    int l11_pos;
++
+     uint8_t *rpu_buf; ///< temporary buffer
+     unsigned rpu_buf_sz;
+ 
+diff --git a/libavcodec/dovi_rpudec.c b/libavcodec/dovi_rpudec.c
+index 2af8225..062f8ed 100644
+--- a/libavcodec/dovi_rpudec.c
++++ b/libavcodec/dovi_rpudec.c
+@@ -257,6 +257,7 @@ static int parse_ext_v2(DOVIContext *s, GetBitContext *gb, AVDOVIDmData *dm,
+         dm->l10.target_display_primaries.wp = get_cie_xy(gb);
+         break;
+     case 11:
++        s->l11_pos = get_bits_count(gb);
+         dm->l11.content_type = get_bits(gb, 8);
+         dm->l11.whitepoint = get_bits(gb, 4);
+         dm->l11.reference_mode_flag = get_bits1(gb);
+@@ -406,6 +407,7 @@ int ff_dovi_rpu_parse(DOVIContext *s, const uint8_t *rpu, size_t rpu_size,
+         VALIDATE(emdf_protection, 0x400, 0x400);
+     } else {
+         /* NAL unit with prefix and trailing zeroes */
++        s->l11_pos = 0;
+         VALIDATE(rpu[0], 25, 25); /* NAL prefix */
+         rpu++;
+         rpu_size--;
