@@ -41,3 +41,7 @@
 # Profile 7 RPUs libdovi 3.3.2 does not write because of reserved bits in
 # their level 11 block (libdovi 3.4.0's change, around the prebuilt 3.3.2).
 0309-dovi-convert-level-11-reserved-bits.patch
+# A picture VideoToolbox refuses, or a session it loses, no longer costs every
+# picture up to the next keyframe (tests test_hevc_skip_picture.sh,
+# test_vt_recover.sh).
+0311-videotoolbox-go-on-after-a-refused-picture-or-a-lost-session.patch
