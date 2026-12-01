@@ -7,7 +7,11 @@
 # repeat or skip per crossing), the 24/60, 23.976/59.94, 25/60, 30/60 and
 # 25/50 cadences, a mode change, a seek, no refresh clock, the enqueue
 # pacing under a 14 ppm drift, the auto pace rule, 3 hours of drift with
-# every repeat or skip at a cut, and the cut/still classifier. Pass an
+# every repeat or skip at a cut, the cut/still classifier, and the
+# whole-refresh lead (patch 0323) over +-50 ppm at every cadence: the hand-over
+# gaps even at whole ones from two refreshes a frame up, every stamp and
+# hand-over as without it at one refresh a frame and at 2.4 and 2.5; with the
+# cadence counts and the hand-over ring. Pass an
 # already-patched mpv tree for offline use; otherwise fetch and patch the
 # pinned source.
 set -euo pipefail

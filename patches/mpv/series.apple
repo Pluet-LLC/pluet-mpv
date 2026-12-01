@@ -111,3 +111,7 @@
 # 0312's measurement by IOSurface ID, on a background queue after the
 # hand-overs, off unless asked for (test_avf_subref.sh).
 0322-avfoundation-subtitle-refresh-look-by-iosurface-off-the-vo-thread.patch
+# At 29.97 on 59.94 (two whole refreshes a frame or more) the hand-over keeps
+# its lead in refreshes instead of taking the next pacing point; what was
+# asked of the layer is logged at every cadence (test_avf_vsync_snap.sh).
+0323-avfoundation-keep-the-hand-overs-whole-refresh-lead.patch

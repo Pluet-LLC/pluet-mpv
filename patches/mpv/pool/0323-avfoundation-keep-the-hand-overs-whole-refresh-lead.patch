@@ -1,0 +1,564 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:00:00 +0000
+Subject: [PATCH] vo_avfoundation: keep the hand-over's whole-refresh lead at 2:2; say
+ what was asked of the layer at every cadence
+
+0307 hands a frame over at the next pacing point after the VO starts on it.
+mpv starts each frame on a schedule that follows the audio clock, so while
+that drifts across the point, frames alternate between it and the next one.
+0307's later rule against that (avf_vsync_pace_slot_ns()) is for one frame
+per refresh. Log of 2026-11-29, 2nd generation Apple TV 4K, 29.97 on 59.94,
+passthrough, audio 14 to 17 ppm off the refresh: leads of 5 and 6 refreshes
+mixed for 2 to 3 minutes of each 18.5-minute sweep.
+
+- --avfoundation-vsync-snap-pace-rule=auto (default): at cadences of a whole
+  number of refreshes from two up, a frame is handed over a kept number of
+  refreshes before the one it is shown on (avf_pace_lead_ns()), which falls
+  at once when a frame comes after its point and rises by one only after 32
+  frames in a row with half a refresh more room than that needs. next: as
+  before this patch. lead: at every cadence over one. Neither is meant as a
+  setting; they set the two beside each other in one build.
+- One frame per refresh (23.976 and 24 on their own rates among them) and
+  2.5 refreshes a frame (23.976 on 59.94) never reach the new code in auto:
+  test_avf_vsync_snap.sh compares every stamp and hand-over with next's over
+  +-50 ppm. Stamps are the same at every cadence and rule: the refresh, the
+  stamp's lead, the pacing point and the hidden step are not touched, nor is
+  any audio.
+- A "vsync-snap cadence" line a minute, and for a 5 s window with an odd
+  frame: steps between targets, gaps between hand-overs, the lead and how
+  often it changed. Said "asked": it is what went to the layer, not what was
+  on the screen. The window lines' slot counts stay as they are, at 1:1.
+- A ring of the last 120 hand-overs (time, target, IOSurface ID), written 17
+  frames a line, a line a frame, after an odd frame or a layer drop (one in
+  30 s) or when --avfoundation-vsync-snap-dump changes.
+- The counts and records are worked out after both samples are handed over,
+  from a time taken just before the video's, instead of between the pacing
+  wait and the hand-over.
+
+The irregular hand-over is in the log and in the model; that it was what was
+seen on that television is NOT proved, and what this changes on a screen has
+not been measured.
+---
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 3e5fb17..0938c8f 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -383,6 +383,8 @@ static bool avf_shader_target(int frame_w, int frame_h, int p_w, int p_h,
+     double vsync_snap_lead;
+     int vsync_snap_pace;
+     double vsync_snap_pace_phase;
++    int vsync_snap_pace_rule;
++    int vsync_snap_dump;
+     double vsync_snap_resample_ppm;
+     int vsync_snap_sound_late_ms, vsync_snap_sound_early_ms;
+     bool vsync_snap_sample;
+@@ -1058,6 +1060,244 @@ static int64_t avf_vsync_pace_slot_ns(int64_t now_ns, int64_t at_ns,
+     return at_ns;
+ }
+ 
++// --avfoundation-vsync-snap-pace-rule: which refresh's pacing point a frame is
++// handed over at.
++enum avf_vsync_pace_rule {
++    // A whole number of refreshes before the one the frame is shown on
++    // (avf_pace_lead_ns()) while the cadence is a whole number of two or more
++    // refreshes a frame (29.97 on 59.94, 25 on 50); else as NEXT.
++    AVF_PACE_RULE_AUTO = 0,
++    // The next point after the VO starts on the frame (avf_vsync_pace_ns(),
++    // with avf_vsync_pace_slot_ns() at one frame per refresh).
++    AVF_PACE_RULE_NEXT = 1,
++    // The whole-refresh lead at every cadence over one refresh a frame
++    // (23.976 on 59.94 too): a test switch.
++    AVF_PACE_RULE_LEAD = 2,
++};
++
++// The whole-refresh lead. Taking the next point after the VO starts on a
++// frame leaves the choice to where that start falls: mpv starts each frame
++// queue-lead-ms before its planned time, a schedule that drifts against the
++// refresh with the audio clock and jitters by about a millisecond. While it
++// drifts across the point (2 to 3 minutes in each 18.5-minute sweep at 15 ppm
++// and 59.94 Hz; 2nd generation Apple TV 4K, 29.97 on 59.94, log of
++// 2026-11-29), frames alternate between that point and the next: leads of 5
++// and 6 refreshes mixed, hand-overs 1 and 3 refreshes apart for 2. The
++// stamps never move, so what the screen showed there is not known; the
++// irregular hand-over is. At one frame per refresh avf_vsync_pace_slot_ns()
++// and the wait itself (the VO starts a frame after the last one's point)
++// already hold the lead.
++//
++// So the lead is kept: k refreshes before the one the frame is shown on,
++// plus the point. A frame that comes after its point goes to the next one and
++// the lead is that from there on. It grows by one again only once each of
++// AVF_PACE_LEAD_WIDE frames in a row left half a refresh more than the longer
++// lead needs, so neither the jitter nor one late frame can make it flip.
++#define AVF_PACE_LEAD_WIDE 32
++
++struct avf_pace_lead {
++    bool on;                // k is set
++    bool cadence;           // the cadence is one the rule takes (hysteresis)
++    int k;                  // refreshes from the hand-over's point to the shown one
++    int wide;               // frames in a row with room for k + 1 and half a refresh
++    int changes;            // diagnostics: times k moved
++    double phase;           // the point k was learned with
++    int64_t period_ns;
++    int relocks;            // the snap's lock it was learned with
++};
++
++// Whether the rule takes frames frame_ns apart on this refresh period. The
++// spacing is a running mean of times rounded to 1 ms, so a cadence once taken
++// is kept within a wider range.
++static bool avf_pace_lead_takes(struct avf_pace_lead *l, int rule, double frame_ns,
++                                double period)
++{
++    double c = period > 0 && frame_ns > 0 ? frame_ns / period : 0;
++    double off = fabs(c - floor(c + 0.5));
++    bool take = rule != AVF_PACE_RULE_NEXT && c >= 1.5 &&
++                (rule == AVF_PACE_RULE_LEAD || off * (l->cadence ? 12 : 48) < 1);
++    if (take != l->cadence)
++        l->on = false;
++    l->cadence = take;
++    return take;
++}
++
++// The instant to hand over a frame shown at shown_ns (on the grid), stamped
++// stamp_ns, that the VO starts on at now_ns; phase_ns is the point, aimed
++// early by what the caller takes off it. now_ns comes back (at once) when the
++// wait would leave it under min_lead_ns, as from avf_vsync_pace_ns().
++static int64_t avf_pace_lead_ns(struct avf_pace_lead *l, int64_t now_ns,
++                                int64_t stamp_ns, int64_t shown_ns,
++                                int64_t vsync_ns, int64_t period_ns,
++                                int64_t phase_ns, double phase, int relocks,
++                                int64_t min_lead_ns)
++{
++    if (period_ns <= 0)
++        return now_ns;
++    if (l->phase != phase || l->relocks != relocks ||
++        llabs(period_ns - l->period_ns) * 200 > period_ns)
++        l->on = false;
++    l->phase = phase;
++    l->relocks = relocks;
++    l->period_ns = period_ns;
++    // Its refresh on the grid as it is now, and the point of that refresh.
++    int64_t n = avf_vsync_floor_div(shown_ns - vsync_ns + period_ns / 2, period_ns);
++    int64_t base = vsync_ns + n * period_ns + phase_ns;
++    int64_t room = base - now_ns;
++    int most = (int)avf_vsync_floor_div(room, period_ns);
++    if (!l->on) {
++        l->on = true;
++        l->k = most;
++        l->wide = 0;
++    } else if (most < l->k) {
++        if (stamp_ns - (base - most * period_ns) < min_lead_ns)
++            return now_ns;      // far too late for any point: k is not judged
++        l->k = most;
++        l->wide = 0;
++        l->changes++;
++    } else if (room - (int64_t)(l->k + 1) * period_ns >= period_ns / 2) {
++        if (++l->wide >= AVF_PACE_LEAD_WIDE) {
++            l->k++;
++            l->wide = 0;
++            l->changes++;
++        }
++    } else {
++        l->wide = 0;
++    }
++    int64_t at = base - l->k * period_ns;
++    return stamp_ns - at < min_lead_ns ? now_ns : at;
++}
++
++// What the VO asked of the layer, at any cadence: the refreshes between the
++// stamps of two frames in a row, those between their hand-overs, and the
++// refreshes from the hand-over's point to the one the frame was stamped for.
++// An odd step is one that is not the cadence rounded down or up; an odd gap
++// is one that is not its frames' step (at 2.5 refreshes a frame: nor 2 or 3).
++// None of it says what the screen showed.
++struct avf_cadence {
++    int frames, steps[4], gaps[4], odd_steps, odd_gaps;   // steps, gaps: 1, 2, 3, other
++    int lead_lo, lead_hi, lead_flips, last_lead;
++    bool have_lead;
++};
++
++// Returns whether the frame was odd.
++static bool avf_cadence_note(struct avf_cadence *c, int step, int gap, int lead,
++                             double cadence)
++{
++    c->frames++;
++    c->steps[step >= 1 && step <= 3 ? step - 1 : 3]++;
++    c->gaps[gap >= 1 && gap <= 3 ? gap - 1 : 3]++;
++    double whole = floor(cadence + 0.5);
++    bool is_whole = fabs(cadence - whole) < 0.02;
++    double lo = is_whole ? whole : floor(cadence), hi = is_whole ? whole : ceil(cadence);
++    bool odd_step = step < lo || step > hi;
++    bool odd_gap = gap != step && (is_whole || gap < lo || gap > hi);
++    c->odd_steps += odd_step;
++    c->odd_gaps += odd_gap;
++    c->lead_lo = c->have_lead && c->lead_lo < lead ? c->lead_lo : lead;
++    c->lead_hi = c->have_lead && c->lead_hi > lead ? c->lead_hi : lead;
++    c->lead_flips += c->have_lead && c->last_lead != lead;
++    c->last_lead = lead;
++    c->have_lead = true;
++    return odd_step || odd_gap;
++}
++
++// The hand-over ring (verbose log only): the last AVF_HAND_RING frames as
++// they were handed over, written out some frames after an odd one or a rise
++// of the layer's dropped count, or at once when the host asks
++// (--avfoundation-vsync-snap-dump), so a stutter noticed while watching can be
++// looked up by its time. A line holds AVF_HAND_LINE frames, oldest first,
++// each as
++//     <surface>n<step><gap><lead><point>
++// surface: the last three base-36 digits of the buffer's IOSurface ID (what
++// was handed over; a host that samples the layer's displayed buffer matches
++// it); step: refreshes from the last frame's target refresh; gap: refreshes
++// from the last hand-over; lead: refreshes from the hand-over's point to the
++// target; point: where in the refresh it was handed over, in percent. The
++// header has the first frame's hand-over (host clock, seconds mod 1000) and
++// target (ms after it), which with the steps gives every target and stamp.
++#define AVF_HAND_RING 120
++#define AVF_HAND_LINE 17
++#define AVF_HAND_AFTER 40
++#define AVF_HAND_EVERY_NS INT64_C(30000000000)
++
++struct avf_hand {
++    int64_t enq_ns, shown_ns;
++    uint32_t surface;
++    int8_t step, gap, lead, point;
++};
++
++struct avf_hands {
++    struct avf_hand f[AVF_HAND_RING], out[AVF_HAND_RING];
++    int head, count;
++    int arm;                // frames until the armed dump is taken (0: none)
++    const char *why;        // of the armed dump, then of the one being written
++    int out_n, out_at;      // frames of the dump, and those already written
++    int64_t last_ns;        // when the last dump by itself was armed
++    int held;               // dumps not armed for that
++};
++
++static void avf_hands_push(struct avf_hands *h, struct avf_hand f)
++{
++    h->f[h->head] = f;
++    h->head = (h->head + 1) % AVF_HAND_RING;
++    if (h->count < AVF_HAND_RING)
++        h->count++;
++}
++
++static void avf_hands_take(struct avf_hands *h, const char *why)
++{
++    for (int i = 0; i < h->count; i++)
++        h->out[i] = h->f[(h->head - h->count + i + AVF_HAND_RING) % AVF_HAND_RING];
++    h->out_n = h->count;
++    h->out_at = 0;
++    h->arm = 0;
++    h->why = why;
++}
++
++// An odd frame or a drop at now_ns: a dump AVF_HAND_AFTER frames on, one in
++// AVF_HAND_EVERY_NS.
++static void avf_hands_arm(struct avf_hands *h, const char *why, int64_t now_ns)
++{
++    if (h->arm || h->out_at < h->out_n)
++        return;
++    if (h->last_ns && now_ns - h->last_ns < AVF_HAND_EVERY_NS) {
++        h->held++;
++        return;
++    }
++    h->last_ns = now_ns;
++    h->arm = AVF_HAND_AFTER;
++    h->why = why;
++}
++
++// After each frame: takes the armed dump when it is due.
++static void avf_hands_tick(struct avf_hands *h)
++{
++    if (h->arm && !--h->arm)
++        avf_hands_take(h, h->why);
++}
++
++// The next line of the dump being written (no header), under 200 characters;
++// false when there is none left.
++static bool avf_hands_line(struct avf_hands *h, char *buf, size_t size)
++{
++    static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
++    if (h->out_at >= h->out_n)
++        return false;
++    int lines = (h->out_n + AVF_HAND_LINE - 1) / AVF_HAND_LINE;
++    int at = snprintf(buf, size, "%d of %d", h->out_at / AVF_HAND_LINE + 1, lines);
++    for (int i = 0; i < AVF_HAND_LINE && h->out_at < h->out_n; i++, h->out_at++) {
++        const struct avf_hand *f = &h->out[h->out_at];
++        uint32_t id = f->surface % 46656;
++        #define HAND_DIGIT(v) ((v) >= 0 && (v) <= 9 ? '0' + (v) : '+')
++        if (at < (int)size)
++            at += snprintf(buf + at, size - at, " %c%c%cn%c%c%c%02d", digits[id / 1296],
++                           digits[id / 36 % 36], digits[id % 36], HAND_DIGIT(f->step),
++                           HAND_DIGIT(f->gap), HAND_DIGIT(f->lead), f->point);
++    }
++    return true;
++}
++
+ // --avfoundation-osd-slots-ahead=1: a subtitle change and its frame's video
+ // can still cost the video layer a refresh when both go in at one point
+ // (build 50: one drop in 31 subtitle samples on the 2nd generation Apple TV
+@@ -2119,6 +2359,16 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     // was held for (0: none), so the next goes to the one after it.
+     int64_t vsync_pace_slot_ns;
+     double vsync_pace_slot_phase;
++    struct avf_pace_lead pace_lead;
++    // What was asked of the layer since the last cadence line (avf_cadence),
++    // the 5 s window's part of it, and the last snapped frame's refresh.
++    struct avf_cadence cadence;
++    int cadence_odd0;
++    int64_t cadence_start_ns, cadence_shown_ns;
++    int cadence_settle;             // frames since a new lock, a seek or a pause
++    int cadence_relocks;
++    struct avf_hands *hands;        // talloc, made when the log is verbose
++    int vsync_snap_dump_seen;
+     bool vo_thread_qos_set;
+     bool monotonic_told;            // the renderer was told since its last flush
+     // What an OSD enqueue ahead of the video's takes (smoothed), taken off
+@@ -3284,6 +3534,7 @@ static void vsync_snap_layer_counts(struct priv *p, int64_t *total,
+ }
+ 
+ static void vsync_pace_save(struct vo *vo);
++static uint32_t subref_surface(CVPixelBufferRef buf);
+ 
+ static bool vsync_rec_on(struct vo *vo)
+ {
+@@ -3370,6 +3621,9 @@ static void vsync_snap_report(struct vo *vo, int64_t now)
+         vsync_rec_dump(vo, now, (int)(dropped - p->vsync_layer_dropped_seen),
+                        asked_before ? now - asked_before : 0);
+     }
++    if (p->hands && dropped >= 0 && p->vsync_layer_dropped_seen >= 0 &&
++        dropped > p->vsync_layer_dropped_seen && p->cadence_settle > 120)
++        avf_hands_arm(p->hands, "layer dropped", now);
+     p->vsync_layer_dropped_seen = dropped;
+     if (now - st->window_start_ns < MP_TIME_MS_TO_NS(5000))
+         return;
+@@ -3525,6 +3779,29 @@ static void vsync_snap_report(struct vo *vo, int64_t now)
+                    st->osd_enq_max_ns / 1e6, osd_marks, st->slot_two, st->slot_empty,
+                    st->pace_excused, st->pace_irregular ? " (irregular)" : "");
+     }
++    // A line a minute, and at once for a window with an odd one in it.
++    if (!p->cadence_start_ns)
++        p->cadence_start_ns = st->window_start_ns;
++    const struct avf_cadence *c = &p->cadence;
++    int odd = c->odd_steps + c->odd_gaps;
++    if (c->frames && (odd != p->cadence_odd0 ||
++                      now - p->cadence_start_ns >= MP_TIME_MS_TO_NS(60000)))
++    {
++        // Under 200 characters. "asked": of the layer, not seen on a screen.
++        MP_VERBOSE(vo, "vsync-snap cadence asked %.0fs: %d frames of %.3f, steps 1:%d 2:%d "
++                   "3:%d ?:%d odd %d, gaps 1:%d 2:%d 3:%d ?:%d odd %d, lead %d-%d flips %d, "
++                   "lock %+.1f %s\n", (now - p->cadence_start_ns) / 1e9, c->frames,
++                   st->period_ns > 0 ? p->vsync_snap.frame_ns / st->period_ns : 0,
++                   c->steps[0], c->steps[1], c->steps[2], c->steps[3], c->odd_steps,
++                   c->gaps[0], c->gaps[1], c->gaps[2], c->gaps[3], c->odd_gaps,
++                   c->lead_lo, c->lead_hi, c->lead_flips, -p->vsync_snap.lock_ns / 1e6,
++                   p->pace_lead.cadence ? "kept" : "next");
++        p->cadence = (struct avf_cadence){
++            .last_lead = c->last_lead, .lead_lo = c->last_lead, .lead_hi = c->last_lead,
++            .have_lead = c->have_lead};
++        p->cadence_start_ns = now;
++    }
++    p->cadence_odd0 = p->cadence.odd_steps + p->cadence.odd_gaps;
+     // The recorder writes no dump in the two windows after a start, a seek
+     // or a pause (they drop frames of their own).
+     if (st->unsnapped || p->vsync_snap.relocks != st->relocks0)
+@@ -3995,6 +4272,13 @@ static void vsync_pace_setup(struct vo *vo, int64_t period)
+                p->vsync_pace.phase, p->vsync_pace_origin, period / 1e6);
+ }
+ 
++// The refresh the snapped frame is shown on (its stamp is a fixed share of a
++// refresh before it), mp_time_ns().
++static int64_t vsync_frame_shown_ns(struct priv *p, int64_t period)
++{
++    return p->vsync_frame_stamp_ns + (int64_t)llround(period * p->opts->vsync_snap_lead);
++}
++
+ // Work out the instant the snapped frame is held for (vsync_pace_sleep()
+ // waits for it): p->vsync_pace_until_ns, 0 when it goes in at once.
+ static void vsync_pace_plan(struct vo *vo, bool with_osd)
+@@ -4021,8 +4305,18 @@ static void vsync_pace_plan(struct vo *vo, bool with_osd)
+     int64_t late = (int64_t)fmin(p->vsync_pace_late_ns, AVF_VSYNC_PACE_LATE_MAX_NS);
+     int64_t early = late + (with_osd ? (int64_t)p->vsync_osd_enqueue_ns : 0);
+     int64_t phase = (int64_t)llround(period * p->vsync_pace.phase) - early;
+-    int64_t at = avf_vsync_pace_ns(now, p->vsync_frame_stamp_ns, vsync, period,
+-                                   phase, AVF_VSYNC_PACE_MIN_LEAD_NS);
++    int64_t at;
++    if (avf_pace_lead_takes(&p->pace_lead, p->opts->vsync_snap_pace_rule,
++                            p->vsync_snap.frame_ns, (double)period))
++    {
++        at = avf_pace_lead_ns(&p->pace_lead, now, p->vsync_frame_stamp_ns,
++                              vsync_frame_shown_ns(p, period), vsync, period, phase,
++                              p->vsync_pace.phase, p->vsync_snap.relocks,
++                              AVF_VSYNC_PACE_MIN_LEAD_NS);
++    } else {
++        at = avf_vsync_pace_ns(now, p->vsync_frame_stamp_ns, vsync, period,
++                               phase, AVF_VSYNC_PACE_MIN_LEAD_NS);
++    }
+     // One frame per slot (avf_vsync_pace_slot_ns()), at one frame per refresh.
+     if (p->vsync_pace_slot_phase == p->vsync_pace.phase &&
+         avf_vsync_one_to_one(&p->vsync_snap, (double)period))
+@@ -4071,14 +4365,76 @@ static void vsync_pace_hold_video(struct vo *vo)
+         vsync_wait_until(p->vsync_pace_video_at_ns);
+ }
+ 
+-static void vsync_note_enqueue(struct vo *vo, int64_t ready_wait_ns)
++// The cadence asked for, whatever it is, and the hand-over ring.
++static void vsync_note_cadence(struct vo *vo, int64_t now, int64_t vsync,
++                               int64_t period, CMSampleBufferRef buf)
++{
++    struct priv *p = vo->priv;
++    int64_t shown = vsync_frame_shown_ns(p, period);
++    bool after = p->vsync_last_enqueue_ns && p->cadence_shown_ns &&
++                 p->vsync_snap.frame_ns > 0 && now - p->vsync_last_enqueue_ns < 1000000000LL;
++    if (!after || p->cadence_relocks != p->vsync_snap.relocks)
++        p->cadence_settle = 0;
++    p->cadence_relocks = p->vsync_snap.relocks;
++    int step = 0, gap = 0;
++    // In points: 5.4 refreshes ahead of the shown one, at 0.42, is 6.
++    int lead = (int)floor((shown - now) / (double)period + p->vsync_pace.phase + 0.5);
++    bool odd = false;
++    if (after) {
++        step = (int)avf_vsync_floor_div(shown - p->cadence_shown_ns + period / 2, period);
++        gap = (int)avf_vsync_floor_div(now - p->vsync_last_enqueue_ns + period / 2, period);
++        odd = avf_cadence_note(&p->cadence, step, gap, lead, p->vsync_snap.frame_ns / period);
++    }
++    p->cadence_shown_ns = shown;
++    p->cadence_settle++;
++
++    if (!mp_msg_test(vo->log, MSGL_V))
++        return;
++    if (!p->hands)
++        p->hands = talloc_zero(vo, struct avf_hands);
++    struct avf_hands *h = p->hands;
++    avf_hands_push(h, (struct avf_hand){
++        .enq_ns = now, .shown_ns = shown,
++        .surface = subref_surface(CMSampleBufferGetImageBuffer(buf)),
++        .step = (int8_t)MPCLAMP(step, -1, 99), .gap = (int8_t)MPCLAMP(gap, -1, 99),
++        .lead = (int8_t)MPCLAMP(lead, -1, 99),
++        .point = (int8_t)MPCLAMP(vsync_mod(now - vsync, period) * 100 / period, 0, 99),
++    });
++    // The first seconds after a start, a seek or a pause are odd of themselves.
++    if (odd && p->cadence_settle > 120)
++        avf_hands_arm(h, "odd", now);
++    if (p->opts->vsync_snap_dump != p->vsync_snap_dump_seen && h->out_at >= h->out_n) {
++        p->vsync_snap_dump_seen = p->opts->vsync_snap_dump;
++        avf_hands_take(h, "asked");
++    }
++    avf_hands_tick(h);
++    // One line a frame, the header with the first.
++    char line[200];
++    if (h->out_n && !h->out_at) {
++        const struct avf_hand *f = &h->out[0];
++        MP_VERBOSE(vo, "vsync-snap ring (%s): %d frames to film %.3f s, first handed over at host "
++                   "%.4f for target %+.2f ms, refresh %.4f ms, lock %+.2f ms, drift %+.1f ppm, "
++                   "%d not written\n", h->why, h->out_n, p->next_pts,
++                   (f->enq_ns % INT64_C(1000000000000)) / 1e9, (f->shown_ns - f->enq_ns) / 1e6,
++                   period / 1e6, -p->vsync_snap.lock_ns / 1e6, p->vsync_snap.drift * 1000, h->held);
++        h->held = 0;
++    }
++    if (avf_hands_line(h, line, sizeof(line)))
++        MP_VERBOSE(vo, "vsync-snap ring %s\n", line);
++}
++
++// The snapped frame went to the layer at now (taken just before): the counts
++// and what the next wait learns from it. Called once both samples are with
++// their layers, so nothing of it comes between the wait and the hand-over.
++static void vsync_note_enqueue(struct vo *vo, int64_t ready_wait_ns, int64_t now,
++                               CMSampleBufferRef buf)
+ {
+     struct priv *p = vo->priv;
+     if (!p->vsync_frame_snapped)
+         return;
+     p->vsync_frame_snapped = false;
+     struct avf_vsync_stats *st = &p->vsync_stats;
+-    int64_t now = mp_time_ns(), vsync, period, nominal;
++    int64_t vsync, period, nominal;
+     if (!vsync_snap_grid(p, now, &vsync, &period, &nominal))
+         return;
+     avf_phase_add(&st->enqueued, vsync_mod(now - vsync, period), period);
+@@ -4092,6 +4448,7 @@ static void vsync_note_enqueue(struct vo *vo, int64_t ready_wait_ns)
+                 p->rec_cur->slot = (int)MPMIN(k, 99);
+         }
+     }
++    vsync_note_cadence(vo, now, vsync, period, buf);
+     p->vsync_last_enqueue_ns = now;
+     if (p->vsync_pace_at_ns) {
+         double late = (double)(now - p->vsync_pace_at_ns);
+@@ -9078,22 +9435,18 @@ static void flip_page(struct vo *vo)
+         }
+         if (video_buf)
+             vsync_pace_sleep(vo);
+-        if (p->rec_cur && p->vsync_frame_snapped) {
+-            if (p->vsync_pace_until_ns) {
+-                p->rec_cur->wait_ms = (p->vsync_pace_until_ns - p->vsync_pace_planned_at_ns) / 1e6;
+-                p->rec_cur->over_us = (mp_time_ns() - p->vsync_pace_until_ns) / 1e3;
+-            } else {
+-                p->rec_cur->flags |= AVF_REC_AT_ONCE;
+-            }
+-        }
++        // Nothing but the readiness check and the hand-overs from here to
++        // the last of them: what is recorded is worked out after.
+         int64_t ready_start = mp_time_ns();
++        bool snapped = p->vsync_frame_snapped, handed = false;
++        int64_t ready_wait = 0, hand_ns = 0;
+         if (video_buf && wait_until_ready_for_more_media_data(vo, p->next_present_host_ns)) {
+-            int64_t ready_wait = mp_time_ns() - ready_start;
++            ready_wait = mp_time_ns() - ready_start;
+             if (!p->presentation_host)
+                 update_media_timebase_for_frame(vo);
+ 
+             if (!osd_first) {
+-                vsync_note_enqueue(vo, ready_wait);
++                hand_ns = mp_time_ns();
+                 enqueue_video_sample(vo, video_buf);
+             }
+ 
+@@ -9102,10 +9455,21 @@ static void flip_page(struct vo *vo)
+ 
+             if (osd_first) {
+                 vsync_pace_hold_video(vo);
+-                vsync_note_enqueue(vo, ready_wait);
++                hand_ns = mp_time_ns();
+                 enqueue_video_sample(vo, video_buf);
+             }
++            handed = true;
++        }
++        if (p->rec_cur && snapped) {
++            if (p->vsync_pace_until_ns) {
++                p->rec_cur->wait_ms = (p->vsync_pace_until_ns - p->vsync_pace_planned_at_ns) / 1e6;
++                p->rec_cur->over_us = (ready_start - p->vsync_pace_until_ns) / 1e3;
++            } else {
++                p->rec_cur->flags |= AVF_REC_AT_ONCE;
++            }
+         }
++        if (handed)
++            vsync_note_enqueue(vo, ready_wait, hand_ns, video_buf);
+         p->vsync_frame_snapped = false;
+ 
+         if (osd_needed && !osd_enqueued)
+@@ -9501,6 +9865,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         sample_buffer_renderer_flush(p->displayLayer);
+         p->monotonic_told = false;
+         p->vsync_pace_slot_ns = 0;
++        p->pace_lead.on = false;
+         p->vsync_last_enqueue_ns = 0;
+         p->rec_prev_shown = 0;
+         p->rec_flip_return_ns = 0;
+@@ -9594,6 +9959,17 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     // -1 (the default): where auto pacing last held it for this display mode
+     // (-pace-file), else the device's own default.
+     {"vsync-snap-pace-phase", OPT_DOUBLE(vsync_snap_pace_phase), M_RANGE(-1.0, 0.99)},
++    // Which refresh's point it is (avf_pace_lead_ns()): the same whole number
++    // of refreshes before every frame's own at cadences of two or more whole
++    // refreshes (auto), at every cadence over one (lead), or the next point
++    // after the VO starts on the frame (next, as before patch 0323). A test
++    // switch, to set the two beside each other.
++    {"vsync-snap-pace-rule", OPT_CHOICE(vsync_snap_pace_rule,
++        {"auto", AVF_PACE_RULE_AUTO},
++        {"next", AVF_PACE_RULE_NEXT},
++        {"lead", AVF_PACE_RULE_LEAD})},
++    // Any change writes the last frames' hand-overs to the verbose log.
++    {"vsync-snap-dump", OPT_INT(vsync_snap_dump)},
+     // Where auto pacing keeps what it learned, per display mode.
+     {"vsync-snap-pace-file", OPT_STRING(vsync_snap_pace_file), .flags = M_OPT_FILE},
+     // The OSD sample goes to its layer after the video sample (no: before).

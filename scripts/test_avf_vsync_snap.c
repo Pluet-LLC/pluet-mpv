@@ -1058,6 +1058,289 @@ static int slot_cases(void)
     return failures - before;
 }
 
+// --- the whole-refresh lead (avf_pace_lead_ns) ---
+// The VO as it runs on a TV: mpv hands it each frame 128 ms before its planned
+// time, it starts WORK ms later with a jitter of JIT ms (both fitted to the
+// Master TV's log of 2026-11-29: this model puts the mixed leads where the log
+// has them), one frame at a time, waits for its point, and hands it over.
+// Planned times carry Matroska's 1 ms rounding and drift ppm against the
+// refresh; the snap decides the refresh exactly as in the VO. It models the
+// hand-over and nothing else: what the layer then shows is not in it.
+#define LEAD_WORK_MS 2.55
+#define LEAD_JIT_MS 0.9
+#define LEAD_EARLY_NS 1000000
+
+struct lead_case {
+    const char *name;
+    double fps, hz;
+    bool lead;              // avf_pace_lead_takes() must take it (auto)
+    double jit_ms;          // more jitter than the fitted (0: the fitted)
+    int stall_every;        // one start in this many comes 20 ms late
+};
+
+struct lead_res {
+    int frames, odd_gaps, flips, steps, relocks, taken, under, dup;
+    int stalls;
+    double lead_min_ms;
+    uint64_t stamps, hands; // hashes of every stamp and every hand-over
+};
+
+static uint64_t hash_add(uint64_t h, int64_t v)
+{
+    h ^= (uint64_t)v;
+    return h * 1099511628211ull;
+}
+
+static double gauss(void)
+{
+    double s = 0;
+    for (int i = 0; i < 12; i++)
+        s += (rnd() + 1) / 2;
+    return s - 6;
+}
+
+static struct lead_res lead_run(const struct lead_case *c, double ppm, double phase0,
+                                int rule, double seconds)
+{
+    struct lead_res r = {.lead_min_ms = 1e9, .stamps = 1469598103934665603ull,
+                         .hands = 1469598103934665603ull};
+    rng_state = 0x9e3779b97f4a7c15ull;
+    const int64_t p = (int64_t)llround(1e9 / c->hz);
+    const double phase = 0.42, f = 1e9 / c->fps;
+    const int64_t ph = (int64_t)llround(p * phase) - LEAD_EARLY_NS;
+    const int64_t base = 1000000 * p;
+    struct avf_vsync_snap s = {0};
+    struct avf_pace_lead l = {0};
+    struct avf_cadence cad = {0};
+    int64_t free_at = 0, slot = 0, enq_prev = 0, shown_prev = 0;
+    int frames = (int)(seconds * c->fps);
+    for (int n = 0; n < frames; n++) {
+        // Drawn whatever the rule, so every rule sees the same frames.
+        double j = gauss() * (c->jit_ms ? c->jit_ms : LEAD_JIT_MS) * MS;
+        bool stall = c->stall_every && n % c->stall_every == c->stall_every - 1;
+        bool cut = (rnd() + 1) * 48 < 2;
+        s.cand = (struct avf_step_cand){.valid = true, .kind = cut,
+            .repeat = cut ? 40 : 5 + rnd(), .skip = cut ? 40 : 10 + rnd()};
+        double media = round(n * f / MS) * MS;
+        int64_t target = base + (int64_t)llround(phase0 * p + media * (1 + ppm * 1e-6));
+        int64_t due = target - (int64_t)(128 * MS);
+        int64_t draw = due > free_at ? due : free_at;
+        int64_t vs = avf_vsync_floor_div(draw, p) * p;
+        int64_t shown = avf_vsync_snap_refresh(&s, target, vs, p);
+        int64_t stamp = shown - (int64_t)llround(p * 0.25);
+        if (s.unsent)
+            continue;
+        r.stamps = hash_add(r.stamps, stamp);
+        int64_t now = draw + (int64_t)llround(LEAD_WORK_MS * MS + j);
+        if (now < draw)
+            now = draw;
+        if (stall) {
+            now += (int64_t)(20 * MS);
+            r.stalls++;
+        }
+        vs = avf_vsync_floor_div(now, p) * p;
+        // vsync_pace_plan(), as it chooses.
+        int64_t at;
+        bool takes = avf_pace_lead_takes(&l, rule, s.frame_ns, (double)p);
+        r.taken += takes;
+        if (takes) {
+            at = avf_pace_lead_ns(&l, now, stamp, shown, vs, p, ph, phase, s.relocks,
+                                  (int64_t)(20 * MS));
+        } else {
+            at = avf_vsync_pace_ns(now, stamp, vs, p, ph, (int64_t)(20 * MS));
+        }
+        if (avf_vsync_one_to_one(&s, (double)p))
+            at = avf_vsync_pace_slot_ns(now, at, slot, p, LEAD_EARLY_NS, stamp,
+                                        (int64_t)(20 * MS));
+        slot = at > now ? at + LEAD_EARLY_NS : 0;
+        int64_t enq = at > now ? at + LEAD_EARLY_NS : now;
+        r.hands = hash_add(r.hands, enq);
+        free_at = enq + (int64_t)(0.8 * MS);
+        double lead = (stamp - enq) / MS;
+        r.lead_min_ms = fmin(r.lead_min_ms, lead);
+        r.under += at < now;
+        if (n > 200) {          // the lock has settled
+            int step = (int)avf_vsync_floor_div(shown - shown_prev + p / 2, p);
+            int gap = (int)avf_vsync_floor_div(enq - enq_prev + p / 2, p);
+            avf_cadence_note(&cad, step, gap,
+                             (int)floor((shown - enq) / (double)p + phase + 0.5),
+                             s.frame_ns / p);
+            r.dup += gap <= 0;
+        } else {
+            l.changes = 0;
+        }
+        enq_prev = enq;
+        shown_prev = shown;
+    }
+    r.frames = cad.frames;
+    r.odd_gaps = cad.odd_gaps;
+    r.flips = cad.lead_flips;
+    r.steps = s.reslots;
+    r.relocks = s.relocks;
+    return r;
+}
+
+// Refreshes the audio clock moves against the display over the run.
+static int lead_drift(const struct lead_case *c, double ppm, double seconds)
+{
+    double per = c->hz / c->fps, off = fabs(floor(per + 0.5) / per - 1) * 1e6;
+    return (int)ceil((fabs(ppm) + off) * 1e-6 * seconds * c->hz);
+}
+
+static int lead_cases(void)
+{
+    int before = failures;
+    char what[256];
+    const double n = 1000.0 / 1001;
+    static const double ppms[] = {-50, -30, -15, -5, -1, 0, 1, 5, 15, 30, 50};
+    struct lead_case cases[] = {
+        {.name = "29.97 on 59.94", .fps = 30 * n, .hz = 60 * n, .lead = true},
+        {.name = "25 on 50", .fps = 25, .hz = 50, .lead = true},
+        {.name = "30 on 60", .fps = 30, .hz = 60, .lead = true},
+        {.name = "59.94 on 119.88", .fps = 60 * n, .hz = 120 * n, .lead = true},
+        {.name = "23.976 on 47.952", .fps = 24 * n, .hz = 48 * n, .lead = true},
+        {.name = "29.97 on 119.88", .fps = 30 * n, .hz = 120 * n, .lead = true},
+        {.name = "30 on 59.94 (1001 ppm)", .fps = 30, .hz = 60 * n, .lead = true},
+        // Untouched by auto: 23.976 wherever it plays but doubled, and 1:1.
+        {.name = "23.976 on 23.976", .fps = 24 * n, .hz = 24 * n},
+        {.name = "24 on 24", .fps = 24, .hz = 24},
+        {.name = "24 on 23.976 (1001 ppm)", .fps = 24, .hz = 24 * n},
+        {.name = "25 on 25", .fps = 25, .hz = 25},
+        {.name = "29.97 on 29.97", .fps = 30 * n, .hz = 30 * n},
+        {.name = "50 on 50", .fps = 50, .hz = 50},
+        {.name = "59.94 on 59.94", .fps = 60 * n, .hz = 60 * n},
+        {.name = "23.976 on 59.94", .fps = 24 * n, .hz = 60 * n},
+        {.name = "24 on 60", .fps = 24, .hz = 60},
+        {.name = "25 on 60", .fps = 25, .hz = 60},
+        {.name = "25 on 59.94", .fps = 25, .hz = 60 * n},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const struct lead_case *c = &cases[i];
+        int old_odd = 0, new_odd = 0, old_flips = 0, new_flips = 0, frames = 0, steps = 0;
+        int all_odd = 0, all_flips = 0, worst = 0;
+        double lead_min = 1e9;
+        for (size_t k = 0; k < sizeof(ppms) / sizeof(ppms[0]); k++) {
+            for (int q = 0; q < 4; q++) {
+                struct lead_res o = lead_run(c, ppms[k], q / 4.0, AVF_PACE_RULE_NEXT, 1200);
+                struct lead_res a = lead_run(c, ppms[k], q / 4.0, AVF_PACE_RULE_AUTO, 1200);
+                struct lead_res v = lead_run(c, ppms[k], q / 4.0, AVF_PACE_RULE_LEAD, 1200);
+                frames += a.frames;
+                steps += a.steps;
+                old_odd += o.odd_gaps;
+                old_flips += o.flips;
+                new_odd += a.odd_gaps;
+                new_flips += a.flips;
+                all_odd += v.odd_gaps;
+                all_flips += v.flips;
+                lead_min = fmin(lead_min, a.lead_min_ms);
+                if (a.odd_gaps > worst)
+                    worst = a.odd_gaps;
+                snprintf(what, sizeof(what), "lead %s %+.0f ppm phase %d/4: the stamps are the "
+                         "same whatever the rule", c->name, ppms[k], q);
+                check(o.stamps == a.stamps && (c->fps >= c->hz * 0.9 || v.stamps == o.stamps), what);
+                if (!c->lead) {
+                    snprintf(what, sizeof(what), "lead %s %+.0f ppm phase %d/4: not taken, every "
+                             "hand-over where it was", c->name, ppms[k], q);
+                    check(a.taken == 0 && a.hands == o.hands, what);
+                    continue;
+                }
+                // The lead may change where a drift step moves the stamps (and
+                // at once back), and once for each refresh of drift.
+                int may = 2 * a.steps + 1 + lead_drift(c, ppms[k], 1200);
+                snprintf(what, sizeof(what), "lead %s %+.0f ppm phase %d/4: taken, %d lead changes "
+                         "of %d allowed, odd gaps (%d) only there",
+                         c->name, ppms[k], q, a.flips, may, a.odd_gaps);
+                check(a.taken > a.frames && a.odd_gaps <= a.flips + a.steps &&
+                      a.flips <= may && a.dup == 0 && a.lead_min_ms >= 20, what);
+            }
+        }
+        printf("lead %-24s %8d frames, %5d drift steps: odd gaps %6d -> %4d (worst run %d), "
+               "lead flips %6d -> %4d, lead >= %.0f ms%s; rule lead: %d, %d\n", c->name, frames,
+               steps, old_odd, new_odd, worst, old_flips, new_flips, lead_min,
+               c->lead ? "" : " (unchanged)", all_odd, all_flips);
+        if (c->lead && i < 4)
+            check(old_odd > 1000 && new_odd * 100 < old_odd,
+                  "lead: the next-point rule has the mixed zone, the kept lead does not");
+    }
+    // Harder VO timing: twice the jitter, and a start 20 ms late every 500
+    // frames, which may cost the frames around it and no others.
+    struct lead_case hard[] = {
+        {.name = "29.97 on 59.94, jitter x2", .fps = 30 * n, .hz = 60 * n, .lead = true, .jit_ms = 1.8},
+        {.name = "29.97 on 59.94, a stall every 500", .fps = 30 * n, .hz = 60 * n, .lead = true, .stall_every = 500},
+        {.name = "25 on 50, a stall every 500", .fps = 25, .hz = 50, .lead = true, .stall_every = 500},
+    };
+    for (size_t i = 0; i < sizeof(hard) / sizeof(hard[0]); i++) {
+        int odd = 0, may = 0, old = 0, stalls = 0;
+        for (size_t k = 0; k < sizeof(ppms) / sizeof(ppms[0]); k++) {
+            for (int q = 0; q < 4; q++) {
+                struct lead_res a = lead_run(&hard[i], ppms[k], q / 4.0, AVF_PACE_RULE_AUTO, 1200);
+                struct lead_res o = lead_run(&hard[i], ppms[k], q / 4.0, AVF_PACE_RULE_NEXT, 1200);
+                odd += a.odd_gaps;
+                old += o.odd_gaps;
+                stalls += a.stalls;
+                may += 2 * a.stalls + 3 * a.steps + 1 + lead_drift(&hard[i], ppms[k], 1200);
+            }
+        }
+        printf("lead %s: odd gaps %d -> %d (%d stalls)\n", hard[i].name, old, odd, stalls);
+        check(odd <= may && odd * 10 < old, "lead, harder timing: a stall costs its own two "
+              "gaps, nothing else flips");
+    }
+    return failures - before;
+}
+
+// --- the cadence counts and the hand-over ring ---
+static int hand_cases(void)
+{
+    int before = failures;
+    struct avf_cadence c = {0};
+    for (int i = 0; i < 100; i++)
+        check(!avf_cadence_note(&c, 2, 2, 6, 2.0), "cadence: 2 for 2 is even");
+    check(avf_cadence_note(&c, 2, 1, 5, 2.0) && avf_cadence_note(&c, 2, 3, 6, 2.0) &&
+          c.odd_gaps == 2 && !c.odd_steps && c.lead_flips == 2 && c.lead_lo == 5 && c.lead_hi == 6,
+          "cadence: a hand-over early and back is two odd gaps at 2:2");
+    check(avf_cadence_note(&c, 3, 3, 6, 2.0) && c.odd_steps == 1, "cadence: a drift step is an odd step");
+    check(!avf_cadence_note(&c, 2, 3, 6, 2.5) && !avf_cadence_note(&c, 3, 2, 6, 2.5) &&
+          avf_cadence_note(&c, 2, 4, 6, 2.5), "cadence: 2 and 3 are even at 2.5");
+    check(!avf_cadence_note(&c, 1, 1, 2, 1.0) && avf_cadence_note(&c, 1, 2, 2, 1.0),
+          "cadence: an empty slot at 1:1");
+
+    struct avf_hands h = {0};
+    char line[200];
+    for (int i = 0; i < 300; i++)
+        avf_hands_push(&h, (struct avf_hand){.enq_ns = i, .surface = 46656u * 7 + i, .step = 2,
+                                             .gap = i == 299 ? 12 : 2, .lead = 6, .point = 42});
+    avf_hands_arm(&h, "odd", 1000000000);
+    for (int i = 1; i < AVF_HAND_AFTER; i++)
+        avf_hands_tick(&h);
+    check(!h.out_n, "ring: taken some frames after the odd one");
+    avf_hands_tick(&h);
+    check(h.out_n == AVF_HAND_RING && h.out[0].enq_ns == 180 && h.out[119].enq_ns == 299,
+          "ring: the newest, oldest first");
+    int lines = 0, longest = 0, frames = 0;
+    char first[200] = "", last[200] = "";
+    while (avf_hands_line(&h, line, sizeof(line))) {
+        if (!lines++)
+            strcpy(first, line);
+        strcpy(last, line);
+        if ((int)strlen(line) > longest)
+            longest = (int)strlen(line);
+        int words = 0;
+        for (char *t = strchr(line, ' '); t; t = strchr(t + 1, ' '))
+            words++;
+        frames += words - 2;    // "1 of 8"
+    }
+    check(lines == 8 && frames == AVF_HAND_RING && longest + 16 < 200, "ring: 8 lines under 200 characters");
+    check(strncmp(first, "1 of 8 050n22642 051n22642", 26) == 0 && strstr(last, "n2+642"),
+          "ring: surface, step, gap, lead, point");
+    avf_hands_arm(&h, "odd", 2000000000);
+    check(!h.arm && h.held == 1, "ring: one dump in 30 s by itself");
+    avf_hands_take(&h, "asked");
+    check(h.out_n == AVF_HAND_RING && h.out_at == 0, "ring: at once when asked");
+    avf_hands_arm(&h, "odd", INT64_C(40000000000));
+    check(!h.arm, "ring: not while one is being written");
+    return failures - before;
+}
+
 int main(void)
 {
     const double p24 = 1001.0 / 24000.0 * 1e9;   // 23.976 Hz, ns
@@ -1622,6 +1905,9 @@ int main(void)
 
     // 17b. One frame per slot: slot_cases().
     failures += slot_cases();
+    // 17c. The whole-refresh lead: lead_cases().
+    failures += lead_cases();
+    failures += hand_cases();
 
     // 17c. The drop recorder: the ring keeps the newest 96 in order; every
     //      line it writes is under 200 characters whatever the values; dumps
