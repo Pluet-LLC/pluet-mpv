@@ -1,0 +1,83 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:30:00 +0000
+Subject: [PATCH] vo_avfoundation: software frames: the base layer's colour, the chroma's place
+
+Two things an uploaded (software-decoded) frame was tagged wrong with, while
+VideoToolbox's frames are right:
+
+- A Dolby Vision frame that goes out without its RPU (every one but HEVC
+  profile 5) is its base layer, but was tagged as the mapped picture: PQ, no
+  matrix, no static HDR10 metadata. Profile 8.4's HLG shown as PQ is dark and
+  has the wrong colours.
+- 4:2:0 frames never said where their chroma is, so UHD video's (top left:
+  HDR10, HLG) was read as MPEG-2's (left), half a pixel off at every edge of
+  colour.
+
+What VideoToolbox makes BT.709 SDR of the frames this output hands the layer
+(macOS, 30th frame of made-up clips), against AVPlayer's picture of the same
+file, hardware-decoded, software before and software after: Dolby Vision 8.4
+45.0, 10.9 and 50.2 dB; HDR10 4000 nits 53.8, 43.3 and 53.8; saturated colours
+45.5, 37.8 and 45.5; HLG 50.2, 35.6 and 50.2 (tests
+test_avf_chroma_place.sh, test_avf_color_tags.sh).
+---
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 00c68c6..433b56b 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -5686,6 +5686,37 @@ static void tag_static_hdr_metadata(CVPixelBufferRef pixbuf,
+                         light, light_size);
+ }
+ 
++// --- avf chroma place (host-testable; keep freestanding) ---
++// Where the chroma samples of a 4:2:0 frame sit. A buffer that doesn't say is
++// taken as MPEG-2's (left), which UHD video (top left: HDR10, HLG, Dolby Vision
++// on disc) and JPEG-like video (center) are not: their colours end up half a
++// pixel from their edges.
++static CFStringRef avf_chroma_place(int location)
++{
++    switch (location) {
++    case PL_CHROMA_CENTER:        return kCVImageBufferChromaLocation_Center;
++    case PL_CHROMA_TOP_LEFT:      return kCVImageBufferChromaLocation_TopLeft;
++    case PL_CHROMA_TOP_CENTER:    return kCVImageBufferChromaLocation_Top;
++    case PL_CHROMA_BOTTOM_LEFT:   return kCVImageBufferChromaLocation_BottomLeft;
++    case PL_CHROMA_BOTTOM_CENTER: return kCVImageBufferChromaLocation_Bottom;
++    default:                      return NULL; // left: what no tag means
++    }
++}
++
++// Only a change is written to the buffer.
++static void avf_tag_chroma_place(CVPixelBufferRef pixbuf, CFStringRef place)
++{
++    const CFStringRef key = kCVImageBufferChromaLocationTopFieldKey;
++    CFTypeRef have = CVBufferGetAttachment(pixbuf, key, NULL);
++    if (have == place || (have && place && CFEqual(have, place)))
++        return;
++    if (place)
++        CVBufferSetAttachment(pixbuf, key, place, kCVAttachmentMode_ShouldPropagate);
++    else
++        CVBufferRemoveAttachment(pixbuf, key);
++}
++// --- end avf chroma place ---
++
+ static void tag_pixel_buffer_color_metadata(CVPixelBufferRef pixbuf,
+                                             const struct mp_image_params *params)
+ {
+@@ -6527,8 +6558,16 @@ static CVPixelBufferRef upload_software_frame(struct vo *vo, struct mp_image *mp
+     }
+ 
+     CVPixelBufferUnlockBaseAddress(pixbuf, 0);
+-    tag_pixel_buffer_color_metadata(pixbuf, &mpi->params);
+-    tag_static_hdr_metadata(pixbuf, &mpi->params);
++    // The picture of a Dolby Vision frame that goes out without its RPU is its
++    // base layer, in the base layer's own colours (HLG in profile 8.4): the
++    // tags of the mapped picture (PQ, no matrix) are not that.
++    struct mp_image_params params = mpi->params;
++    if (!dovi_rpu)
++        mp_image_params_restore_dovi_mapping(&params);
++    tag_pixel_buffer_color_metadata(pixbuf, &params);
++    tag_static_hdr_metadata(pixbuf, &params);
++    if (mpi->fmt.chroma_xs == 1 && mpi->fmt.chroma_ys == 1)
++        avf_tag_chroma_place(pixbuf, avf_chroma_place(params.chroma_location));
+     if (dovi_rpu)
+         attach_dolby_vision_rpu(vo, pixbuf, dovi_rpu);
+ 
