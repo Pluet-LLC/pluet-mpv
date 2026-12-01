@@ -1,0 +1,70 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] player: change the audio decoder as a track is switched
+
+Changing --audio-spdif (or another option of the audio decoder) while playing
+made the new chain wait for what the old output still held, and when its
+format differed ao_drain() held the core, and the picture, for as long: 0.35 to
+0.48 s on the null output, 2.0 to 2.2 s with the Apple passthrough sink (macOS),
+which holds that much. The sound then came back with a hole of 0.3 s, because
+the new decoder began where the demuxer was. Pluet changes it whenever the
+speed leaves 1x and returns, so that compressed sound is never played at
+another speed.
+
+Switch it as a track is switched: drop what's queued, read what wasn't heard
+of it again. The picture then goes on (longest hold 0.06 s, no picture lost;
+the sink 0.10 s).
+
+A refresh seek also has the demuxer read: with the end of the file reached,
+a reader that asked between the refresh being set up and done was told to wait
+and nothing woke the demuxer after, so the video, which isn't reset, starved
+and playback stayed paused for its cache for good (8 of 128 switches back to
+passthrough with the file wholly read; 0 of 120 with this).
+
+Test: test_audio_decoder_change.sh.
+---
+ demux/demux.c    |  6 ++++++
+ player/command.c | 12 ++++++++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 600f531..f36d87d 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -4356,6 +4356,12 @@ static void initiate_refresh_seek(struct demux_internal *in,
+     in->seeking = true;
+     in->seek_flags = SEEK_HR;
+     in->seek_pts = start_ts;
++    // The readers' queues are empty now, and nothing else has the demuxer
++    // read: a reader that asked while the end had been reached was told to
++    // wait, and one that isn't reset (the video, when the sound is switched)
++    // doesn't ask again.
++    in->eof = false;
++    in->reading = true;
+ }
+ 
+ // Called locked.
+diff --git a/player/command.c b/player/command.c
+index 7783ef8..b059417 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -8644,7 +8644,19 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+         mpctx->demuxer_changed = true;
+ 
+     if (flags & UPDATE_AD && mpctx->ao_chain) {
++        // As when the track is switched: the sound that's queued is not waited
++        // for (an output with another format would be drained first, which
++        // holds this thread, and so the picture, up until then), and what of
++        // it wasn't heard is read again for the new decoder.
++        struct track *track = mpctx->ao_chain->track;
++        clear_audio_output_buffers(mpctx);
+         uninit_audio_chain(mpctx);
++        if (track && track->selected) {
++            track->selected = false;
++            reselect_demux_stream(mpctx, track, false);
++            track->selected = true;
++            reselect_demux_stream(mpctx, track, false);
++        }
+         reinit_audio_chain(mpctx);
+     }
+ 

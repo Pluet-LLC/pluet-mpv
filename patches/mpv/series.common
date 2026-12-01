@@ -101,3 +101,8 @@
 # An HLS segment whose request failed is asked for again, with FFmpeg 0310
 # (test_hls_retry.sh).
 0342-demux-lavf-ask-for-a-failed-hls-segment-again.patch
+# A change of the sound's decoder while playing (the speed leaving 1x with
+# passthrough, or returning) neither holds the picture nor loses sound, and a
+# refresh seek at the end of the file goes on reading
+# (test_audio_decoder_change.sh).
+0353-player-change-the-audio-decoder-as-a-track-is-switched.patch
