@@ -14,6 +14,7 @@
 #define VS_NONE 1
 #define VO_CAP_UNTIMED 1
 #include "restart_types.inc"
+#include "restart_tolerance.inc"
 
 struct mp_image { double pts; };
 struct vo_chain { bool is_sparse; };
@@ -39,6 +40,9 @@ struct MPContext {
     int num_next_frames;
     struct mp_image *next_frames[1];
     double video_pts, video_speed, delay, time_frame, total_avsync_change;
+    // Set by write_video(), as video_pts is (mpv 0331).
+    double video_pts_unrounded, next_pts_unrounded;
+    struct { double approx_duration; } past_frames[1];
     double written;
     bool display_sync_active;
 };
@@ -88,6 +92,7 @@ static void rejoin(double speed, double audio_delay, double first, double writte
              "first syncing frame is timed by the playing audio");
 
     c.video_pts = first;
+    c.video_pts_unrounded = c.next_pts_unrounded;
     c.video_status = STATUS_PLAYING;
     image.pts += 0.041;
     handle_new_frame(&c);

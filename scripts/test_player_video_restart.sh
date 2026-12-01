@@ -16,6 +16,7 @@ if [[ -z "$source_dir" ]]; then
     (cd "$root" && python3 scripts/patches.py fetch-pinned mpv apple "$source_dir")
 fi
 E="$root/scripts/extract.py"
+grep '^#define MP_PTS_ROUNDING_TOLERANCE' "$source_dir/common/common.h" > "$workdir/restart_tolerance.inc"
 video="$source_dir/player/video.c"
 python3 "$E" type "$source_dir/player/core.h" "$workdir/restart_types.inc" --name playback_status
 python3 "$E" symbol "$video" "$workdir/restart.inc" --fn adjust_sync --return void

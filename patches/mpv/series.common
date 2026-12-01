@@ -81,3 +81,9 @@
 # disc://<address>: Blu-ray and DVD images (.iso) read through mpv streams,
 # so an image sent over http(s) plays as a disc (Pluet formats, 8).
 0315-stream-disc-images-through-mpv-streams.patch
+# Sound that begins after the video starts on time, and the video does not
+# catch up for two seconds; frames and sound follow rounded (Matroska)
+# timestamps without steps. Upstream's, after 0.42.
+0330-player-time-a-delayed-audio-start-by-its-gap.patch
+0331-player-pace-the-frames-by-their-unrounded-timestamps.patch
+0332-decoder-wrapper-follow-the-audio-timestamps-without-steps.patch

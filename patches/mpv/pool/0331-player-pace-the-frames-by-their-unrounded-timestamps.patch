@@ -1,0 +1,130 @@
+From: Kacper Michajłow <kasper93@gmail.com>
+Date: Thu, 12 Nov 2026 14:19:43 +0100
+Subject: [PATCH] player/video: pace the frames by their un-rounded timestamps
+
+Backport to v0.42.0 of upstream
+  ba548d9c7d common: give the tolerance of the timestamp un-rounding a name
+  ceb2d6b03e player/video: pace the frames by their un-rounded timestamps
+
+Matroska rounds timestamps to a millisecond, so the frames of
+24000/1001 fps come 42, 42 and 41 ms apart and those of 60 fps 17, 17
+and 16. Every frame was shown at its rounded timestamp, and on a fixed
+display a frame near the middle between two vsyncs changed sides with it.
+
+A frame is now paced by the time of the frame before plus its
+un-rounded duration, as long as its own timestamp is within the
+tolerance of the un-rounding. The time moves a 64th of the way to the
+timestamp with every frame, which holds it there when the duration is a
+little off. The A/V difference is taken against that time as well.
+
+The pts of a frame stays what the file says. Seeks, frame steps and
+subtitles go by it. vo_avfoundation's media-time stamps go by it too.
+
+mpv --vo=null --ao=null on Matroska files, standard deviation of the frame
+times: 24000/1001 0.45 ms before and under 0.005 after, 60 fps 0.47 and
+under 0.005.
+---
+ common/common.h |  5 +++++
+ player/core.h   |  3 +++
+ player/video.c  | 24 ++++++++++++++++++------
+ 3 files changed, 26 insertions(+), 6 deletions(-)
+
+diff --git a/common/common.h b/common/common.h
+index cb02cbf3e..5f7ec5c08 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -65,6 +65,11 @@
+ #define MP_PTS_MAX(a, b) MPMAX(MP_PTS_OR_DEF(a, b), MP_PTS_OR_DEF(b, a))
+ // Return a+b, unless a is NOPTS. b must not be NOPTS.
+ #define MP_ADD_PTS(a, b) ((a) == MP_NOPTS_VALUE ? (a) : ((a) + (b)))
++// Timestamps that differ by less than this can be the same time, rounded by
++// the file. Matroska and similar formats usually round on 1ms. Some muxers do
++// this incorrectly, and might go off by 1ms more, and compensate for it later
++// by an equal rounding error into the opposite direction.
++#define MP_PTS_ROUNDING_TOLERANCE (0.001 * 3 + 0.0001)
+ 
+ // Return the maximum value representable by integer type of a.
+ #define MP_MAX_VAL(a) _Generic((a),                             \
+diff --git a/player/core.h b/player/core.h
+index 6bd3b7b95..bbf0351d9 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -404,6 +404,9 @@ typedef struct MPContext {
+     /* timestamp of video frame currently visible on screen
+      * (or at least queued to be flipped by VO) */
+     double video_pts;
++    // video_pts and the pts of next_frames[0] without the rounding of the
++    // file's timestamps. The frames are paced by these.
++    double video_pts_unrounded, next_pts_unrounded;
+     // Last seek target.
+     double last_seek_pts;
+     // Frame duration field from demuxer. Only used for duration of the last
+diff --git a/player/video.c b/player/video.c
+index 57190016d..186a37f97 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -429,6 +429,7 @@ static void handle_new_frame(struct MPContext *mpctx)
+             mpctx->delay = a_pts + mpctx->opts->audio_delay - pts;
+     }
+ 
++    mpctx->next_pts_unrounded = pts;
+     if (mpctx->video_pts != MP_NOPTS_VALUE) {
+         frame_time = pts - mpctx->video_pts;
+         double tolerance = mpctx->demuxer->ts_resets_possible &&
+@@ -438,13 +439,26 @@ static void handle_new_frame(struct MPContext *mpctx)
+             MP_WARN(mpctx, "Invalid video timestamp: %f -> %f\n",
+                     mpctx->video_pts, pts);
+             frame_time = 0;
++        } else {
++            // The timestamps of the file are rounded, and frames of one rate
++            // come 42, 42 and 41 ms apart. The frame is paced by the time of
++            // the frame before plus its un-rounded duration, as long as its
++            // own timestamp agrees. It moves a 64th of the way to the
++            // timestamp, which holds it there when the duration is a little
++            // off. The pts itself stays what the file says, seeks, frame
++            // steps and subtitles go by it.
++            double duration = mpctx->past_frames[0].approx_duration;
++            double unrounded = mpctx->video_pts_unrounded + duration;
++            if (duration > 0 && fabs(pts - unrounded) < MP_PTS_ROUNDING_TOLERANCE)
++                mpctx->next_pts_unrounded = unrounded + (pts - unrounded) / 64;
++            frame_time = mpctx->next_pts_unrounded - mpctx->video_pts_unrounded;
+         }
+     }
+     mpctx->time_frame += frame_time / mpctx->video_speed;
+     if (mpctx->ao_chain)
+         mpctx->delay -= frame_time;
+     if (mpctx->video_status >= STATUS_PLAYING)
+-        adjust_sync(mpctx, pts, frame_time);
++        adjust_sync(mpctx, mpctx->next_pts_unrounded, frame_time);
+     MP_TRACE(mpctx, "frametime=%5.3f\n", frame_time);
+ }
+ 
+@@ -718,7 +732,7 @@ static void update_av_diff(struct MPContext *mpctx, double offset)
+ 
+     double a_pos = playing_audio_pts(mpctx);
+     if (a_pos != MP_NOPTS_VALUE && mpctx->video_pts != MP_NOPTS_VALUE) {
+-        mpctx->last_av_difference = a_pos - mpctx->video_pts
++        mpctx->last_av_difference = a_pos - mpctx->video_pts_unrounded
+                                   + opts->audio_delay + offset;
+     }
+ 
+@@ -1051,10 +1065,7 @@ static void calculate_frame_duration(struct MPContext *mpctx)
+ 
+     // The following code tries to compensate for rounded Matroska timestamps
+     // by "unrounding" frame durations, or if not possible, approximating them.
+-    // These formats usually round on 1ms. Some muxers do this incorrectly,
+-    // and might go off by 1ms more, and compensate for it later by an equal
+-    // rounding error into the opposite direction.
+-    double tolerance = 0.001 * 3 + 0.0001;
++    double tolerance = MP_PTS_ROUNDING_TOLERANCE;
+ 
+     double total = 0;
+     int num_dur = 0;
+@@ -1344,6 +1355,7 @@ void write_video(struct MPContext *mpctx)
+     }
+ 
+     mpctx->video_pts = mpctx->next_frames[0]->pts;
++    mpctx->video_pts_unrounded = mpctx->next_pts_unrounded;
+     mpctx->last_frame_duration =
+         mpctx->next_frames[0]->pkt_duration / mpctx->video_speed;
+ 

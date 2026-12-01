@@ -1,0 +1,151 @@
+From: Kacper Michajłow <kasper93@gmail.com>
+Date: Thu, 12 Nov 2026 12:32:49 +0100
+Subject: [PATCH] player: time a delayed audio start by its gap
+
+Backport to v0.42.0 of upstream
+  483e4a83c2 player/audio: time a delayed audio start from the playback start
+  9983e2076b player/command: apply an audio-delay change to a delayed audio
+             start
+  627c3d7bf9 player: count the gap of a delayed audio start, not a frame
+
+When the audio starts later than the video, its start is delayed until the
+video has played the gap. It was started with the next video frame queued,
+and the frame times of that while were kept off the delay between the audio
+written and the video shown. But the frames do not end with the gap: audio
+that starts 1 ms after the video kept a whole frame of 24 fps off the delay,
+the video ran 40 ms ahead, and the A/V correction took two seconds to bring
+it back, with every frame up to a tenth longer on the way. A gap of 133 ms
+left 30 ms.
+
+The audio starts once the gap has passed in playback time. The gap goes on
+the delay once, when the start is delayed, and every frame time comes off
+it. Exact seeks (sound clipped to the target) and a video restarted while
+the audio plays (0210, which sets the delay outright) are untouched.
+
+mpv --vo=null --ao=null, 24000/1001, largest A/V difference after the start:
+audio 1 ms late 40.0 ms before, 0.0 after; 133 ms late 34.0 and 0.0; 700 ms
+late 9.0 and 0.0; with a pause and a change of speed inside the gap 75.0
+and 0.1.
+---
+ player/audio.c   | 37 +++++++++++++++++++++++++------------
+ player/command.c |  4 +++-
+ player/core.h    |  5 +++--
+ player/video.c   |  2 +-
+ 4 files changed, 32 insertions(+), 16 deletions(-)
+
+diff --git a/player/audio.c b/player/audio.c
+index b56d42e49..4d9be9035 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -237,7 +237,6 @@ void reset_audio_state(struct MPContext *mpctx)
+     }
+     mpctx->audio_status = mpctx->ao_chain ? STATUS_SYNCING : STATUS_EOF;
+     mpctx->delay = 0;
+-    mpctx->logged_async_diff = -1;
+ }
+ 
+ void uninit_audio_out(struct MPContext *mpctx)
+@@ -1009,19 +1008,34 @@ void audio_start_ao(struct MPContext *mpctx)
+     if (!get_sync_pts(mpctx, &pts))
+         return;
+     double apts = playing_audio_pts(mpctx);
+-    if (pts != MP_NOPTS_VALUE && apts != MP_NOPTS_VALUE && pts < apts &&
+-        mpctx->video_status != STATUS_EOF)
+-    {
+-        double diff = (apts - pts) / mpctx->opts->playback_speed;
+-        if (!get_internal_paused(mpctx))
+-            mp_set_timeout(mpctx, diff);
+-        if (mpctx->logged_async_diff != diff) {
++    if (mpctx->video_status != STATUS_EOF) {
++        double speed = mpctx->opts->playback_speed;
++        if (!ao_c->delaying_audio_start && pts != MP_NOPTS_VALUE &&
++            apts != MP_NOPTS_VALUE && pts < apts)
++        {
+             MP_VERBOSE(mpctx, "delaying audio start %f vs. %f, diff=%f\n",
+-                       apts, pts, diff);
+-            mpctx->logged_async_diff = diff;
++                       apts, pts, (apts - pts) / speed);
+             ao_c->delaying_audio_start = true;
++            ao_c->delayed_start_gap = apts - pts;
++            mpctx->delay += apts - pts;
++            ao_c->delayed_start_speed = 0;
++        }
++        if (ao_c->delaying_audio_start) {
++            // Start audio once the video has played the gap to it. The video
++            // pts moves in frame steps and ahead of the display, so the gap
++            // is counted down in playback time from the first check on, every
++            // interval at the speed it was played with.
++            int64_t now = mp_time_ns();
++            double passed = MP_TIME_NS_TO_S(now - ao_c->delayed_start_last);
++            ao_c->delayed_start_gap -= passed * ao_c->delayed_start_speed;
++            ao_c->delayed_start_last = now;
++            ao_c->delayed_start_speed = get_internal_paused(mpctx) ? 0 : speed;
++            if (ao_c->delayed_start_gap > 0) {
++                if (ao_c->delayed_start_speed > 0)
++                    mp_set_timeout(mpctx, ao_c->delayed_start_gap / speed);
++                return;
++            }
+         }
+-        return;
+     }
+ 
+     MP_VERBOSE(mpctx, "starting audio playback\n");
+@@ -1033,7 +1047,6 @@ void audio_start_ao(struct MPContext *mpctx)
+         MP_VERBOSE(mpctx, "audio draining\n");
+     }
+     ao_c->underrun = false;
+-    mpctx->logged_async_diff = -1;
+     mp_wakeup_core(mpctx);
+ }
+ 
+diff --git a/player/command.c b/player/command.c
+index 552ccfc70..7783ef8a2 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -8747,7 +8747,9 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+ 
+     if (opt_ptr == &opts->audio_delay) {
+         if (mpctx->ao_chain) {
+-            mpctx->delay += mpctx->opts->audio_delay - mpctx->ao_chain->delay;
++            double change = mpctx->opts->audio_delay - mpctx->ao_chain->delay;
++            mpctx->delay += change;
++            mpctx->ao_chain->delayed_start_gap += change;
+             mpctx->ao_chain->delay = mpctx->opts->audio_delay;
+         }
+         mp_wakeup_core(mpctx);
+diff --git a/player/core.h b/player/core.h
+index 3d22546b5..6bd3b7b95 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -218,6 +218,9 @@ struct ao_chain {
+     bool start_pts_known;
+ 
+     bool delaying_audio_start;
++    double delayed_start_gap;   // video left to play before the audio starts
++    int64_t delayed_start_last; // when the gap was last counted down
++    double delayed_start_speed; // playback speed since then, 0 if paused
+ 
+     struct track *track;
+     struct mp_pin *filter_src;
+@@ -408,8 +411,6 @@ typedef struct MPContext {
+     double last_frame_duration;
+     // Video PTS, or audio PTS if video has ended.
+     double playback_pts;
+-    // For logging only.
+-    double logged_async_diff;
+ 
+     int last_chapter;
+ 
+diff --git a/player/video.c b/player/video.c
+index f5e7c4391..57190016d 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -441,7 +441,7 @@ static void handle_new_frame(struct MPContext *mpctx)
+         }
+     }
+     mpctx->time_frame += frame_time / mpctx->video_speed;
+-    if (mpctx->ao_chain && !mpctx->ao_chain->delaying_audio_start)
++    if (mpctx->ao_chain)
+         mpctx->delay -= frame_time;
+     if (mpctx->video_status >= STATUS_PLAYING)
+         adjust_sync(mpctx, pts, frame_time);
