@@ -11,7 +11,8 @@
 # whole-refresh lead (patch 0323) over +-50 ppm at every cadence: the hand-over
 # gaps even at whole ones from two refreshes a frame up, every stamp and
 # hand-over as without it at one refresh a frame and at 2.4 and 2.5; with the
-# cadence counts and the hand-over ring. Pass an
+# cadence counts and the hand-over ring; the lead after late frames and seeks
+# against the next-point rule's (0324), and where starts settle (0325). Pass an
 # already-patched mpv tree for offline use; otherwise fetch and patch the
 # pinned source.
 set -euo pipefail

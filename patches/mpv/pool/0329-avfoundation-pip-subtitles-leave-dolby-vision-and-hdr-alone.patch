@@ -1,0 +1,182 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:00:00 +0000
+Subject: [PATCH] vo_avfoundation: subtitles in Picture in Picture leave Dolby Vision, HDR and the decoder's buffers alone
+
+For --avfoundation-pip-composite-osd, which the app now uses on iPhone and iPad:
+
+- nothing is drawn into a Dolby Vision frame (as for zoom): it goes out as it
+  is, without the subtitle;
+- a decoder's buffer is copied, not drawn into (later frames may be predicted
+  from it, and a redraw drew the line twice);
+- in PQ and HLG the subtitle's white is the reference white (203 cd/m2), not the
+  signal's peak;
+- no Core Image work while the app is in the background, where it fails and
+  leaves the frame unpainted.
+
+Off by default and never on on tvOS (test test_avf_pip_composite.sh).
+---
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index ce71549..00c68c6 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -2680,6 +2680,9 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     // HDR10+ (SMPTE ST 2094-40) per-frame metadata, serialized once per frame
+     // into this scratch as the T.35 payload the display pipeline expects.
+     // One-shot logs: first attached frame, and a frame refused by the OS.
++    bool dovi_composite_skip_logged;
++    double osd_hdr_table[256];      // avf_osd_hdr_table(), for this transfer
++    int osd_hdr_kind;               // 0: none yet, 1: PQ, 2: HLG
+     uint8_t hdr10plus_t35[6 + AV_HDR_PLUS_MAX_PAYLOAD_SIZE];
+     bool hdr10plus_attached_logged;
+     bool hdr10plus_unsupported_logged;
+@@ -8661,6 +8664,58 @@ static void release_ci_compositor(struct priv *p)
+     p->mtlDevice = nil;
+ }
+ 
++// --- avf hdr subtitle level (host-testable; keep freestanding) ---
++// The subtitle's RGB is sRGB. Put into a PQ or HLG picture as it is, its white
++// would be the signal's peak (10,000 cd/m2 in PQ); it goes to the reference
++// white of ITU-R BT.2408, 203 cd/m2, and the rest with it.
++#define AVF_OSD_HDR_WHITE 203.0
++
++// The signal value for each 8-bit sRGB value.
++static void avf_osd_hdr_table(bool pq, double out[256])
++{
++    for (int i = 0; i < 256; i++) {
++        double v = i / 255.0;
++        double lin = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
++        if (pq) {
++            double y = pow(lin * AVF_OSD_HDR_WHITE / 10000.0, 2610.0 / 16384);
++            out[i] = lin > 0 ? pow((3424.0 / 4096 + 2413.0 / 128 * y) /
++                                   (1 + 2392.0 / 128 * y), 2523.0 / 32) : 0;
++        } else {
++            // HLG: BT.2408's reference white is 75% of the signal.
++            const double a = 0.17883277, b = 1 - 4 * a, c = 0.5 - a * log(4 * a);
++            double e = lin * (exp((0.75 - c) / a) + b) / 12;
++            out[i] = e <= 1.0 / 12 ? sqrt(3 * e) : a * log(12 * e - b) + c;
++        }
++    }
++}
++
++// One channel of a premultiplied subtitle pixel, as the signal times alpha.
++static double avf_osd_channel(const double *table, int value, int alpha)
++{
++    if (!table)
++        return value / 255.0;
++    if (alpha <= 0)
++        return 0;
++    int v = alpha == 255 ? value : (value * 255 + alpha / 2) / alpha;
++    return table[v > 255 ? 255 : v] * (alpha / 255.0);
++}
++// --- end avf hdr subtitle level ---
++
++static const double *osd_hdr_table(struct priv *p, CVPixelBufferRef video)
++{
++    CFTypeRef trc = CVBufferGetAttachment(video, kCVImageBufferTransferFunctionKey, NULL);
++    bool pq = trc && CFEqual(trc, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ);
++    bool hlg = trc && CFEqual(trc, kCVImageBufferTransferFunction_ITU_R_2100_HLG);
++    if (!pq && !hlg)
++        return NULL;
++    int kind = pq ? 1 : 2;
++    if (p->osd_hdr_kind != kind) {
++        avf_osd_hdr_table(pq, p->osd_hdr_table);
++        p->osd_hdr_kind = kind;
++    }
++    return p->osd_hdr_table;
++}
++
+ static CVPixelBufferRef composite_yuv_frame(struct vo *vo, CVPixelBufferRef videoBuffer,
+                                            OSType sourceFormat, bool in_place)
+ {
+@@ -8755,6 +8810,7 @@ static CVPixelBufferRef composite_yuv_frame(struct vo *vo, CVPixelBufferRef vide
+     double yRange = fullRange ? (p010 ? 1023.0 : 255.0) : (p010 ? 876.0 : 219.0);
+     double cCenter = p010 ? 512.0 : 128.0;
+     double cRange = fullRange ? (p010 ? 1023.0 : 255.0) : (p010 ? 896.0 : 224.0);
++    const double *hdr = osd_hdr_table(p, videoBuffer);
+ 
+     for (int y = vy0; y < vy1; y++) {
+         int sy = MPCLAMP(dst.y0 + (int)(((int64_t)(y - src.y0) * dstH) / srcH), 0, subH - 1);
+@@ -8769,9 +8825,9 @@ static CVPixelBufferRef composite_yuv_frame(struct vo *vo, CVPixelBufferRef vide
+                 if (alpha <= 0.0)
+                     continue;
+ 
+-                double b = sp[0] / 255.0;
+-                double g = sp[1] / 255.0;
+-                double r = sp[2] / 255.0;
++                double b = avf_osd_channel(hdr, sp[0], sp[3]);
++                double g = avf_osd_channel(hdr, sp[1], sp[3]);
++                double r = avf_osd_channel(hdr, sp[2], sp[3]);
+                 double py = kr * r + kg * g + kb * b;
+                 double oldY = yRow[x] >> 6;
+                 yRow[x] = (uint16_t)(clip_u10(oldY * (1.0 - alpha) + yOffset * alpha + yRange * py) << 6);
+@@ -8796,9 +8852,9 @@ static CVPixelBufferRef composite_yuv_frame(struct vo *vo, CVPixelBufferRef vide
+                 if (alpha <= 0.0)
+                     continue;
+ 
+-                double b = sp[0] / 255.0;
+-                double g = sp[1] / 255.0;
+-                double r = sp[2] / 255.0;
++                double b = avf_osd_channel(hdr, sp[0], sp[3]);
++                double g = avf_osd_channel(hdr, sp[1], sp[3]);
++                double r = avf_osd_channel(hdr, sp[2], sp[3]);
+                 double py = kr * r + kg * g + kb * b;
+                 yRow[x] = (uint8_t)clip_u8(yRow[x] * (1.0 - alpha) + yOffset * alpha + yRange * py);
+ 
+@@ -8940,8 +8996,12 @@ static CVPixelBufferRef render_video_geometry_frame(struct vo *vo,
+     return outputBuffer;
+ }
+ 
+-// Composite subtitle onto video frame using Core Image (GPU) - HDR compatible
+-static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuffer)
++// Composite subtitle onto video frame using Core Image (GPU) - HDR compatible.
++// ours: the buffer is this VO's own upload. One of VideoToolbox's may be what
++// later frames are predicted from, and is the frame mpv holds for a redraw, so
++// it is never drawn into.
++static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuffer,
++                                        bool ours)
+ {
+     struct priv *p = vo->priv;
+ 
+@@ -8950,7 +9010,8 @@ static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuf
+ 
+     OSType sourceFormat = CVPixelBufferGetPixelFormatType(videoBuffer);
+     if (is_biplanar_yuv_format(sourceFormat)) {
+-        CVPixelBufferRef composited = composite_yuv_frame(vo, videoBuffer, sourceFormat, true);
++        CVPixelBufferRef composited = ours
++            ? composite_yuv_frame(vo, videoBuffer, sourceFormat, true) : NULL;
+         if (composited)
+             return composited;
+ 
+@@ -8959,7 +9020,8 @@ static CVPixelBufferRef composite_frame(struct vo *vo, CVPixelBufferRef videoBuf
+             return composited;
+     }
+ 
+-    if (!p->cachedSubtitleImage)
++    // A background app's GPU work fails, and would leave the frame unpainted.
++    if (!p->cachedSubtitleImage || atomic_load(&p->app_inactive))
+         return NULL;
+ 
+     return render_video_geometry_frame(vo, videoBuffer, true);
+@@ -9358,9 +9420,20 @@ static CMSampleBufferRef create_video_sample_buffer(struct vo *vo, mp_image_t *m
+             needsRelease = true;
+         }
+ 
+-        if (!needsRelease && !applyGeometry && should_composite_into_video(p)) {
++        // A Dolby Vision frame goes out as it is, without the subtitle, for the
++        // reason given above for the zoom: what is drawn into it is no longer
++        // what its RPU describes.
++        bool composite = !needsRelease && !applyGeometry && should_composite_into_video(p);
++        if (composite && CVBufferGetAttachment(pixbuf, CFSTR("DolbyVisionRPUData"), NULL)) {
++            composite = false;
++            if (p->has_subtitle && !p->dovi_composite_skip_logged) {
++                MP_WARN(vo, "Dolby Vision frame; subtitles are not drawn into it\n");
++                p->dovi_composite_skip_logged = true;
++            }
++        }
++        if (composite) {
+             // In compositing modes, composite the subtitle rendered for this flip.
+-            CVPixelBufferRef composited = composite_frame(vo, pixbuf);
++            CVPixelBufferRef composited = composite_frame(vo, pixbuf, pixbufNeedsRelease);
+             if (composited && should_use_frame_space_osd(p) &&
+                 (CVPixelBufferGetWidth(composited) != CVPixelBufferGetWidth(pixbuf) ||
+                  CVPixelBufferGetHeight(composited) != CVPixelBufferGetHeight(pixbuf))) {

@@ -1,0 +1,31 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:00:00 +0000
+Subject: [PATCH] vo_avfoundation: tag SD and P3 primaries
+
+Core Video makes no colour space from attachments without primaries, and only
+BT.709 and BT.2020 were mapped: SD decoded in software (and untagged SD from
+VideoToolbox) and P3 went out without one, and their subtitles too (test
+test_avf_color_tags.sh).
+---
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index d59301a..9183ea0 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -5497,6 +5497,17 @@ static bool create_output_pool(struct vo *vo, int w, int h, OSType outputFormat)
+ static CFStringRef get_cv_color_primaries(enum pl_color_primaries primaries)
+ {
+     switch (primaries) {
++    // Without these CVImageBufferCreateColorSpaceFromAttachments() makes no
++    // colour space, and SD and P3 pictures went out without one.
++    case PL_COLOR_PRIM_BT_601_525:
++        return kCVImageBufferColorPrimaries_SMPTE_C;
++    case PL_COLOR_PRIM_BT_601_625:
++    case PL_COLOR_PRIM_EBU_3213:
++        return kCVImageBufferColorPrimaries_EBU_3213;
++    case PL_COLOR_PRIM_DCI_P3:
++        return kCVImageBufferColorPrimaries_DCI_P3;
++    case PL_COLOR_PRIM_DISPLAY_P3:
++        return kCVImageBufferColorPrimaries_P3_D65;
+     case PL_COLOR_PRIM_BT_709:
+         return kCVImageBufferColorPrimaries_ITU_R_709_2;
+     case PL_COLOR_PRIM_BT_2020:
