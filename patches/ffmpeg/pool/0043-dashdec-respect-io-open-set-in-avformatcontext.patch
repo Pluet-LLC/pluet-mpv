@@ -1,0 +1,47 @@
+From fbc400364257b7b9d17572165400f7d4b52dc68c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Kacper=20Michaj=C5=82ow?= <kasper93@gmail.com>
+Date: Mon, 11 May 2026 09:07:59 +0000
+Subject: [PATCH] avformat/dashdec: respect io_open set in AVFormatContext
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+io_open_default() will call internal impl if needed, don't call it
+directly.
+
+Signed-off-by: Kacper Michajłow <kasper93@gmail.com>
+---
+ libavformat/dashdec.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
+index 1f59d3a..f2ddec4 100644
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -446,7 +446,7 @@ static int open_url(AVFormatContext *s, AVIOContext **pb, const char *url,
+     av_freep(pb);
+     av_dict_copy(&tmp, *opts, 0);
+     av_dict_copy(&tmp, opts2, 0);
+-    ret = ffio_open_whitelist(pb, url, AVIO_FLAG_READ, c->interrupt_callback, &tmp, s->protocol_whitelist, s->protocol_blacklist);
++    ret = s->io_open(s, pb, url, AVIO_FLAG_READ, &tmp);
+     if (ret >= 0) {
+         // update cookies on http response with setcookies.
+         char *new_cookies = NULL;
+@@ -1234,7 +1234,7 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
+         close_in = 1;
+ 
+         av_dict_copy(&opts, c->avio_opts, 0);
+-        ret = ffio_open_whitelist(&in, url, AVIO_FLAG_READ, c->interrupt_callback, &opts, s->protocol_whitelist, s->protocol_blacklist);
++        ret = s->io_open(s, &in, url, AVIO_FLAG_READ, &opts);
+         av_dict_free(&opts);
+         if (ret < 0)
+             return ret;
+@@ -1377,7 +1377,7 @@ cleanup:
+ 
+     av_bprint_finalize(&buf, NULL);
+     if (close_in) {
+-        avio_close(in);
++        ff_format_io_close(s, &in);
+     }
+     return ret;
+ }

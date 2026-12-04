@@ -1,0 +1,231 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:00:00 +0000
+Subject: [PATCH] hls, dashdec: the playlist's other requests take its
+ certificate check
+
+The requests an HLS playlist or a DASH manifest leads to (segments, keys,
+initialization sections, other playlists, reloads) were opened with the
+url options ffio_copy_url_options() copies (headers, user agent, cookies,
+proxy, timeout), which have no certificate check options: tls_verify,
+ca_file, cert_file and key_file stayed at their defaults there, whatever
+the playlist's own request was opened with.
+
+They now take them: from the playlist's own request when libavformat
+opened it over http(s) (ff_http_copy_tls_options(), from the options the
+http context was opened with), and from the demuxer's new options of the
+same names, which a caller that reads the playlist through its own
+AVIOContext (mpv) passes to avformat_open_input() with the rest of its
+network options. Those win; tls_verify -1 (the default) and empty strings
+leave a value alone. verifyhost is a single host's and is not carried.
+---
+ libavformat/avio_internal.h | 10 ++++++++++
+ libavformat/aviobuf.c       | 30 ++++++++++++++++++++++++++++++
+ libavformat/dashdec.c       | 15 +++++++++++++++
+ libavformat/hls.c           | 15 +++++++++++++++
+ libavformat/http.c          | 22 ++++++++++++++++++++++
+ libavformat/http.h          | 10 ++++++++++
+ 6 files changed, 102 insertions(+)
+
+diff --git a/libavformat/avio_internal.h b/libavformat/avio_internal.h
+index 7d4756d..79941ac 100644
+--- a/libavformat/avio_internal.h
++++ b/libavformat/avio_internal.h
+@@ -241,6 +241,16 @@ int ffio_fdopen(AVIOContext **s, struct URLContext *h);
+  */
+ int ffio_copy_url_options(AVIOContext* pb, AVDictionary** avio_opts);
+ 
++/**
++ * Write the certificate check options for the requests a playlist or
++ * manifest leads to into the given dictionary: those its own request was
++ * opened with (when pb is an http(s) URLContext), overridden by the ones
++ * given to the demuxer (verify < 0 and NULL or empty strings: not given).
++ */
++int ffio_copy_tls_options(AVIOContext *pb, int verify, const char *ca_file,
++                          const char *cert_file, const char *key_file,
++                          AVDictionary **avio_opts);
++
+ /**
+  * Open a write-only fake memory stream. The written data is not stored
+  * anywhere - this is only used for measuring the amount of data
+diff --git a/libavformat/aviobuf.c b/libavformat/aviobuf.c
+index 9041280..ab1d5e8 100644
+--- a/libavformat/aviobuf.c
++++ b/libavformat/aviobuf.c
+@@ -28,8 +28,12 @@
+ #include "libavutil/opt.h"
+ #include "libavutil/avassert.h"
+ #include "libavcodec/defs.h"
++#include "config_components.h"
+ #include "avio.h"
+ #include "avio_internal.h"
++#if CONFIG_HTTP_PROTOCOL || CONFIG_HTTPS_PROTOCOL
++#include "http.h"
++#endif
+ #include "internal.h"
+ #include <stdarg.h>
+ 
+@@ -1012,6 +1016,32 @@ int ffio_copy_url_options(AVIOContext* pb, AVDictionary** avio_opts)
+     return ret;
+ }
+ 
++int ffio_copy_tls_options(AVIOContext *pb, int verify, const char *ca_file,
++                          const char *cert_file, const char *key_file,
++                          AVDictionary **avio_opts)
++{
++    const struct { const char *key, *value; } given[] = {
++        { "ca_file",   ca_file   },
++        { "cert_file", cert_file },
++        { "key_file",  key_file  },
++    };
++    int ret = 0;
++
++#if CONFIG_HTTP_PROTOCOL || CONFIG_HTTPS_PROTOCOL
++    if (pb && (ret = ff_http_copy_tls_options(ffio_geturlcontext(pb), avio_opts)) < 0)
++        return ret;
++#endif
++    if (verify >= 0 && (ret = av_dict_set_int(avio_opts, "tls_verify", verify, 0)) < 0)
++        return ret;
++    for (int i = 0; i < FF_ARRAY_ELEMS(given); i++) {
++        if (!given[i].value || !given[i].value[0])
++            continue;
++        if ((ret = av_dict_set(avio_opts, given[i].key, given[i].value, 0)) < 0)
++            return ret;
++    }
++    return 0;
++}
++
+ static void update_checksum(AVIOContext *s)
+ {
+     if (s->update_checksum && s->buf_ptr > s->checksum_ptr) {
+diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
+index f2ddec4..698cfcd 100644
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -154,6 +154,10 @@ typedef struct DASHContext {
+     AVDictionary *avio_opts;
+     int max_url_size;
+     char *cenc_decryption_key;
++    int tls_verify;
++    char *ca_file;
++    char *cert_file;
++    char *key_file;
+ 
+     /* Flags for init section*/
+     int is_init_section_common_video;
+@@ -2034,6 +2038,9 @@ static int dash_read_header(AVFormatContext *s)
+ 
+     if ((ret = ffio_copy_url_options(s->pb, &c->avio_opts)) < 0)
+         return ret;
++    if ((ret = ffio_copy_tls_options(s->pb, c->tls_verify, c->ca_file, c->cert_file,
++                                     c->key_file, &c->avio_opts)) < 0)
++        return ret;
+ 
+     if ((ret = parse_manifest(s, s->url, s->pb)) < 0)
+         return ret;
+@@ -2355,6 +2362,14 @@ static const AVOption dash_options[] = {
+         {.str = "aac,m4a,m4s,m4v,mov,mp4,webm,ts"},
+         INT_MIN, INT_MAX, FLAGS},
+     { "cenc_decryption_key", "Media decryption key (hex)", OFFSET(cenc_decryption_key), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
++    {"tls_verify", "Verify the certificates of the manifest's other requests (segments, manifests; -1: as the manifest's own request)",
++        OFFSET(tls_verify), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 1, FLAGS},
++    {"ca_file", "Certificate authority file for the manifest's other requests",
++        OFFSET(ca_file), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, FLAGS},
++    {"cert_file", "Client certificate file for the manifest's other requests",
++        OFFSET(cert_file), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, FLAGS},
++    {"key_file", "Client private key file for the manifest's other requests",
++        OFFSET(key_file), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, FLAGS},
+     {NULL}
+ };
+ 
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index e3e9849..a232158 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -274,6 +274,10 @@ typedef struct HLSContext {
+     int http_multiple;
+     int http_seekable;
+     int seg_max_retry;
++    int tls_verify;
++    char *ca_file;
++    char *cert_file;
++    char *key_file;
+     AVIOContext *playlist_pb;
+     HLSCryptoContext  crypto_ctx;
+ } HLSContext;
+@@ -2309,6 +2313,9 @@ static int hls_read_header(AVFormatContext *s)
+ 
+     if ((ret = ffio_copy_url_options(s->pb, &c->avio_opts)) < 0)
+         return ret;
++    if ((ret = ffio_copy_tls_options(s->pb, c->tls_verify, c->ca_file, c->cert_file,
++                                     c->key_file, &c->avio_opts)) < 0)
++        return ret;
+ 
+     /* XXX: Some HLS servers don't like being sent the range header,
+        in this case, we need to set http_seekable = 0 to disable
+@@ -3351,6 +3358,14 @@ static const AVOption hls_options[] = {
+         OFFSET(seg_format_opts), AV_OPT_TYPE_DICT, {.str = NULL}, 0, 0, FLAGS},
+     {"seg_max_retry", "Maximum number of times to reload a segment on error.",
+      OFFSET(seg_max_retry), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, FLAGS},
++    {"tls_verify", "Verify the certificates of the playlist's other requests (segments, keys, playlists; -1: as the playlist's own request)",
++        OFFSET(tls_verify), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 1, FLAGS},
++    {"ca_file", "Certificate authority file for the playlist's other requests",
++        OFFSET(ca_file), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, FLAGS},
++    {"cert_file", "Client certificate file for the playlist's other requests",
++        OFFSET(cert_file), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, FLAGS},
++    {"key_file", "Client private key file for the playlist's other requests",
++        OFFSET(key_file), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, FLAGS},
+     {NULL}
+ };
+ 
+diff --git a/libavformat/http.c b/libavformat/http.c
+index b07273f..e64cd00 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -880,6 +880,28 @@ bail_out:
+     return ret;
+ }
+ 
++int ff_http_copy_tls_options(URLContext *h, AVDictionary **dict)
++{
++    static const char *const keys[] = {
++        "tls_verify", "ca_file", "cafile", "cert_file", "key_file", NULL
++    };
++    const HTTPContext *s;
++
++    if (!h || !h->prot || h->prot->url_open2 != http_open)
++        return 0;
++    s = h->priv_data;
++    for (int i = 0; keys[i]; i++) {
++        const AVDictionaryEntry *e = av_dict_get(s->chained_options, keys[i], NULL, 0);
++        int ret;
++        if (!e)
++            continue;
++        ret = av_dict_set(dict, keys[i], e->value, 0);
++        if (ret < 0)
++            return ret;
++    }
++    return 0;
++}
++
+ static int http_accept(URLContext *s, URLContext **c)
+ {
+     int ret;
+diff --git a/libavformat/http.h b/libavformat/http.h
+index d1b6918..1fa1bb8 100644
+--- a/libavformat/http.h
++++ b/libavformat/http.h
+@@ -64,4 +64,14 @@ int ff_http_averror(int status_code, int default_averror);
+ 
+ const char* ff_http_get_new_location(URLContext *h);
+ 
++/**
++ * Copy the certificate check options (tls_verify, ca_file, cert_file,
++ * key_file) an http(s) URLContext was opened with into a dictionary, so
++ * requests it leads to (a playlist's segments) are checked the same way.
++ *
++ * @param h an http or https URLContext; any other protocol copies nothing
++ * @return 0 or a negative AVERROR
++ */
++int ff_http_copy_tls_options(URLContext *h, AVDictionary **dict);
++
+ #endif /* AVFORMAT_HTTP_H */

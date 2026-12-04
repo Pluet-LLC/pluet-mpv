@@ -21,6 +21,10 @@
 # OpenSSL is the TLS backend on apple, android and windows. Linux configures
 # GnuTLS, so tls_openssl.c is not compiled there and this changes nothing.
 0035-tls-openssl-read-ahead.patch
+# With tls_verify on, a server reached by its IP address must have that
+# address in its certificate, as a host name must (test
+# test_tls_certificate_checks.sh). Wherever tls_openssl.c is compiled.
+0390-tls-openssl-check-the-address-of-a-server-reached-by-ip.patch
 # TrueHD passthrough keeps its MAT padding across a seamless-branch timing
 # jump instead of dropping it, which broke the carrier cadence a receiver
 # locks onto (edde746/plezy#2925). Upstream 2db563fac2, in no release through
@@ -32,6 +36,11 @@
 # release/9.1); drop it once the pin carries them. Other architectures, and
 # the Apple slices built without asm (Catalyst), keep the C transform.
 0042-lavu-tx-aarch64-neon-inverse-mdct.patch
+# DASH opens its manifests and segments through the AVFormatContext's
+# io_open, as HLS does, so the caller's own opener (mpv's, with its options)
+# sees them: upstream fbc4003642, in no release through n8.0.1; drop it once
+# the pin carries it.
+0043-dashdec-respect-io-open-set-in-avformatcontext.patch
 # HTTP keeps its connection across seeks instead of opening one per seek:
 # upstream's persistent range requests (on release/9.1; drop 0080 once the pin
 # carries them), and the cases in which a connection must not be reused
@@ -61,3 +70,7 @@
 # HLS pieces (fMP4) with other initialization sections, for mpv 0354 (test
 # test_hls_init_section.sh).
 0314-hls-open-the-mov-demuxer-again-for-another-init-section.patch
+# The requests an HLS playlist or a DASH manifest leads to take its
+# certificate check options (test test_tls_certificate_checks.sh). After
+# 0043.
+0391-hls-dashdec-the-playlist-s-other-requests-take-its-certificate-check.patch

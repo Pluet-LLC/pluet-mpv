@@ -1,0 +1,41 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:00:00 +0000
+Subject: [PATCH] tls_openssl: check the address of a server reached by its
+ IP address
+
+With tls_verify on, the name to check was set (SSL_set1_host) only for host
+names. A server reached by its IP address (https://192.168.1.20:8920) now has
+that address checked too: it goes to X509_VERIFY_PARAM_set1_ip_asc, and a
+certificate without it as an IP subjectAltName is refused as for a wrong host
+name. The GnuTLS backend already checked it (gnutls_x509_crt_check_hostname).
+A verifyhost option that is a name is checked as a name.
+---
+ libavformat/tls_openssl.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
+index 16783e3..bbcc319 100644
+--- a/libavformat/tls_openssl.c
++++ b/libavformat/tls_openssl.c
+@@ -968,6 +968,21 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+             ret = AVERROR_EXTERNAL;
+             goto fail;
+         }
++    } else if (!c->listen && c->verify) {
++        // A server reached by its address: its certificate must name that
++        // address (an IP subjectAltName), as the GnuTLS backend checks it
++        // (gnutls_x509_crt_check_hostname); without this any certificate a
++        // trusted root signed was taken. A host option that is a name is
++        // checked as a name.
++        if (!X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(p->ssl), c->host)) {
++            ERR_clear_error();
++            if (!SSL_set1_host(p->ssl, c->host)) {
++                av_log(h, AV_LOG_ERROR, "Failed to set the address for TLS/SSL verification: %s\n",
++                    openssl_get_error(p));
++                ret = AVERROR_EXTERNAL;
++                goto fail;
++            }
++        }
+     }
+     ret = c->listen ? SSL_accept(p->ssl) : SSL_connect(p->ssl);
+     if (ret == 0) {
