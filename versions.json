@@ -322,7 +322,7 @@
       "kind": "prebuilt",
       "version": "3.3.5",
       "url": "https://github.com/mpvkit/openssl-build/releases/download/3.3.5/openssl-all.zip",
-      "provenance": "Apple prebuilt; its archive hash is recorded in overrides.apple.",
+      "provenance": "mpvkit's Apple prebuilt, which the apple group used up to engine-99. No group links it now: overrides.apple builds OpenSSL from source, as android and windows do.",
       "upstream": {
         "url": "https://github.com/openssl/openssl",
         "ref": "openssl-3.3.5",
@@ -353,8 +353,12 @@
           "provenance": "TLS backend of the android ffmpeg, replacing mbedTLS 3.6.5 (edde746/plezy#2643). On a 32-bit Fire TV Stick 4K Max core the libavformat HTTPS read path cost 31.8 cycles/byte with mbedTLS, which offers ChaCha20-Poly1305 first and so gets it from servers that honor client order, and 24.5 when AES-256-GCM is forced, since its GCM runs one 16-byte block per call; OpenSSL's Armv8 assembly negotiates AES-256-GCM at 9.2. Same pin and tag verification as overrides.windows; download.sh clones it without submodules, which are test-only."
         },
         "apple": {
-          "sha256": "8bc37424aa98fdeac17fd00fbeea7b784a39f1f800cc7f9e0c948d3b169c6f2f",
-          "provenance": "Hashed 2026-11-10: the archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 44619276 bytes), equals the sha256 GitHub publishes for that release asset (gh api .../releases/tags/<tag>, assets[].digest). Nothing was unzipped or run. The apple driver now refuses an archive that does not match."
+          "kind": "git",
+          "version": "4.0.4",
+          "url": "https://github.com/openssl/openssl",
+          "ref": "openssl-4.0.4",
+          "commit": "17b1bb350226597ba99c8670164dc63576f0d715",
+          "provenance": "TLS backend of the apple ffmpeg, built from source by the apple driver (BuildOpenSSL) in place of mpvkit/openssl-build's 3.3.5 prebuilt, the newest it publishes: 3.3 was a non-LTS line, and 4.0 offers TLS 1.3's X25519MLKEM768 hybrid by default. 4.0.4 rather than overrides.android's 4.0.3: a security patch release (16 CVEs, the most severe Moderate, among them an out-of-bounds read in TLS 1.3 key-share processing). Official openssl/openssl GitHub annotated tag object 62a68575038f2bbf1483b4f692ba88021a918b87 (openssl-4.0.4, tagged by openssl-machine 2026-12-01) dereferences to this commit; GitHub does not know the signing key, so the tag signature is unverified here. Resolved 2026-12-03 from the GitHub git refs API and git ls-remote. Its gitlinks are the same eleven test-only trees as 4.0.3's, and the driver clones without submodules. From 4.0.3, ssl/t1_lib.c changes only Suite B group tuples, a guard for groups with no TLS range and tls1_set_sigalgs_list's ctx: the default ClientHello still offers 4.0.3's signature algorithms (plezy#2604)."
         }
       }
     },

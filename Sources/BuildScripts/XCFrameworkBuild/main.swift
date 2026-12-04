@@ -29,7 +29,7 @@ do {
         BuildZvbi(),
 
         // ffmpeg
-        ZipBaseBuild(library: .openssl),
+        BuildOpenSSL(),
         ZipBaseBuild(library: .libuavs3d),
         ZipBaseBuild(library: .libdovi),
         BuildVulkan(),
@@ -682,6 +682,153 @@ private class BuildFFMPEG: BaseBuild {
         "--enable-filter=vflip_vulkan", "--enable-filter=xfade_vulkan",
     ]
 
+}
+
+/// OpenSSL from source, FFmpeg's TLS backend (versions.json overrides.apple):
+/// mpvkit publishes no Apple build newer than 3.3.5. Static libssl and
+/// libcrypto with their headers, in the Libssl and Libcrypto XCFrameworks
+/// the 3.3.5 prebuilt had. Its options are that prebuilt's (no-async,
+/// no-shared, no-dso; ENGINE is gone in 4.0) plus nothing FFmpeg calls: no
+/// apps, tests, docs, loadable modules or config file, and no source file
+/// names in the error queue. Every algorithm and protocol the prebuilt had
+/// stays.
+private class BuildOpenSSL: BaseBuild {
+    init() {
+        super.init(library: .openssl)
+    }
+
+    /// A shallow clone of the pinned tag without its submodules, which are
+    /// test-only, checked against the pinned commit. No patches.
+    override func beforeBuild() throws {
+        if FileManager.default.fileExists(atPath: directoryURL.path) {
+            if (try? BuildInputs.verifyCommit(of: directoryURL, library: library)) != nil {
+                return
+            }
+            print("\(library.rawValue) checkout is not at the pinned commit; cloning again")
+            try FileManager.default.removeItem(at: directoryURL)
+        }
+        guard let ref = Versions.pin(library.canonicalName).ref else {
+            throw BuildInputError(message: "versions.json records no ref for openssl")
+        }
+        try Utility.launch(path: "/usr/bin/git", arguments: [
+            "-c", "advice.detachedHead=false", "clone", "--depth", "1", "--branch", ref, library.url, directoryURL.path,
+        ])
+        do {
+            try BuildInputs.verifyCommit(of: directoryURL, library: library)
+        } catch {
+            try? FileManager.default.removeItem(at: directoryURL)
+            throw error
+        }
+    }
+
+    override func frameworks() throws -> [String] {
+        ["libssl", "libcrypto"]
+    }
+
+    /// OpenSSL is on Apple's list of commonly used SDKs, which carry a
+    /// privacy manifest of their own. It collects and tracks nothing; it
+    /// reads file metadata (stat, fstat) when it loads a certificate file,
+    /// the one FFmpeg's tls-ca-file names inside the app (C617.1).
+    override func createFramework(framework: String, platform: PlatformType) throws -> String? {
+        guard let path = try super.createFramework(framework: framework, platform: platform) else { return nil }
+        let frameworkDir = URL(fileURLWithPath: path)
+        let resources = platform == .macos ? frameworkDir + ["Versions", "A", "Resources"] : frameworkDir
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+        \t<key>NSPrivacyTracking</key>
+        \t<false/>
+        \t<key>NSPrivacyTrackingDomains</key>
+        \t<array/>
+        \t<key>NSPrivacyCollectedDataTypes</key>
+        \t<array/>
+        \t<key>NSPrivacyAccessedAPITypes</key>
+        \t<array>
+        \t\t<dict>
+        \t\t\t<key>NSPrivacyAccessedAPIType</key>
+        \t\t\t<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+        \t\t\t<key>NSPrivacyAccessedAPITypeReasons</key>
+        \t\t\t<array>
+        \t\t\t\t<string>C617.1</string>
+        \t\t\t</array>
+        \t\t</dict>
+        \t</array>
+        </dict>
+        </plist>
+
+        """.write(to: resources + "PrivacyInfo.xcprivacy", atomically: true, encoding: .utf8)
+        return path
+    }
+
+    /// OpenSSL's own darwin targets add `-arch arm64` or `-arch x86_64`. tvOS
+    /// arm64e has none, so it gets a target of its own without assembly, as
+    /// the 3.3.5 prebuilt's arm64e slice had none.
+    private func target(arch: ArchType) -> String {
+        switch arch {
+        case .arm64: return "darwin64-arm64"
+        case .x86_64: return "darwin64-x86_64"
+        case .arm64e: return "pluet-darwin-arm64e"
+        }
+    }
+
+    override func build(platform: PlatformType, arch: ArchType) throws {
+        let buildURL = scratch(platform: platform, arch: arch)
+        try? FileManager.default.removeItem(at: buildURL)
+        try FileManager.default.createDirectory(at: buildURL, withIntermediateDirectories: true, attributes: nil)
+        let config = buildURL + "pluet.conf"
+        try """
+        my %targets = (
+            "pluet-darwin-arm64e" => {
+                inherit_from => [ "darwin-common" ],
+                CFLAGS       => add("-Wall"),
+                lib_cppflags => add("-DL_ENDIAN"),
+                bn_ops       => "SIXTY_FOUR_BIT_LONG",
+            },
+        );
+
+        """.write(to: config, atomically: true, encoding: .utf8)
+        var environ = environment(platform: platform, arch: arch)
+        // OpenSSL takes CC and CFLAGS; the driver's CPPFLAGS repeat CFLAGS and
+        // its LDFLAGS link C++, which static libraries do not need.
+        environ["CPPFLAGS"] = nil
+        environ["CXXFLAGS"] = nil
+        environ["ASMFLAGS"] = nil
+        environ["LDFLAGS"] = nil
+        // OpenSSL stamps "built on: <date>" into libcrypto; mkbuildinf.pl takes
+        // SOURCE_DATE_EPOCH instead of the clock, so a rebuild reproduces its
+        // bytes. 2020-01-01, the mtime the packaged archives carry, as android.
+        environ["SOURCE_DATE_EPOCH"] = "1577836800"
+        // The installed paths (OPENSSLDIR, MODULESDIR) are compiled in. They
+        // name no build machine: /usr, installed under DESTDIR and moved.
+        try Utility.launch(path: "/usr/bin/perl", arguments: [
+            (directoryURL + "Configure").path, target(arch: arch), "--config=\(config.path)",
+            "--prefix=/usr", "--openssldir=/usr/ssl", "--libdir=lib", "--release",
+            "no-shared", "no-module", "no-legacy", "no-dso", "no-async", "no-autoload-config",
+            "no-apps", "no-tests", "no-docs", "no-filenames",
+        ], currentDirectoryURL: buildURL, environment: environ)
+        try Utility.launch(path: "/usr/bin/make", arguments: ["-j8", "build_libs"],
+                           currentDirectoryURL: buildURL, environment: environ)
+        let destdir = buildURL + "destdir"
+        try Utility.launch(path: "/usr/bin/make", arguments: ["install_dev", "DESTDIR=\(destdir.path)"],
+                           currentDirectoryURL: buildURL, environment: environ)
+        let prefix = thinDir(platform: platform, arch: arch)
+        try? FileManager.default.removeItem(at: prefix)
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true, attributes: nil)
+        for name in ["include", "lib"] {
+            try FileManager.default.moveItem(at: destdir + ["usr", name], to: prefix + name)
+        }
+        // Consumers (FFmpeg's configure) find the headers and libraries
+        // through these, whose other paths derive from prefix.
+        for file in Utility.listAllFiles(in: prefix + ["lib", "pkgconfig"]) where file.pathExtension == "pc" {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            try text.replacingOccurrences(of: "(?m)^prefix=/usr$", with: "prefix=\(prefix.path)",
+                                          options: .regularExpression)
+                .write(to: file, atomically: true, encoding: .utf8)
+        }
+        try? FileManager.default.removeItem(at: destdir)
+    }
 }
 
 /// libplacebo from source: mpv 0.42 needs 7.387.0 or newer and there is no
