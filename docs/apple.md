@@ -19,6 +19,17 @@ of everything built here, ship as the `_MPVKit` target's resources
 `MPVKit__MPVKit.bundle/licenses/`; see
 [Licence texts](../README.md#licence-texts).
 
+## Pinning binaries by hand
+
+When `Package.swift` is pointed at assets uploaded by hand (a Mac build
+published to a `binaries-<commit>` prerelease), each checksum is the SHA-256
+of the zip as uploaded. Before pushing the pin, run `make check-pins`
+(`scripts/check_package_checksums.py`): it compares every binary target's
+checksum with its release asset's SHA-256 and fails on any difference, which
+SwiftPM would otherwise only report on a clean cache. `--download` hashes the
+downloaded bytes instead of reading the release's asset records. The Release
+workflow runs it too.
+
 ## Testing a local build in the Demo apps
 
 The Demo projects (`Demo/Demo.xcworkspace`) reference this package by local

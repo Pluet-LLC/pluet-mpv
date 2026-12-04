@@ -28,6 +28,11 @@ jobs:
 
       # Refuse to tag a commit whose Package.swift does not match the binaries
       # published for it: the tag would ship URLs nobody can resolve.
+      # Every Package.swift checksum must equal the SHA-256 of the asset its URL
+      # names, or SwiftPM refuses the package on a clean cache.
+      - name: Check Package.swift checksums against the published assets
+        run: python3 scripts/check_package_checksums.py
+
       - name: Verify binaries match this commit
         run: python3 scripts/keys.py verify --platform-group apple
 

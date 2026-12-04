@@ -1,6 +1,6 @@
 # make only accept argument format: xxxx=xxxx, other format will treat as a target.
 # add [enable-debug] to .PHONY can ignore target not exist error.
-.PHONY: help build clean enable-debug use-prebuilt
+.PHONY: help build clean check-pins enable-debug use-prebuilt
 
 help:
 	@echo "Usage: make [target]"
@@ -13,10 +13,14 @@ help:
 	@echo "                            use-prebuilt              Restore self-built libraries outside libs= from the published"
 	@echo "                                                      content-addressed binaries recorded in artifacts.json"
 	@echo "  clean                 Clean the build artifacts"
+	@echo "  check-pins            Check every Package.swift checksum against its published asset"
 	@echo "  help                  Display this help message"
 
 build:
 	swift run --build-path ./.build --package-path Sources/BuildScripts build $(filter-out $@,$(MAKECMDGOALS)) $(MAKEFLAGS)
+
+check-pins:
+	python3 scripts/check_package_checksums.py
 
 clean:
 	@find . -name '.build' -type d -exec rm -rf {} +
