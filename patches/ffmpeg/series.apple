@@ -34,6 +34,11 @@
 # file is handed to Apple's SecTrust for the host name (as curl's
 # --with-apple-sectrust): roots the device trusts are honoured.
 0303-tls-openssl-apple-sectrust-fallback.patch
+# The system check gets the address of a server reached by IP as its name,
+# as OpenSSL does since 0390 (test test_tls_certificate_checks.sh covers
+# 0390; SecTrust's own matching of IP entries is checked by hand, see the
+# patch).
+0392-tls-openssl-apple-the-system-trust-check-takes-the-address-too.patch
 # Dolby Vision profile 10 (AV1): the RPU exported in HEVC's layout, and
 # attached to VideoToolbox frames as a Dolby Vision HEVC session's output
 # carries it (test test_dovi_rpu_layers.sh).

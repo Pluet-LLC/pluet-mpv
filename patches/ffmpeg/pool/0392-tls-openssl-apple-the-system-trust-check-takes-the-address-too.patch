@@ -1,0 +1,34 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:00:00 +0000
+Subject: [PATCH] tls_openssl: on Apple, the system trust check takes the
+ address too
+
+0303 handed SecTrust no name for a server reached by its IP address, so the
+system check, which runs when OpenSSL's fails, looked at the chain alone. It
+now gets the name OpenSSL checked (0390): the address, which SecTrust's SSL
+policy matches against the certificate's IP entries, or a verifyhost name.
+
+Checked on macOS 27 with SecTrustEvaluateWithError on public chains reached
+by address: 1.1.1.1's for 1.1.1.1 and 1.0.0.1 accepted; github.com's for its
+address and 1.1.1.1's for 9.9.9.9 refused ("certificate name does not match
+input").
+---
+ libavformat/tls_openssl.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
+index 8fce3db..3c11fda 100644
+--- a/libavformat/tls_openssl.c
++++ b/libavformat/tls_openssl.c
+@@ -1011,7 +1011,10 @@ static int verify_with_sectrust_fallback(X509_STORE_CTX *store_ctx, void *arg)
+     err = X509_STORE_CTX_get_error(store_ctx);
+     av_log(h, AV_LOG_VERBOSE, "TLS: %s not verified by the CA file (%s); asking the system\n",
+            c->host, X509_verify_cert_error_string(err));
+-    if (sectrust_accepts(h, store_ctx, c->numerichost ? NULL : c->host)) {
++    // The name OpenSSL checked (0390): a host name, or the address of a
++    // server reached by IP, which SecTrust's SSL policy matches against the
++    // certificate's IP entries.
++    if (sectrust_accepts(h, store_ctx, c->host)) {
+         X509_STORE_CTX_set_error(store_ctx, X509_V_OK);
+         av_log(h, AV_LOG_INFO, "TLS: %s verified by the system trust store\n", c->host);
+         return 1;
