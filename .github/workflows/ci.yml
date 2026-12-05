@@ -157,6 +157,11 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_hls_discontinuity.sh', str(dest)], check=True)
                 # 0310: HLS segments whose requests fail (series.common).
                 subprocess.run(['bash', 'scripts/test_hls_retry.sh', str(dest)], check=True)
+                # 0314: HLS pieces with other initialization sections, and
+                # 0320: the segments of an encoder that starts again
+                # (series.common).
+                subprocess.run(['bash', 'scripts/test_hls_init_section.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_hls_encoder_runs.sh', str(dest)], check=True)
                 # The RPU check before libdovi, over libdovi's own test RPUs
                 # (clones the dovi_tool commit versions.json pins).
                 subprocess.run(['bash', 'scripts/test_dovi_rpu_check.sh', str(dest)], check=True)

@@ -70,6 +70,14 @@
 # HLS pieces (fMP4) with other initialization sections, for mpv 0354 (test
 # test_hls_init_section.sh).
 0314-hls-open-the-mov-demuxer-again-for-another-init-section.patch
+# HLS (fMP4) from a server that starts an encoder for each segment it has
+# not made and places each run only in the initialization section it serves
+# while the run goes (Emby): every segment at its place in the film, read
+# through, after a seek and after a warm-up started a run (test
+# test_hls_encoder_runs.sh). After 0314, which opens the demuxer again for
+# the run's section. 0320, not 0317: the app's Windows engine has an FFmpeg
+# 0317 of its own.
+0320-hls-place-the-segments-of-an-encoder-that-starts-again.patch
 # The requests an HLS playlist or a DASH manifest leads to take its
 # certificate check options (test test_tls_certificate_checks.sh). After
 # 0043.

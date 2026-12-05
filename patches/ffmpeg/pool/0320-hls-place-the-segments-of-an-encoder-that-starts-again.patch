@@ -1,0 +1,700 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:00:00 +0000
+Subject: [PATCH] avformat/hls: place the segments of an encoder that starts again
+
+A server that converts a stream as it is asked for it (Emby 4.10 with
+SegmentContainer=mp4) starts an encoder run for each segment it has not made
+yet. The fragments of every run start their decode times at 0, and where the
+run starts in the film is only in the initialization section the server serves
+while that run goes, as an empty edit at the start of each track's edit list.
+The next run replaces that section; the segments made before stay as they were
+made, on their own run's clock. The run an initialization request starts makes
+the first segment only, so the second segment always starts another.
+
+The mov demuxer reads one section per opening, so the picture jumped back at
+the second segment, and after a seek the segment was placed by whichever
+section the server had at that moment: its packets never reached the seek's
+target, and nothing was shown (a quality switch, whose warm-up started a run
+at the position, put the first segment there too).
+
+The first fragment of each segment (fMP4 behind an EXT-X-MAP, in a VOD
+playlist) is read before the demuxer sees it. Decode times that go on mean the
+run before it goes on (a server whose fragments carry their own time never
+gets further: nothing else is read or asked for). A segment whose fragment
+starts at 0 started a run: the section is asked for again after it, and kept
+for that run. After a seek into a segment made before, the run this demuxer
+saw make it gives its section. A section that puts a segment far from where
+the playlist says is another run's: the one kept for the run that starts at
+the segment, or, for the first segment, the section without its empty edits
+(all tracks of the stream start there); a segment of a run never seen is put
+where the playlist says, with a warning. 0314 opens the demuxer again when the
+section changes; it now compares with the section the demuxer was opened with
+after each opening, and after the segment has been asked for.
+
+Upstream (master 2026-12) reads the section once. For the app's Emby streams
+(test_hls_encoder_runs.sh).
+---
+ libavformat/hls.c | 571 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 562 insertions(+), 9 deletions(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index e3e9849..442568d 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -96,6 +96,16 @@ struct discontinuity {
+     int64_t offset;
+ };
+ 
++/* An encoder run a server started for a segment it had not made (0320): the
++ * first segment it made, the last one read since, and the initialization
++ * section that says where it starts. */
++struct job {
++    int64_t first;
++    int64_t last;
++    uint8_t *init;
++    unsigned int init_len;
++};
++
+ struct rendition;
+ 
+ enum PlaylistType {
+@@ -157,6 +167,20 @@ struct playlist {
+     unsigned int opened_init_len;
+     int     other_init;
+ 
++    /* The first bytes of the open segment, read up to its first moof (0320),
++     * given out after the initialization section. */
++    uint8_t *peek_buf;
++    unsigned int peek_buf_size;
++    unsigned int peek_len;
++    unsigned int peek_off;
++    /* Segments whose fragments start a clock at 0 for each encoder run, which
++     * only the initialization section served at the time places (0320): the
++     * runs seen, and the one being read (-1: none known). */
++    int     job_relative;
++    struct job *jobs;
++    int     n_jobs;
++    int     cur_job;
++
+     char key_url[MAX_URL_SIZE];
+     uint8_t key[16];
+ 
+@@ -286,6 +310,8 @@ static void forget_discontinuity(struct playlist *pls)
+     pls->at_discontinuity = 0;
+     pls->other_init       = 0;
+     pls->holding          = 0;
++    pls->peek_len         = 0;
++    pls->peek_off         = 0;
+     for (int i = 0; i < pls->nb_held; i++)
+         av_packet_free(&pls->held[i]);
+     pls->nb_held = 0;
+@@ -337,6 +363,10 @@ static void free_playlist_list(HLSContext *c)
+         ff_id3v2_free_extra_meta(&pls->id3_deferred_extra);
+         av_freep(&pls->init_sec_buf);
+         av_freep(&pls->opened_init);
++        av_freep(&pls->peek_buf);
++        for (int j = 0; j < pls->n_jobs; j++)
++            av_freep(&pls->jobs[j].init);
++        av_freep(&pls->jobs);
+         av_packet_free(&pls->pkt);
+         av_freep(&pls->pb.pub.buffer);
+         ff_format_io_close(c->ctx, &pls->input);
+@@ -394,6 +424,7 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
+     pls->ts_offset = AV_NOPTS_VALUE;
+     pls->seek_timestamp = AV_NOPTS_VALUE;
+     pls->first_read_seq_no = -1;
++    pls->cur_job = -1;
+     forget_discontinuity(pls);
+ 
+     pls->is_id3_timestamped = -1;
+@@ -1593,14 +1624,524 @@ static int other_init_section(struct playlist *pls)
+         !memcmp(pls->opened_init, pls->init_sec_buf, pls->init_sec_data_len))
+         return 0;
+     if (pls->opened_init && pls->ctx && pls->ctx->iformat && pls->n_main_streams &&
+-        strstr(pls->ctx->iformat->name, "mov"))
++        strstr(pls->ctx->iformat->name, "mov")) {
++        /* (The one the demuxer is opened with again.) */
++        av_freep(&pls->opened_init);
++        pls->opened_init     = av_memdup(pls->init_sec_buf, pls->init_sec_data_len);
++        pls->opened_init_len = pls->init_sec_data_len;
+         return 1;
++    }
+     av_freep(&pls->opened_init);
+     pls->opened_init     = av_memdup(pls->init_sec_buf, pls->init_sec_data_len);
+     pls->opened_init_len = pls->init_sec_data_len;
+     return 0;
+ }
+ 
++/* Encoder runs (0320). A server that converts a stream as it is asked for it
++ * (Emby) starts an encoder for a segment it has not made, and the fragments
++ * that run makes start a clock at 0: where the run starts is only in the edit
++ * list of the initialization section, which the server serves for the run
++ * that is going at the time. A segment made before (by another run) keeps its
++ * own clock, and the first segment of the playlist is always the start of a
++ * run at 0. Each segment is placed with its own run's section: the one served
++ * after the segment's answer when the segment starts a run, else the one of
++ * the run seen to make the segments before it. Segments whose fragments
++ * carry their own time (most servers: Jellyfin) are read as before; their
++ * section is never asked for again. */
++
++#define JOB_MAX_TRACKS 16
++#define JOB_MAX_RUNS   64
++/* A run starts at its first segment's place, its first picture up to a frame
++ * after it, or at the keyframe before it when the picture is copied. */
++#define JOB_EARLY (15 * AV_TIME_BASE)
++#define JOB_LATE  (AV_TIME_BASE / 2)
++
++struct job_track {
++    uint32_t id;
++    uint32_t handler;
++    uint32_t timescale;
++    int64_t  empty;       /* leading empty edits, movie time scale */
++    int64_t  media_time;  /* of the first edit that is not empty */
++};
++
++struct job_init {
++    uint32_t timescale;
++    int nb_tracks;
++    struct job_track tracks[JOB_MAX_TRACKS];
++};
++
++/* A box's type and size at p (len bytes left); 0 if there is none whole. */
++static int job_box(const uint8_t *p, int64_t len, uint32_t *type, int64_t *size, int *header)
++{
++    int64_t n;
++
++    if (len < 8)
++        return 0;
++    n       = AV_RB32(p);
++    *type   = AV_RB32(p + 4);
++    *header = 8;
++    if (n == 1) {
++        if (len < 16)
++            return 0;
++        n       = AV_RB64(p + 8);
++        *header = 16;
++    } else if (!n) {
++        n = len;
++    }
++    if (n < *header || n > len)
++        return 0;
++    *size = n;
++    return 1;
++}
++
++static void job_parse_trak(const uint8_t *p, int64_t len, struct job_track *t)
++{
++    uint32_t type;
++    int64_t size;
++    int h;
++
++    for (; job_box(p, len, &type, &size, &h); p += size, len -= size) {
++        const uint8_t *b = p + h;
++        int64_t n = size - h;
++
++        if (type == MKBETAG('t','k','h','d') && n >= (b[0] == 1 ? 24 : 16))
++            t->id = AV_RB32(b + (b[0] == 1 ? 20 : 12));
++        else if (type == MKBETAG('m','d','h','d') && n >= (b[0] == 1 ? 24 : 16))
++            t->timescale = AV_RB32(b + (b[0] == 1 ? 20 : 12));
++        else if (type == MKBETAG('h','d','l','r') && n >= 12)
++            t->handler = AV_RB32(b + 8);
++        else if (type == MKBETAG('e','l','s','t') && n >= 8) {
++            int v1 = b[0] == 1, entry = v1 ? 20 : 12, leading = 1;
++            uint32_t count = AV_RB32(b + 4);
++
++            for (uint32_t i = 0; i < count && 8 + (int64_t)(i + 1) * entry <= n; i++) {
++                const uint8_t *e = b + 8 + i * entry;
++                int64_t duration = v1 ? (int64_t)AV_RB64(e) : AV_RB32(e);
++                int64_t time = v1 ? (int64_t)AV_RB64(e + 8) : (int32_t)AV_RB32(e + 4);
++
++                if (time == -1 && leading) {
++                    t->empty += duration;
++                } else if (leading) {
++                    t->media_time = time;
++                    leading = 0;
++                }
++            }
++        } else if (type == MKBETAG('m','d','i','a') || type == MKBETAG('m','i','n','f') ||
++                   type == MKBETAG('e','d','t','s'))
++            job_parse_trak(b, n, t);
++    }
++}
++
++/* The tracks of an initialization section; 0 if it has none. */
++static int job_parse_init(const uint8_t *p, int64_t len, struct job_init *init)
++{
++    uint32_t type;
++    int64_t size;
++    int h;
++
++    memset(init, 0, sizeof(*init));
++    for (; job_box(p, len, &type, &size, &h); p += size, len -= size) {
++        const uint8_t *b = p + h, *q;
++        int64_t n = size - h, m, sub;
++        uint32_t t;
++        int hh;
++
++        if (type != MKBETAG('m','o','o','v'))
++            continue;
++        for (q = b, m = n; job_box(q, m, &t, &sub, &hh); q += sub, m -= sub) {
++            if (t == MKBETAG('m','v','h','d') && sub - hh >= 24)
++                init->timescale = AV_RB32(q + hh + (q[hh] == 1 ? 20 : 12));
++            else if (t == MKBETAG('t','r','a','k') && init->nb_tracks < JOB_MAX_TRACKS)
++                job_parse_trak(q + hh, sub - hh, &init->tracks[init->nb_tracks++]);
++        }
++    }
++    return init->nb_tracks && init->timescale;
++}
++
++/* Where an initialization section puts the start of a segment whose
++ * fragment starts at these decode times (each in its track's time scale), in
++ * AV_TIME_BASE. Its picture decides, or its first track. */
++static int64_t job_start(const struct job_init *init, const uint32_t *ids, const uint64_t *tfdt, int nb)
++{
++    const struct job_track *t = &init->tracks[0];
++    uint64_t d = 0;
++
++    for (int i = 0; i < init->nb_tracks; i++) {
++        if (init->tracks[i].handler == MKBETAG('v','i','d','e')) {
++            t = &init->tracks[i];
++            break;
++        }
++    }
++    for (int i = 0; i < nb; i++) {
++        if (ids[i] == t->id)
++            d = tfdt[i];
++    }
++    return av_rescale(t->empty, AV_TIME_BASE, init->timescale) +
++           (t->timescale ? av_rescale((int64_t)d - FFMAX(t->media_time, 0), AV_TIME_BASE, t->timescale) : 0);
++}
++
++/* The section again with the leading empty edits of its tracks' edit lists
++ * moved by shift (AV_TIME_BASE), never below 0, or without them (clear). */
++static int job_shift_boxes(AVIOContext *pb, const uint8_t *p, int64_t len, const struct job_init *init,
++                           int64_t shift, int clear, int *trak)
++{
++    uint32_t type;
++    int64_t size;
++    int h, ret;
++
++    for (; job_box(p, len, &type, &size, &h); p += size, len -= size) {
++        const uint8_t *b = p + h;
++        int64_t n = size - h;
++
++        if (type == MKBETAG('m','o','o','v') || type == MKBETAG('t','r','a','k') ||
++            type == MKBETAG('e','d','t','s')) {
++            AVIOContext *sub;
++            uint8_t *buf = NULL;
++            int sub_len;
++
++            if ((ret = avio_open_dyn_buf(&sub)) < 0)
++                return ret;
++            if (type == MKBETAG('t','r','a','k'))
++                (*trak)++;
++            ret = job_shift_boxes(sub, b, n, init, shift, clear, trak);
++            sub_len = avio_close_dyn_buf(sub, &buf);
++            if (ret < 0 || sub_len < 0) {
++                av_free(buf);
++                return ret < 0 ? ret : sub_len;
++            }
++            avio_wb32(pb, sub_len + 8);
++            avio_wb32(pb, type);
++            avio_write(pb, buf, sub_len);
++            av_free(buf);
++        } else if (type == MKBETAG('e','l','s','t') && n >= 8 && *trak > 0 &&
++                   *trak <= init->nb_tracks) {
++            const struct job_track *t = &init->tracks[*trak - 1];
++            int v1 = b[0] == 1, entry = v1 ? 20 : 12, kept = 0, leading = 1;
++            uint32_t count = AV_RB32(b + 4);
++            int64_t empty = t->empty + av_rescale(shift, init->timescale, AV_TIME_BASE);
++
++            if (empty < 0 || clear)
++                empty = 0;
++            if (!v1 && empty > UINT32_MAX)
++                return AVERROR_INVALIDDATA;
++            for (uint32_t i = 0; i < count && 8 + (int64_t)(i + 1) * entry <= n; i++) {
++                const uint8_t *e = b + 8 + i * entry;
++                int64_t time = v1 ? (int64_t)AV_RB64(e + 8) : (int32_t)AV_RB32(e + 4);
++
++                if (time == -1 && leading)
++                    continue;
++                leading = 0;
++                kept++;
++            }
++            avio_wb32(pb, 8 + 8 + (kept + !!empty) * entry);
++            avio_wb32(pb, type);
++            avio_w8(pb, b[0]);
++            avio_wb24(pb, AV_RB24(b + 1));
++            avio_wb32(pb, kept + !!empty);
++            if (empty) {
++                if (v1) {
++                    avio_wb64(pb, empty);
++                    avio_wb64(pb, UINT64_MAX);
++                } else {
++                    avio_wb32(pb, empty);
++                    avio_wb32(pb, UINT32_MAX);
++                }
++                avio_wb32(pb, 1 << 16);
++            }
++            leading = 1;
++            for (uint32_t i = 0; i < count && 8 + (int64_t)(i + 1) * entry <= n; i++) {
++                const uint8_t *e = b + 8 + i * entry;
++                int64_t time = v1 ? (int64_t)AV_RB64(e + 8) : (int32_t)AV_RB32(e + 4);
++
++                if (time == -1 && leading)
++                    continue;
++                leading = 0;
++                avio_write(pb, e, entry);
++            }
++        } else {
++            avio_write(pb, p, size);
++        }
++    }
++    return 0;
++}
++
++static int job_shift(const uint8_t *in, int len, const struct job_init *init, int64_t shift,
++                     int clear, uint8_t **out, int *out_len)
++{
++    AVIOContext *pb;
++    int trak = 0, ret;
++
++    if ((ret = avio_open_dyn_buf(&pb)) < 0)
++        return ret;
++    ret = job_shift_boxes(pb, in, len, init, shift, clear, &trak);
++    *out_len = avio_close_dyn_buf(pb, out);
++    if (ret < 0 || *out_len < 0) {
++        av_freep(out);
++        return ret < 0 ? ret : AVERROR(ENOMEM);
++    }
++    return 0;
++}
++
++/* Read the open segment up to the end of its first moof into peek_buf: the
++ * track ids and decode times of its fragment; 0 if it is not one. */
++static int job_peek(struct playlist *v, struct segment *seg, uint32_t *ids, uint64_t *tfdt)
++{
++    static const int max_peek = 1024 * 1024;
++    int64_t at = 0;
++    int nb = 0;
++
++    v->peek_len = v->peek_off = 0;
++    for (;;) {
++        uint32_t type;
++        int64_t size, want = at + 16;
++        int h, ret;
++
++        if (v->peek_len >= at + 8) {
++            int64_t n = AV_RB32(v->peek_buf + at);
++
++            if (v->peek_len >= at + 16 && n == 1)
++                want = at + AV_RB64(v->peek_buf + at + 8);
++            else if (n >= 8)
++                want = at + n;
++        }
++        if (v->peek_len > at && job_box(v->peek_buf + at, v->peek_len - at, &type, &size, &h)) {
++            if (type == MKBETAG('m','o','o','f')) {
++                const uint8_t *p = v->peek_buf + at + h, *q;
++                int64_t len = size - h, m, sub;
++                uint32_t t;
++                int hh;
++
++                for (; job_box(p, len, &type, &size, &h); p += size, len -= size) {
++                    uint32_t id = 0;
++                    int64_t d = -1;
++
++                    if (type != MKBETAG('t','r','a','f'))
++                        continue;
++                    for (q = p + h, m = size - h; job_box(q, m, &t, &sub, &hh); q += sub, m -= sub) {
++                        if (t == MKBETAG('t','f','h','d') && sub - hh >= 8)
++                            id = AV_RB32(q + hh + 4);
++                        else if (t == MKBETAG('t','f','d','t') && sub - hh >= 8)
++                            d = q[hh] == 1 && sub - hh >= 12 ? (int64_t)AV_RB64(q + hh + 4) : AV_RB32(q + hh + 4);
++                    }
++                    if (d >= 0 && nb < JOB_MAX_TRACKS) {
++                        ids[nb]  = id;
++                        tfdt[nb] = d;
++                        nb++;
++                    }
++                }
++                return nb;
++            }
++            if (type != MKBETAG('s','t','y','p') && type != MKBETAG('s','i','d','x') &&
++                type != MKBETAG('p','r','f','t') && type != MKBETAG('e','m','s','g') &&
++                type != MKBETAG('f','r','e','e') && type != MKBETAG('s','k','i','p'))
++                return 0;
++            at += size;
++            continue;
++        }
++        if (want > max_peek || want <= v->peek_len)
++            return 0;
++        if (want > v->peek_buf_size) {
++            uint8_t *buf = av_fast_realloc(v->peek_buf, &v->peek_buf_size, want);
++
++            if (!buf)
++                return AVERROR(ENOMEM);
++            v->peek_buf = buf;
++        }
++        ret = read_from_url(v, seg, v->peek_buf + v->peek_len, want - v->peek_len);
++        if (ret <= 0)
++            return ret == AVERROR_EOF ? 0 : ret;
++        v->peek_len += ret;
++    }
++}
++
++/* The initialization section as the server serves it now. */
++static int job_fetch_init(HLSContext *c, struct playlist *v, struct segment *seg, uint8_t **out, int *out_len)
++{
++    static const int max_init_section_size = 1024 * 1024;
++    int64_t offset = v->cur_seg_offset, sec_size;
++    AVIOContext *in = NULL;
++    int ret, len = 0;
++
++    *out = NULL;
++    ret = open_input(c, v, seg->init_section, &in);
++    v->cur_seg_offset = offset;
++    if (ret < 0)
++        return ret;
++    sec_size = seg->init_section->size >= 0 ? seg->init_section->size : avio_size(in);
++    if (sec_size <= 0 || sec_size > max_init_section_size)
++        sec_size = max_init_section_size;
++    *out = av_malloc(sec_size);
++    if (!*out) {
++        ff_format_io_close(v->parent, &in);
++        return AVERROR(ENOMEM);
++    }
++    while (len < sec_size) {
++        ret = avio_read(in, *out + len, sec_size - len);
++        if (ret <= 0)
++            break;
++        len += ret;
++    }
++    ff_format_io_close(v->parent, &in);
++    if (!len) {
++        av_freep(out);
++        return ret < 0 ? ret : AVERROR_INVALIDDATA;
++    }
++    *out_len = len;
++    return 0;
++}
++
++static int job_add(struct playlist *v, int64_t first, const uint8_t *init, int len)
++{
++    struct job *j;
++
++    for (int i = 0; i < v->n_jobs; i++) {
++        if (v->jobs[i].first == first) {
++            av_freep(&v->jobs[i].init);
++            v->n_jobs--;
++            memmove(&v->jobs[i], &v->jobs[i + 1], (v->n_jobs - i) * sizeof(*v->jobs));
++            break;
++        }
++    }
++    if (v->n_jobs == JOB_MAX_RUNS) {
++        av_freep(&v->jobs[0].init);
++        v->n_jobs--;
++        memmove(&v->jobs[0], &v->jobs[1], v->n_jobs * sizeof(*v->jobs));
++    }
++    j = av_dynarray2_add((void **)&v->jobs, &v->n_jobs, sizeof(*v->jobs), NULL);
++    if (!j)
++        return AVERROR(ENOMEM);
++    j->first    = j->last = first;
++    j->init     = av_memdup(init, len);
++    j->init_len = len;
++    if (!j->init) {
++        v->n_jobs--;
++        return AVERROR(ENOMEM);
++    }
++    v->cur_job = v->n_jobs - 1;
++    return 0;
++}
++
++/* Give the segment this initialization section (before its data). */
++static int job_use(struct playlist *v, const uint8_t *init, int len)
++{
++    if (v->init_sec_data_len == len && !memcmp(v->init_sec_buf, init, len))
++        return 0;
++    av_fast_malloc(&v->init_sec_buf, &v->init_sec_buf_size, len);
++    if (!v->init_sec_buf) {
++        v->init_sec_data_len = 0;
++        return AVERROR(ENOMEM);
++    }
++    memcpy(v->init_sec_buf, init, len);
++    v->init_sec_data_len        = len;
++    v->init_sec_buf_read_offset = 0;
++    return 0;
++}
++
++/* The segment that was just opened: give it its run's initialization
++ * section. */
++static int job_init_section(HLSContext *c, struct playlist *v, struct segment *seg)
++{
++    uint32_t ids[JOB_MAX_TRACKS];
++    uint64_t tfdt[JOB_MAX_TRACKS];
++    struct job_init init;
++    uint8_t *fetched = NULL, *made = NULL;
++    const uint8_t *use;
++    int nb, zero = 1, fetched_len = 0, made_len = 0, use_len, ret = 0;
++    int64_t idx = v->cur_seq_no - v->start_seq_no, place = 0, start;
++    int after_seek = v->first_read_seq_no < 0;
++
++    v->peek_len = v->peek_off = 0;
++    if (!seg->init_section || !v->finished || v->is_subtitle || !v->init_sec_data_len ||
++        idx < 0 || idx >= v->n_segments)
++        return 0;
++    if ((nb = job_peek(v, seg, ids, tfdt)) <= 0)
++        return nb;
++    for (int i = 0; i < nb; i++)
++        zero &= !tfdt[i];
++    for (int64_t i = 0; i < idx; i++)
++        place += v->segments[i]->duration;
++
++    if (!zero && (!v->job_relative || !after_seek)) {
++        /* Its own time, or the run before it going on. */
++        if (v->cur_job >= 0 && !after_seek)
++            v->jobs[v->cur_job].last = v->cur_seq_no;
++        return 0;
++    }
++    if (!zero) {
++        /* Made before, by a run seen to make the ones before it. */
++        for (int i = v->n_jobs - 1; i >= 0; i--) {
++            if (v->jobs[i].first <= v->cur_seq_no && v->cur_seq_no <= v->jobs[i].last + 1) {
++                v->cur_job = i;
++                v->jobs[i].last = FFMAX(v->jobs[i].last, v->cur_seq_no);
++                av_log(v->parent, AV_LOG_VERBOSE, "Segment %"PRId64" of playlist %d: made by the encoder "
++                       "run from segment %"PRId64"\n", v->cur_seq_no, v->index, v->jobs[i].first);
++                return job_use(v, v->jobs[i].init, v->jobs[i].init_len);
++            }
++        }
++    }
++    if (zero && idx > 0)
++        v->job_relative = 1;
++    /* The run that is going now: this segment's, when it started one. */
++    if (v->job_relative) {
++        if ((ret = job_fetch_init(c, v, seg, &fetched, &fetched_len)) < 0)
++            return ret;
++        use = fetched, use_len = fetched_len;
++    } else {
++        use = v->init_sec_buf, use_len = v->init_sec_data_len;
++    }
++    if (!job_parse_init(use, use_len, &init))
++        goto done;
++    start = job_start(&init, ids, tfdt, nb);
++    /* A run starts at its segment, at most a picture group before where the
++     * playlist puts it; a segment made before by the run going on now is
++     * where the playlist puts it. */
++    if (zero ? start < place - JOB_EARLY || start > place + JOB_LATE
++             : FFABS(start - place) > JOB_LATE) {
++        /* Another run's. */
++        int found = 0;
++
++        for (int i = v->n_jobs - 1; zero && i >= 0 && !found; i--) {
++            if (v->jobs[i].first == v->cur_seq_no) {
++                use = v->jobs[i].init, use_len = v->jobs[i].init_len;
++                v->cur_job = i;
++                found = 1;
++            }
++        }
++        if (!found) {
++            /* The first segment starts the stream, all of its tracks at the
++             * start; another made before by a run not seen goes where the
++             * playlist says. */
++            int clear = !idx && zero;
++
++            if (!clear)
++                av_log(v->parent, AV_LOG_WARNING, "Segment %"PRId64" of playlist %d: its encoder run "
++                       "is not known, placed where the playlist says\n", v->cur_seq_no, v->index);
++            if ((ret = job_shift(use, use_len, &init, place - start, clear, &made, &made_len)) < 0)
++                goto done;
++            use = made, use_len = made_len;
++            v->job_relative = 1;
++            if (zero && (ret = job_add(v, v->cur_seq_no, use, use_len)) < 0)
++                goto done;
++            if (!zero)
++                v->cur_job = -1;
++        }
++    } else if (zero) {
++        if ((ret = job_add(v, v->cur_seq_no, use, use_len)) < 0)
++            goto done;
++    } else {
++        v->cur_job = -1;
++    }
++    if (job_parse_init(use, use_len, &init))
++        av_log(v->parent, AV_LOG_VERBOSE, "Segment %"PRId64" of playlist %d: its encoder run's "
++               "section puts it at %.3f s\n", v->cur_seq_no, v->index,
++               job_start(&init, ids, tfdt, nb) / (double)AV_TIME_BASE);
++    ret = job_use(v, use, use_len);
++done:
++    av_free(fetched);
++    av_free(made);
++    return ret;
++}
++
+ static int64_t default_reload_interval(struct playlist *pls)
+ {
+     return pls->n_segments > 0 ?
+@@ -1803,13 +2344,6 @@ restart:
+ 
+         /* load/update Media Initialization Section, if any */
+         ret = update_init_section(v, seg);
+-        if (!ret && v->init_sec_data_len && !v->init_sec_buf_read_offset &&
+-            other_init_section(v)) {
+-            /* (The demuxer has given out all of the fragments before.) */
+-            v->at_discontinuity = 1;
+-            v->other_init       = 1;
+-            return AVERROR_EOF;
+-        }
+         if (ret) {
+             if (segment_retries < max_segment_retries(c, ret)) {
+                 segment_retries++;
+@@ -1849,8 +2383,19 @@ restart:
+         }
+         segment_retries = 0;
+         just_opened = 1;
++        /* (After the segment's answer: the section its encoder run serves.) */
++        ret = job_init_section(c, v, seg);
+         if (v->first_read_seq_no < 0)
+             v->first_read_seq_no = v->cur_seq_no;
++        if (ret < 0)
++            return ret;
++        if (v->init_sec_data_len && !v->init_sec_buf_read_offset &&
++            other_init_section(v)) {
++            /* (The demuxer has given out all of the fragments before.) */
++            v->at_discontinuity = 1;
++            v->other_init       = 1;
++            return AVERROR_EOF;
++        }
+     }
+ 
+     if (c->http_multiple == -1) {
+@@ -1885,6 +2430,14 @@ restart:
+         return copy_size;
+     }
+ 
++    if (v->peek_off < v->peek_len) {
++        /* Then what was read of the segment to place it */
++        int copy_size = FFMIN(v->peek_len - v->peek_off, buf_size);
++        memcpy(buf, v->peek_buf + v->peek_off, copy_size);
++        v->peek_off += copy_size;
++        return copy_size;
++    }
++
+     seg = current_segment(v);
+     ret = read_from_url(v, seg, buf, buf_size);
+     if (ret > 0) {
+@@ -2460,6 +3013,7 @@ static int hls_read_header(AVFormatContext *s)
+             pls->input_next_requested = 0;
+             pls->cur_seg_offset = 0;
+             pls->cur_init_section = NULL;
++            pls->peek_len = pls->peek_off = 0;
+             /* Reset EOF flag */
+             pls->pb.pub.eof_reached = 0;
+             /* Clear any buffered data */
+@@ -2877,7 +3431,6 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
+     int ret;
+ 
+     pls->other_init = 0;
+-    av_freep(&pls->opened_init); /* this one, when it is read */
+ 
+     pls->ctx->pb = NULL;
+     avformat_close_input(&pls->ctx);
