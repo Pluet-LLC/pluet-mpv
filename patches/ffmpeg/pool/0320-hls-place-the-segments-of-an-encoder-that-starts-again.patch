@@ -27,7 +27,8 @@ saw make it gives its section. A section that puts a segment far from where
 the playlist says is another run's: the one kept for the run that starts at
 the segment, or, for the first segment, the section without its empty edits
 (all tracks of the stream start there); a segment of a run never seen is put
-where the playlist says, with a warning. 0314 opens the demuxer again when the
+where the playlist says, less the encoder's delay its section skips (as a
+run's own section puts it, to within the server's rounding), with a warning. 0314 opens the demuxer again when the
 section changes; it now compares after the segment has been asked for (the
 section can change with its answer), records the section the demuxer was opened
 with each time, and reads that open segment after the reopening rather than
@@ -37,11 +38,11 @@ before the first answer was read hung).
 Upstream (master 2026-12) reads the section once. For the app's Emby streams
 (test_hls_encoder_runs.sh).
 ---
- libavformat/hls.c | 573 +++++++++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 564 insertions(+), 9 deletions(-)
+ libavformat/hls.c | 588 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 579 insertions(+), 9 deletions(-)
 
 diff --git a/libavformat/hls.c b/libavformat/hls.c
-index e3e9849..19674ac 100644
+index e3e9849..f301228 100644
 --- a/libavformat/hls.c
 +++ b/libavformat/hls.c
 @@ -96,6 +96,16 @@ struct discontinuity {
@@ -110,7 +111,7 @@ index e3e9849..19674ac 100644
      forget_discontinuity(pls);
  
      pls->is_id3_timestamped = -1;
-@@ -1593,14 +1624,524 @@ static int other_init_section(struct playlist *pls)
+@@ -1593,14 +1624,539 @@ static int other_init_section(struct playlist *pls)
          !memcmp(pls->opened_init, pls->init_sec_buf, pls->init_sec_data_len))
          return 0;
      if (pls->opened_init && pls->ctx && pls->ctx->iformat && pls->n_main_streams &&
@@ -269,6 +270,19 @@ index e3e9849..19674ac 100644
 +    }
 +    return av_rescale(t->empty, AV_TIME_BASE, init->timescale) +
 +           (t->timescale ? av_rescale((int64_t)d - FFMAX(t->media_time, 0), AV_TIME_BASE, t->timescale) : 0);
++}
++
++/* How much of its picture track's media the edit list skips at the start (an
++ * encoder's delay), in AV_TIME_BASE. */
++static int64_t job_delay(const struct job_init *init)
++{
++    for (int i = 0; i < init->nb_tracks; i++) {
++        const struct job_track *t = &init->tracks[i];
++
++        if (t->handler == MKBETAG('v','i','d','e'))
++            return t->timescale ? av_rescale(FFMAX(t->media_time, 0), AV_TIME_BASE, t->timescale) : 0;
++    }
++    return 0;
 +}
 +
 +/* The section again with the leading empty edits of its tracks' edit lists
@@ -601,13 +615,15 @@ index e3e9849..19674ac 100644
 +        if (!found) {
 +            /* The first segment starts the stream, all of its tracks at the
 +             * start; another made before by a run not seen goes where the
-+             * playlist says. */
++             * playlist says, less the encoder's delay, as a run's own
++             * section puts it. */
 +            int clear = !idx && zero;
 +
 +            if (!clear)
 +                av_log(v->parent, AV_LOG_WARNING, "Segment %"PRId64" of playlist %d: its encoder run "
 +                       "is not known, placed where the playlist says\n", v->cur_seq_no, v->index);
-+            if ((ret = job_shift(use, use_len, &init, place - start, clear, &made, &made_len)) < 0)
++            if ((ret = job_shift(use, use_len, &init, place - job_delay(&init) - start, clear,
++                                 &made, &made_len)) < 0)
 +                goto done;
 +            use = made, use_len = made_len;
 +            v->job_relative = 1;
@@ -636,7 +652,7 @@ index e3e9849..19674ac 100644
  static int64_t default_reload_interval(struct playlist *pls)
  {
      return pls->n_segments > 0 ?
-@@ -1803,13 +2344,6 @@ restart:
+@@ -1803,13 +2359,6 @@ restart:
  
          /* load/update Media Initialization Section, if any */
          ret = update_init_section(v, seg);
@@ -650,7 +666,7 @@ index e3e9849..19674ac 100644
          if (ret) {
              if (segment_retries < max_segment_retries(c, ret)) {
                  segment_retries++;
-@@ -1849,8 +2383,21 @@ restart:
+@@ -1849,8 +2398,21 @@ restart:
          }
          segment_retries = 0;
          just_opened = 1;
@@ -672,7 +688,7 @@ index e3e9849..19674ac 100644
      }
  
      if (c->http_multiple == -1) {
-@@ -1885,6 +2432,14 @@ restart:
+@@ -1885,6 +2447,14 @@ restart:
          return copy_size;
      }
  
@@ -687,7 +703,7 @@ index e3e9849..19674ac 100644
      seg = current_segment(v);
      ret = read_from_url(v, seg, buf, buf_size);
      if (ret > 0) {
-@@ -2460,6 +3015,7 @@ static int hls_read_header(AVFormatContext *s)
+@@ -2460,6 +3030,7 @@ static int hls_read_header(AVFormatContext *s)
              pls->input_next_requested = 0;
              pls->cur_seg_offset = 0;
              pls->cur_init_section = NULL;
@@ -695,7 +711,7 @@ index e3e9849..19674ac 100644
              /* Reset EOF flag */
              pls->pb.pub.eof_reached = 0;
              /* Clear any buffered data */
-@@ -2877,7 +3433,6 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
+@@ -2877,7 +3448,6 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
      int ret;
  
      pls->other_init = 0;
