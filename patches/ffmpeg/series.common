@@ -78,6 +78,11 @@
 # the run's section. 0320, not 0317: the app's Windows engine has an FFmpeg
 # 0317 of its own.
 0320-hls-place-the-segments-of-an-encoder-that-starts-again.patch
+# The last segment of a finished HLS playlist (fMP4) that a server never
+# serves (Emby lists one past the film's end): asked for once the one before
+# it is read, and an answer that does not come in 10 s ends the stream there
+# (test test_hls_last_segment.sh). After 0320.
+0321-hls-end-at-a-last-segment-never-served.patch
 # The requests an HLS playlist or a DASH manifest leads to take its
 # certificate check options (test test_tls_certificate_checks.sh). After
 # 0043.

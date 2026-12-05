@@ -1,0 +1,179 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:00:00 +0000
+Subject: [PATCH] avformat/hls: end at a last segment that is never served
+
+A server that converts a stream as it is asked for it (Emby 4.10 with
+SegmentContainer=mp4) lists segments of the target length up to the next
+whole length past the film's end: a film of 180.263 s has 61 segments of
+3 s, and the segment before the last already holds the film to its end (the
+encoder's last segment takes in what is left). The last one listed then holds
+nothing, and its request is never answered: the server starts an encoder for
+it, which makes nothing, and the answer waits on. The playback never ended
+(the next episode never started) and stopped some seconds before the end: the
+request for the next segment, made as a segment is opened, waits for its
+answer before the segment it was made with is read.
+
+In a finished playlist (EXT-X-ENDLIST, not an event's) of fragments with an
+initialization section, the last segment is not asked for before the one
+before it is read (only the last: a server that has it answers at once). When
+every segment before it was read to its end since the opening or the last seek,
+it is asked for on a new connection, and an answer that does not come in 10
+seconds (or three times its length, when that is longer) ends the stream there
+as the stream's end, with a warning. In playback the reader is ahead of the
+picture, so the wait is over before the picture gets there. A last segment
+that comes, even late, is read as ever; after a seek into it, a segment that
+failed, or in a live or event playlist, the wait is the server's.
+
+Upstream (master 2026-12) waits for the answer. For the app's Emby streams
+(test_hls_last_segment.sh).
+---
+ libavformat/hls.c | 87 +++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 85 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 57176db..7110e3b 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -185,6 +185,15 @@ struct playlist {
+     int     n_jobs;
+     int     cur_job;
+ 
++    /* The last segment read to its end since the opening or a seek (-1:
++     * none), and, while the last segment of a finished playlist is asked for
++     * after it (0321), when to stop waiting for its answer and the player's
++     * own interrupt callback. */
++    int64_t read_through;
++    int64_t last_wait_until;
++    int     last_wait_over;
++    AVIOInterruptCB last_wait_cb;
++
+     char key_url[MAX_URL_SIZE];
+     uint8_t key[16];
+ 
+@@ -432,6 +441,7 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
+     pls->ts_offset = AV_NOPTS_VALUE;
+     pls->seek_timestamp = AV_NOPTS_VALUE;
+     pls->first_read_seq_no = -1;
++    pls->read_through = -1;
+     pls->cur_job = -1;
+     forget_discontinuity(pls);
+ 
+@@ -2295,6 +2305,67 @@ reload:
+     return ret;
+ }
+ 
++/* The last segment of a finished playlist of fragments with an
++ * initialization section (0321). A server that converts as it is asked (Emby)
++ * lists segments up to the next whole segment length past the film's end;
++ * the last one listed may hold nothing, and then it is never served: the
++ * request waits for an answer that does not come, and the film never ends.
++ * It is not asked for before the one before it is read (a request for the next
++ * segment waits for its answer before the current one is read), and, asked
++ * for once all the segments before it were read to their ends, an answer that
++ * does not come in this long ends the stream there. Not for a live or event
++ * playlist, nor after a seek into it or a segment that failed. */
++static int is_last_vod_fragment(const struct playlist *v, int64_t seq_no)
++{
++    return v->finished && v->type != PLS_TYPE_EVENT && !v->is_subtitle && v->n_segments > 1 &&
++           seq_no == v->start_seq_no + v->n_segments - 1 &&
++           v->segments[v->n_segments - 1]->init_section;
++}
++
++static int64_t last_segment_wait(const struct playlist *v)
++{
++    if (!is_last_vod_fragment(v, v->cur_seq_no) || v->read_through != v->cur_seq_no - 1)
++        return 0;
++    return FFMAX(10 * AV_TIME_BASE, 3 * v->segments[v->n_segments - 1]->duration);
++}
++
++static int last_wait_interrupt(void *opaque)
++{
++    struct playlist *v = opaque;
++
++    if (v->last_wait_until && av_gettime_relative() >= v->last_wait_until) {
++        v->last_wait_over = 1;
++        return 1;
++    }
++    return ff_check_interrupt(&v->last_wait_cb);
++}
++
++/* Opens the last segment, waiting no longer than [wait] for its answer:
++ * 1 when none came. The connection keeps the player's own callback after. */
++static int open_last_segment(HLSContext *c, struct playlist *v, struct segment *seg, int64_t wait)
++{
++    AVFormatContext *s = v->parent;
++    int ret;
++
++    /* (A new connection: an open one waits for an answer with its own.) */
++    ff_format_io_close(s, &v->input);
++    v->last_wait_cb    = s->interrupt_callback;
++    v->last_wait_until = av_gettime_relative() + wait;
++    v->last_wait_over  = 0;
++    s->interrupt_callback = (AVIOInterruptCB){ last_wait_interrupt, v };
++    ret = open_input(c, v, seg, &v->input);
++    s->interrupt_callback = v->last_wait_cb;
++    v->last_wait_until = 0;
++    if (ret < 0 && v->last_wait_over && !ff_check_interrupt(&v->last_wait_cb)) {
++        ff_format_io_close(s, &v->input);
++        av_log(s, AV_LOG_WARNING, "Segment %"PRId64" of playlist %d, the last, was not served in %.0f s "
++               "after the ones before it were read through: the stream ends there\n",
++               v->cur_seq_no, v->index, wait / (double)AV_TIME_BASE);
++        return 1;
++    }
++    return ret;
++}
++
+ /* A server that can't deliver a segment yet says so with a 5xx status. One
+  * that doesn't have it (4xx) may be about to create it, but more likely it's
+  * gone. */
+@@ -2383,7 +2454,14 @@ restart:
+             v->input_next_requested = 0;
+             ret = 0;
+         } else {
+-            ret = open_input(c, v, seg, &v->input);
++            int64_t wait = last_segment_wait(v);
++
++            ret = wait ? open_last_segment(c, v, seg, wait) : open_input(c, v, seg, &v->input);
++            if (ret == 1) {
++                v->cur_seq_no++;
++                c->cur_seq_no = v->cur_seq_no;
++                return AVERROR_EOF;
++            }
+         }
+         if (ret < 0) {
+             if (ff_check_interrupt(c->interrupt_callback))
+@@ -2434,7 +2512,8 @@ restart:
+ 
+     seg = next_segment(v);
+     if (c->http_multiple == 1 && !v->input_next_requested &&
+-        seg && seg->key_type == KEY_NONE && av_strstart(seg->url, "http", NULL)) {
++        seg && seg->key_type == KEY_NONE && av_strstart(seg->url, "http", NULL) &&
++        !is_last_vod_fragment(v, v->cur_seq_no + 1)) {
+         ret = open_input(c, v, seg, &v->input_next);
+         if (ret < 0) {
+             if (ff_check_interrupt(c->interrupt_callback))
+@@ -2474,6 +2553,8 @@ restart:
+ 
+         return ret;
+     }
++    /* (Read to its end, not broken off.) */
++    v->read_through = ret == 0 || ret == AVERROR_EOF ? v->cur_seq_no : -1;
+     if (c->http_persistent &&
+         seg->key_type == KEY_NONE && av_strstart(seg->url, "http", NULL)) {
+         v->input_read_done = 1;
+@@ -3197,6 +3278,7 @@ static int recheck_discard_flags(AVFormatContext *s, int first)
+             changed = 1;
+             pls->cur_seq_no = select_cur_seq_no(c, pls);
+             pls->first_read_seq_no = -1;
++            pls->read_through = -1;
+             forget_discontinuity(pls);
+             pls->pb.pub.eof_reached = 0;
+             if (c->cur_timestamp != AV_NOPTS_VALUE) {
+@@ -3817,6 +3899,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+         ff_format_io_close(pls->parent, &pls->input);
+         pls->input_read_done = 0;
+         pls->first_read_seq_no = -1;
++        pls->read_through = -1;
+         forget_discontinuity(pls);
+         ff_format_io_close(pls->parent, &pls->input_next);
+         pls->input_next_requested = 0;
