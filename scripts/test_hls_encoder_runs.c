@@ -248,6 +248,11 @@ static uint8_t *segment_of(int run, int k, int *len)
 // first segment only)
 static struct { uint8_t *data; int len; } disk[SEGMENTS];
 static int current = -1, made = -1, probe_run, init_asks;
+// The player stops a read (a seek, Back) as the server starts its encoder
+// again: the segment's read breaks off, and every read after it, until the
+// player has done
+static int interrupted, break_at = -1, break_late;
+static int interrupt_cb(void *opaque) { return interrupted; }
 
 static void server_reset(void)
 {
@@ -256,6 +261,9 @@ static void server_reset(void)
     current = made = -1;
     probe_run = 0;
     init_asks = 0;
+    interrupted = 0;
+    break_at = -1;
+    break_late = 0;
 }
 
 static uint8_t *serve(const char *url, int *len)
@@ -296,12 +304,30 @@ static uint8_t *serve(const char *url, int *len)
     return av_memdup(disk[k].data, disk[k].len);
 }
 
-struct mem { uint8_t *data; int len, pos; };
+struct mem { uint8_t *data; int len, pos, breaks; };
+// Where a segment's first moof ends: what is read to place it
+static int moof_end(const uint8_t *p, int len)
+{
+    for (int at = 0; at + 8 <= len && AV_RB32(p + at) >= 8; at += AV_RB32(p + at))
+        if (AV_RB32(p + at + 4) == MKBETAG('m','o','o','f'))
+            return at + AV_RB32(p + at);
+    return 1;
+}
 static int mem_read(void *opaque, uint8_t *buf, int size)
 {
     struct mem *m = opaque;
     int n = FFMIN(size, m->len - m->pos);
 
+    if (interrupted)
+        return AVERROR_EXIT;
+    if (m->breaks && m->pos >= m->breaks) {
+        // (Its encoder is started again meanwhile, for the next segment.)
+        m->breaks = 0;
+        interrupted = 1;
+        current = made = FFMIN(made + 1, SEGMENTS - 1);
+        probe_run = 0;
+        return AVERROR_EXIT;
+    }
     if (n <= 0)
         return AVERROR_EOF;
     memcpy(buf, m->data + m->pos, n);
@@ -325,10 +351,20 @@ static int64_t mem_seek(void *opaque, int64_t offset, int whence)
 static int io_open(AVFormatContext *s, AVIOContext **pb, const char *url, int flags, AVDictionary **opts)
 {
     struct mem *m = av_mallocz(sizeof(*m));
-    uint8_t *buf = av_malloc(4096);
+    const char *name = strrchr(url, '/') ? strrchr(url, '/') + 1 : url;
+    int size = 4096;
+    uint8_t *buf;
 
+    if (interrupted)
+        return AVERROR_EXIT;
     m->data = serve(url, &m->len);
-    *pb = avio_alloc_context(buf, 4096, 0, m, mem_read, NULL, mem_seek);
+    if (break_at >= 0 && atoi(name) == break_at && strcmp(name, "init.mp4")) {
+        // In what is read to place it, or after: as the demuxer opens again
+        m->breaks = break_late ? moof_end(m->data, m->len) : 1, break_at = -1;
+        size = 16;
+    }
+    buf = av_malloc(size);
+    *pb = avio_alloc_context(buf, size, 0, m, mem_read, NULL, mem_seek);
     return *pb ? 0 : AVERROR(ENOMEM);
 }
 static int io_close(AVFormatContext *s, AVIOContext *pb)
@@ -349,6 +385,7 @@ static AVFormatContext *open_(void)
 
     f->io_open = io_open;
     f->io_close2 = io_close;
+    f->interrupt_callback.callback = interrupt_cb;
     av_dict_set(&opts, "allowed_extensions", "ALL", 0);
     av_dict_set(&opts, "extension_picky", "0", 0);
     if (avformat_open_input(&f, "/server/main.m3u8", NULL, &opts) < 0)
@@ -439,6 +476,34 @@ static void test(void)
     read_frames(f, 0, 1, name, "the first frame, opened again");
     seek_to(f, 12, 0.3, name);
     avformat_close_input(&f);
+
+    // A read broken off in a segment as its encoder starts again (Back, or
+    // a seek, while the server restarts it), where the segment is placed or
+    // after, as the demuxer opens again for its section: the demuxer gives
+    // the error, then plays on after the next seek
+    for (int late = 0; late < 2; late++) {
+        int stream, reads = 0, ret = 0;
+        AVPacket *pkt = av_packet_alloc();
+
+        server_reset();
+        f = open_();
+        read_frames(f, 0, 3, name, "the first frame");
+        stream = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+        break_at = 20, break_late = late;
+        if (av_seek_frame(f, stream, llrint(20 * GOP * DUR / 90000.0 / av_q2d(f->streams[stream]->time_base)),
+                          AVSEEK_FLAG_BACKWARD) < 0)
+            die("cannot seek");
+        while (reads++ < 10 * GOP && (ret = av_read_frame(f, pkt)) >= 0)
+            av_packet_unref(pkt);
+        check(ret < 0, "a broken read went on", name, ret, late);
+        for (int i = 0; i < 3; i++)
+            check(av_read_frame(f, pkt) < 0, "a read after a broken one gave a frame", name, i, late);
+        av_packet_free(&pkt);
+        interrupted = 0;
+        seek_to(f, 26, 0.3, name);
+        seek_to(f, 8, 0.6, name);
+        avformat_close_input(&f);
+    }
 
     // Its own time: the section once at the opening and once for each seek
     if (!emby) {

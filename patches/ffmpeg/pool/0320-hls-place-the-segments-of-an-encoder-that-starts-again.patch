@@ -28,21 +28,28 @@ the playlist says is another run's: the one kept for the run that starts at
 the segment, or, for the first segment, the section without its empty edits
 (all tracks of the stream start there); a segment of a run never seen is put
 where the playlist says, less the encoder's delay its section skips (as a
-run's own section puts it, to within the server's rounding), with a warning. 0314 opens the demuxer again when the
-section changes; it now compares after the segment has been asked for (the
+run's own section puts it, to within the server's rounding), with a warning.
+
+0314 opens the demuxer again when the section changes; it now compares after the segment has been asked for (the
 section can change with its answer), records the section the demuxer was opened
 with each time, and reads that open segment after the reopening rather than
 asking for it again (over a persistent HTTP connection, a second request
-before the first answer was read hung).
+before the first answer was read hung). A read the player breaks off (a
+seek or Back while the server starts its encoder again) no longer stops the
+playback: an opening that broke off leaves no demuxer to read from (it
+crashed in av_read_frame) but is done again before the next read, from the
+segment's start, and a seek clears the error the broken read left on the
+playlist's reader (the mov demuxer gave it for every read after, so the
+playback ended at the next segment of another run).
 
 Upstream (master 2026-12) reads the section once. For the app's Emby streams
 (test_hls_encoder_runs.sh).
 ---
- libavformat/hls.c | 588 +++++++++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 579 insertions(+), 9 deletions(-)
+ libavformat/hls.c | 621 ++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 607 insertions(+), 14 deletions(-)
 
 diff --git a/libavformat/hls.c b/libavformat/hls.c
-index e3e9849..f301228 100644
+index e3e9849..39277fb 100644
 --- a/libavformat/hls.c
 +++ b/libavformat/hls.c
 @@ -96,6 +96,16 @@ struct discontinuity {
@@ -62,10 +69,15 @@ index e3e9849..f301228 100644
  struct rendition;
  
  enum PlaylistType {
-@@ -157,6 +167,20 @@ struct playlist {
+@@ -156,6 +166,24 @@ struct playlist {
+     uint8_t *opened_init;
      unsigned int opened_init_len;
      int     other_init;
- 
++    /* The demuxer to open again (0320): its opening broke off (a seek, Back),
++     * and it is opened again before the next read. */
++    const AVInputFormat *reopen_fmt;
++    int     reopen;
++
 +    /* The first bytes of the open segment, read up to its first moof (0320),
 +     * given out after the initialization section. */
 +    uint8_t *peek_buf;
@@ -79,11 +91,10 @@ index e3e9849..f301228 100644
 +    struct job *jobs;
 +    int     n_jobs;
 +    int     cur_job;
-+
+ 
      char key_url[MAX_URL_SIZE];
      uint8_t key[16];
- 
-@@ -286,6 +310,8 @@ static void forget_discontinuity(struct playlist *pls)
+@@ -286,6 +314,8 @@ static void forget_discontinuity(struct playlist *pls)
      pls->at_discontinuity = 0;
      pls->other_init       = 0;
      pls->holding          = 0;
@@ -92,7 +103,7 @@ index e3e9849..f301228 100644
      for (int i = 0; i < pls->nb_held; i++)
          av_packet_free(&pls->held[i]);
      pls->nb_held = 0;
-@@ -337,6 +363,10 @@ static void free_playlist_list(HLSContext *c)
+@@ -337,6 +367,10 @@ static void free_playlist_list(HLSContext *c)
          ff_id3v2_free_extra_meta(&pls->id3_deferred_extra);
          av_freep(&pls->init_sec_buf);
          av_freep(&pls->opened_init);
@@ -103,7 +114,7 @@ index e3e9849..f301228 100644
          av_packet_free(&pls->pkt);
          av_freep(&pls->pb.pub.buffer);
          ff_format_io_close(c->ctx, &pls->input);
-@@ -394,6 +424,7 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
+@@ -394,6 +428,7 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
      pls->ts_offset = AV_NOPTS_VALUE;
      pls->seek_timestamp = AV_NOPTS_VALUE;
      pls->first_read_seq_no = -1;
@@ -111,7 +122,7 @@ index e3e9849..f301228 100644
      forget_discontinuity(pls);
  
      pls->is_id3_timestamped = -1;
-@@ -1593,14 +1624,539 @@ static int other_init_section(struct playlist *pls)
+@@ -1593,14 +1628,539 @@ static int other_init_section(struct playlist *pls)
          !memcmp(pls->opened_init, pls->init_sec_buf, pls->init_sec_data_len))
          return 0;
      if (pls->opened_init && pls->ctx && pls->ctx->iformat && pls->n_main_streams &&
@@ -652,7 +663,7 @@ index e3e9849..f301228 100644
  static int64_t default_reload_interval(struct playlist *pls)
  {
      return pls->n_segments > 0 ?
-@@ -1803,13 +2359,6 @@ restart:
+@@ -1803,13 +2363,6 @@ restart:
  
          /* load/update Media Initialization Section, if any */
          ret = update_init_section(v, seg);
@@ -666,7 +677,7 @@ index e3e9849..f301228 100644
          if (ret) {
              if (segment_retries < max_segment_retries(c, ret)) {
                  segment_retries++;
-@@ -1849,8 +2398,21 @@ restart:
+@@ -1849,8 +2402,21 @@ restart:
          }
          segment_retries = 0;
          just_opened = 1;
@@ -688,7 +699,7 @@ index e3e9849..f301228 100644
      }
  
      if (c->http_multiple == -1) {
-@@ -1885,6 +2447,14 @@ restart:
+@@ -1885,6 +2451,14 @@ restart:
          return copy_size;
      }
  
@@ -703,7 +714,7 @@ index e3e9849..f301228 100644
      seg = current_segment(v);
      ret = read_from_url(v, seg, buf, buf_size);
      if (ret > 0) {
-@@ -2460,6 +3030,7 @@ static int hls_read_header(AVFormatContext *s)
+@@ -2460,6 +3034,7 @@ static int hls_read_header(AVFormatContext *s)
              pls->input_next_requested = 0;
              pls->cur_seg_offset = 0;
              pls->cur_init_section = NULL;
@@ -711,11 +722,70 @@ index e3e9849..f301228 100644
              /* Reset EOF flag */
              pls->pb.pub.eof_reached = 0;
              /* Clear any buffered data */
-@@ -2877,7 +3448,6 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
+@@ -2866,7 +3441,7 @@ static int join_discontinuity(HLSContext *c, struct playlist *pls)
+ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
+ {
+     HLSContext *c = s->priv_data;
+-    const AVInputFormat *in_fmt = pls->ctx->iformat;
++    const AVInputFormat *in_fmt = pls->ctx ? pls->ctx->iformat : pls->reopen_fmt;
+     AVIOContext *const pb = &pls->pb.pub;
+     struct segment *seg = current_segment(pls);
+     AVDictionary *options = NULL;
+@@ -2877,10 +3452,13 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
      int ret;
  
      pls->other_init = 0;
 -    av_freep(&pls->opened_init); /* this one, when it is read */
++    pls->reopen_fmt = in_fmt;
++    pls->reopen     = 1;
  
-     pls->ctx->pb = NULL;
-     avformat_close_input(&pls->ctx);
+-    pls->ctx->pb = NULL;
+-    avformat_close_input(&pls->ctx);
++    if (pls->ctx) {
++        pls->ctx->pb = NULL;
++        avformat_close_input(&pls->ctx);
++    }
+ 
+     pb->eof_reached = 0;
+     pb->error       = 0;
+@@ -2908,9 +3486,19 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
+     av_dict_copy(&options, c->seg_format_opts, 0);
+     ret = avformat_open_input(&ctx, seg ? seg->url : pls->segments[0]->url, in_fmt, &options);
+     av_dict_free(&options);
+-    if (ret < 0)
++    if (ret < 0) {
++        /* Broken off (the player stopped the read): the segment is read
++         * again from its start, with its section, when the demuxer is opened
++         * again for the next read. There is no demuxer meanwhile. */
++        ff_format_io_close(pls->parent, &pls->input);
++        ff_format_io_close(pls->parent, &pls->input_next);
++        pls->input_next_requested = 0;
++        pls->input_read_done      = 0;
++        pls->cur_init_section     = NULL;
+         return ret;
+-    pls->ctx = ctx;
++    }
++    pls->ctx    = ctx;
++    pls->reopen = 0;
+ 
+     /* Its streams are the ones there were, in what order they come now. */
+     memcpy(end, pls->stream_end, sizeof(end));
+@@ -2971,6 +3559,8 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+                 int64_t ts_diff;
+                 AVRational tb;
+                 struct segment *seg = NULL;
++                if (pls->reopen && (ret = reopen_demuxer(s, pls)) < 0)
++                    return ret;
+                 if (pls->is_subtitle)
+                     ret = read_subtitle_packet(pls, pls->pkt);
+                 else
+@@ -3225,6 +3815,9 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+         pls->input_next_requested = 0;
+         av_packet_unref(pls->pkt);
+         pb->eof_reached = 0;
++        /* And the error of a read the player broke off (0320): the demuxer
++         * would give it for every read after. */
++        pb->error = 0;
+         /* Clear any buffered data */
+         pb->buf_end = pb->buf_ptr = pb->buffer;
+         /* Reset the pos, to let the mpegts/mov demuxer know we've seeked. */
