@@ -19,8 +19,8 @@ at the position, put the first segment there too).
 
 The first fragment of each segment (fMP4 behind an EXT-X-MAP, in a VOD
 playlist) is read before the demuxer sees it. Decode times that go on mean the
-run before it goes on (a server whose fragments carry their own time never
-gets further: nothing else is read or asked for). A segment whose fragment
+run before it goes on (for a server whose fragments carry their own time,
+that is all: no section is asked for again). A segment whose fragment
 starts at 0 started a run: the section is asked for again after it, and kept
 for that run. After a seek into a segment made before, the run this demuxer
 saw make it gives its section. A section that puts a segment far from where
@@ -28,17 +28,20 @@ the playlist says is another run's: the one kept for the run that starts at
 the segment, or, for the first segment, the section without its empty edits
 (all tracks of the stream start there); a segment of a run never seen is put
 where the playlist says, with a warning. 0314 opens the demuxer again when the
-section changes; it now compares with the section the demuxer was opened with
-after each opening, and after the segment has been asked for.
+section changes; it now compares after the segment has been asked for (the
+section can change with its answer), records the section the demuxer was opened
+with each time, and reads that open segment after the reopening rather than
+asking for it again (over a persistent HTTP connection, a second request
+before the first answer was read hung).
 
 Upstream (master 2026-12) reads the section once. For the app's Emby streams
 (test_hls_encoder_runs.sh).
 ---
- libavformat/hls.c | 571 +++++++++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 562 insertions(+), 9 deletions(-)
+ libavformat/hls.c | 573 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 564 insertions(+), 9 deletions(-)
 
 diff --git a/libavformat/hls.c b/libavformat/hls.c
-index e3e9849..442568d 100644
+index e3e9849..19674ac 100644
 --- a/libavformat/hls.c
 +++ b/libavformat/hls.c
 @@ -96,6 +96,16 @@ struct discontinuity {
@@ -647,7 +650,7 @@ index e3e9849..442568d 100644
          if (ret) {
              if (segment_retries < max_segment_retries(c, ret)) {
                  segment_retries++;
-@@ -1849,8 +2383,19 @@ restart:
+@@ -1849,8 +2383,21 @@ restart:
          }
          segment_retries = 0;
          just_opened = 1;
@@ -659,15 +662,17 @@ index e3e9849..442568d 100644
 +            return ret;
 +        if (v->init_sec_data_len && !v->init_sec_buf_read_offset &&
 +            other_init_section(v)) {
-+            /* (The demuxer has given out all of the fragments before.) */
++            /* (The demuxer has given out all of the fragments before. The
++             * segment is open: it is read, not asked for again, after.) */
 +            v->at_discontinuity = 1;
 +            v->other_init       = 1;
++            v->input_read_done  = 0;
 +            return AVERROR_EOF;
 +        }
      }
  
      if (c->http_multiple == -1) {
-@@ -1885,6 +2430,14 @@ restart:
+@@ -1885,6 +2432,14 @@ restart:
          return copy_size;
      }
  
@@ -682,7 +687,7 @@ index e3e9849..442568d 100644
      seg = current_segment(v);
      ret = read_from_url(v, seg, buf, buf_size);
      if (ret > 0) {
-@@ -2460,6 +3013,7 @@ static int hls_read_header(AVFormatContext *s)
+@@ -2460,6 +3015,7 @@ static int hls_read_header(AVFormatContext *s)
              pls->input_next_requested = 0;
              pls->cur_seg_offset = 0;
              pls->cur_init_section = NULL;
@@ -690,7 +695,7 @@ index e3e9849..442568d 100644
              /* Reset EOF flag */
              pls->pb.pub.eof_reached = 0;
              /* Clear any buffered data */
-@@ -2877,7 +3431,6 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
+@@ -2877,7 +3433,6 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
      int ret;
  
      pls->other_init = 0;
