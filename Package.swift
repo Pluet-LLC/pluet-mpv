@@ -156,38 +156,38 @@ let package = Package(
 
         .binaryTarget(
             name: "Libavcodec",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d64f8adba262/Libavcodec-5aa12f26ee67.xcframework.zip",
-            checksum: "303a2c38fa80cae1ad27b764b176546551a0254d6ccfbac54953fcd43721924a"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d63aacc576c6/Libavcodec-711e85932860.xcframework.zip",
+            checksum: "5c5b73f44f791f1fa3bdcb56b09d8287d5c703ad71a06fd65868aaaa9531e354"
         ),
         .binaryTarget(
             name: "Libavdevice",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d64f8adba262/Libavdevice-5aa12f26ee67.xcframework.zip",
-            checksum: "16f60afcc04fdced7f8c9a5effcd26ed5bdb404858a4e509b1c0d291c89a4570"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d63aacc576c6/Libavdevice-711e85932860.xcframework.zip",
+            checksum: "563f1a87b6fcdbf495fe113792a5900f06927c323caae51d27fd52b511a16a70"
         ),
         .binaryTarget(
             name: "Libavformat",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d64f8adba262/Libavformat-5aa12f26ee67.xcframework.zip",
-            checksum: "7f626e76c565b8eb2a4553247e0ead5d0bdbd47f32f2d4cb78eb4b587fd37e5b"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d63aacc576c6/Libavformat-711e85932860.xcframework.zip",
+            checksum: "253d13446889fa5483fa35d2feb41c36b882a16424d2d1471b458941bf1e049e"
         ),
         .binaryTarget(
             name: "Libavfilter",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d64f8adba262/Libavfilter-5aa12f26ee67.xcframework.zip",
-            checksum: "5393bfd22af8ceb68c3e34224d4a0aadd2dbe6c81e6c46cfeb4c3185569cbebd"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d63aacc576c6/Libavfilter-711e85932860.xcframework.zip",
+            checksum: "7d41d675d4d0e084a8fb8607246e2fc7862750abe811225e0a951c23ecbca60e"
         ),
         .binaryTarget(
             name: "Libavutil",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d64f8adba262/Libavutil-5aa12f26ee67.xcframework.zip",
-            checksum: "e84b34cc76bbf70d9245564d494e03984604c52deaf7096ccc68a16ef2a9f23f"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d63aacc576c6/Libavutil-711e85932860.xcframework.zip",
+            checksum: "0842ed71a8a3203ffb224fc0539897279da8e96e9078894d06ee643901f243cb"
         ),
         .binaryTarget(
             name: "Libswresample",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d64f8adba262/Libswresample-5aa12f26ee67.xcframework.zip",
-            checksum: "f970769da27bd8228b60a6b1f0e94d8cce4cd12db96bab3f95aeb40bd041be45"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d63aacc576c6/Libswresample-711e85932860.xcframework.zip",
+            checksum: "0497379c7571750882f37884a5701048506e2a7a1e658ed84d9344f516404ef0"
         ),
         .binaryTarget(
             name: "Libswscale",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d64f8adba262/Libswscale-5aa12f26ee67.xcframework.zip",
-            checksum: "a4369d9e0289d8c24ade2ed16756a2bddbaf1ea51d4cf1cb7605e4a83304bdb0"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d63aacc576c6/Libswscale-711e85932860.xcframework.zip",
+            checksum: "d7d30e538e4d5003c8197538d1d043e0ff1951f48939db072a3f2c2edd4be27e"
         ),
 
         .binaryTarget(
