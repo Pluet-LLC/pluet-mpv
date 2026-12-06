@@ -95,8 +95,8 @@ let package = Package(
 
         .binaryTarget(
             name: "Libass",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libass-80be6d02074a.xcframework.zip",
-            checksum: "0f8c899b693727f8f86096c0b9cfcf0d3d135bfea14a000bcf29d178bba6377b"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-1b014a6a169b/Libass-093e93317baf.xcframework.zip",
+            checksum: "3acf188407a9029a97fb8331efed009b4c466cfca129e6bd669e0a8362030d45"
         ),
 
         .binaryTarget(
@@ -208,8 +208,8 @@ let package = Package(
 
         .binaryTarget(
             name: "Libmpv",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libmpv-957f795e4557.xcframework.zip",
-            checksum: "4945be6ff38110288f08fbfaa563216812b5b40a4d2339e50ef6ee9522ea5844"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-1b014a6a169b/Libmpv-3f90a85da973.xcframework.zip",
+            checksum: "47f08f62ac145e12bc6e02cfd95314a1696d1e24656718d9ba010b2b1dbd64e9"
         ),
 
         .binaryTarget(
