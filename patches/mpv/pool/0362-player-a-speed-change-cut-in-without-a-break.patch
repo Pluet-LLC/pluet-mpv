@@ -26,6 +26,17 @@ underrun, and gets its own output time (the delay counted a full one,
 75 ms too many). The queue is refilled 0.1 s of output per turn of the
 playloop, so its seconds aren't made in one go with the picture waiting.
 
+The stream is read again from the demuxer's refresh point, which can be
+seconds back (the video's keyframe, the start of the cache: 6 s in the
+test file); the decoder drops what ends before the sound now playing, less
+0.3 s for scaletempo2 to settle on (mp_decoder_wrapper_set_audio_start(),
+audio only, cleared by a reset), so none of it is stretched and held. With
+video this was the core busy 30-70 ms at a change; now 8-16 ms, as busy as
+ordinary playback turns. avsync takes the time until the frame is shown
+at the speed of the sound playing then (it took the new speed while the old
+sound still played: a reported 22-47 ms offset for 0.1 s). Not with
+display sync (0361's path there).
+
 Measured on a Mac (ao_avfoundation, a 400 Hz + 100 Hz/s chirp, 1x to 2x
 at 6 s, 2x to 1x at 9 s, 1x to 1.5x at 10.3 s), rebuilding what the
 renderer was given from its buffers and the flushes: no sample uncovered
@@ -34,6 +45,9 @@ or covered twice, the chirp's media position goes on without a step back
 after the change (0.6 s when only the renderer's end was in reach),
 audio-pts without a step back (was 0.07-0.11 s before the short-read fix),
 setting the speed 0.2-0.5 ms of core time (was ~110 ms).
+With a 24 fps H.264 + AAC file (vo null, three runs): avsync within
+0.2 ms at every change (0361: 0), the core at most 16 ms busy (0361:
+58-69 ms in the set_property call and 41-78 ms without audio-pts).
 
 Test: test_speed_splice.sh.
 ---
@@ -292,8 +306,74 @@ index 8da0e70..5badb16 100644
      // optional: mpv's software volume changed (ao_set_gain()). For drivers
      // whose output it never reaches, such as a bitstream the host renders.
      void (*set_gain)(struct ao *ao, float gain);
+diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
+index ba651e7..824eff9 100644
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -200,6 +200,7 @@ struct priv {
+     double fps;
+ 
+     double start_pts;
++    double audio_start;
+     double start, end;
+     struct demux_packet *new_segment;
+     struct mp_frame packet;
+@@ -316,6 +317,7 @@ static void reset_decoder(struct priv *p)
+ {
+     p->first_packet_pdts = MP_NOPTS_VALUE;
+     p->start_pts = MP_NOPTS_VALUE;
++    p->audio_start = MP_NOPTS_VALUE;
+     p->codec_pts = MP_NOPTS_VALUE;
+     p->codec_dts = MP_NOPTS_VALUE;
+     p->num_codec_pts_problems = 0;
+@@ -822,6 +824,12 @@ static bool process_decoded_frame(struct priv *p, struct mp_frame *frame)
+         struct mp_aframe *aframe = frame->data;
+ 
+         mp_aframe_clip_timestamps(aframe, p->start, p->end);
++        if (p->audio_start != MP_NOPTS_VALUE) {
++            mp_aframe_clip_timestamps(aframe, p->audio_start, MP_NOPTS_VALUE);
++            if (mp_aframe_get_size(aframe) ||
++                mp_aframe_get_pts(aframe) == MP_NOPTS_VALUE)
++                p->audio_start = MP_NOPTS_VALUE;
++        }
+         double pts = mp_aframe_get_pts(aframe);
+         if (pts != MP_NOPTS_VALUE && p->start != MP_NOPTS_VALUE)
+             segment_ended = pts >= p->end;
+@@ -951,6 +959,17 @@ void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts)
+     p->start_pts = pts;
+ }
+ 
++void mp_decoder_wrapper_set_audio_start(struct mp_decoder_wrapper *d, double pts)
++{
++    struct priv *p = d->f->priv;
++    if (p->is_group) {
++        for (int i = 0; i < p->num_children; i++)
++            mp_decoder_wrapper_set_audio_start(p->children[i], pts);
++        return;
++    }
++    p->audio_start = pts;
++}
++
+ static bool is_new_segment(struct priv *p, struct mp_frame frame)
+ {
+     if (frame.type != MP_FRAME_PACKET)
+diff --git a/filters/f_decoder_wrapper.h b/filters/f_decoder_wrapper.h
+index 34446b9..b503708 100644
+--- a/filters/f_decoder_wrapper.h
++++ b/filters/f_decoder_wrapper.h
+@@ -71,6 +71,10 @@ struct mp_decoder_list *audio_decoder_list(void);
+ // This is automatically unset if the target is reached, or on reset.
+ void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts);
+ 
++// Audio only: drop the decoded sound before pts, until a frame reaches it
++// (a decoder restarted behind the point the player needs; reset clears it).
++void mp_decoder_wrapper_set_audio_start(struct mp_decoder_wrapper *d, double pts);
++
+ enum dec_ctrl {
+     VDCTRL_FORCE_HWDEC_FALLBACK, // force software decoding fallback
+     VDCTRL_GET_HWDEC,
 diff --git a/player/audio.c b/player/audio.c
-index 50c89e4..666ea00 100644
+index 50c89e4..a65cb23 100644
 --- a/player/audio.c
 +++ b/player/audio.c
 @@ -16,6 +16,7 @@
@@ -333,7 +413,7 @@ index 50c89e4..666ea00 100644
      talloc_free(ao_c);
  }
  
-@@ -811,6 +824,81 @@ double written_audio_pts(struct MPContext *mpctx)
+@@ -811,6 +824,94 @@ double written_audio_pts(struct MPContext *mpctx)
      return mpctx->ao_chain ? mpctx->ao_chain->last_out_pts : MP_NOPTS_VALUE;
  }
  
@@ -410,12 +490,25 @@ index 50c89e4..666ea00 100644
 +        return media / mpctx->video_speed;
 +    return queued_out_back(ao_c, mpctx->audio_speed, media);
 +}
++// The media time the sound playing out the next out seconds covers, for the
++// A/V difference.
++double audio_media_ahead(struct MPContext *mpctx, double out)
++{
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    if (!ao_c || !ao_c->num_speed_seg || ao_c->last_out_pts == MP_NOPTS_VALUE ||
++        !mpctx->ao)
++        return out * mpctx->video_speed;
++    double delay = ao_get_delay(mpctx->ao);
++    double speed = mpctx->audio_speed;
++    return queued_media_back(ao_c, speed, delay) -
++           queued_media_back(ao_c, speed, MPMAX(delay - out, 0));
++}
 +// --- end speed changes
 +
  // Return pts value corresponding to currently playing audio adjusted for AO delay
  // and playback speed.
  double playing_audio_pts(struct MPContext *mpctx)
-@@ -818,6 +906,9 @@ double playing_audio_pts(struct MPContext *mpctx)
+@@ -818,6 +919,9 @@ double playing_audio_pts(struct MPContext *mpctx)
      double pts = written_audio_pts(mpctx);
      if (pts == MP_NOPTS_VALUE || !mpctx->ao)
          return pts;
@@ -425,7 +518,7 @@ index 50c89e4..666ea00 100644
      return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);
  }
  
-@@ -1000,6 +1091,170 @@ static struct mp_frame read_audio_frame(struct ao_chain *ao_c, struct mp_pin *pi
+@@ -1000,6 +1104,182 @@ static struct mp_frame read_audio_frame(struct ao_chain *ao_c, struct mp_pin *pi
  }
  // --- end audio gaps
  
@@ -441,6 +534,10 @@ index 50c89e4..666ea00 100644
 +// less than SPLICE_REFILL_LOW is left.
 +#define SPLICE_REFILL_TURN 0.1
 +#define SPLICE_REFILL_LOW 0.3
++
++// Media time the speed filter is given before the sound now playing, so the
++// new sound it makes is settled where it's cut in.
++#define SPLICE_WARMUP 0.3
 +
 +// The start pts of what's held.
 +static double splice_held_start(struct ao_chain *ao_c)
@@ -563,7 +660,8 @@ index 50c89e4..666ea00 100644
 +    struct track *track = ao_c ? ao_c->track : NULL;
 +    if (!track || !track->dec || !track->stream || !ao_c->ao ||
 +        !ao_can_cut(ao_c->ao) || mpctx->audio_status != STATUS_PLAYING ||
-+        mpctx->play_dir != 1 || ao_c->out_eof || ao_c->gap_frame ||
++        mpctx->play_dir != 1 || mpctx->display_sync_active ||
++        ao_c->out_eof || ao_c->gap_frame ||
 +        ao_c->jump_pts != MP_NOPTS_VALUE ||
 +        ao_c->last_out_pts == MP_NOPTS_VALUE || ao_c->filter->ao_needs_update)
 +        return false;
@@ -580,12 +678,19 @@ index 50c89e4..666ea00 100644
 +    splice_drop_held(ao_c);
 +    ao_c->splice_tried = MP_NOPTS_VALUE;
 +
++    // The stream starts again from the demuxer's refresh point, which can be
++    // seconds behind (the video's keyframe, the start of the cache): what
++    // plays before the sound now playing, less SPLICE_WARMUP for the speed
++    // filter to settle on, is dropped as it's decoded, not stretched and held.
++    double playing = playing_audio_pts(mpctx);
 +    mp_filter_reset(track->dec->f);
 +    mp_filter_reset(ao_c->filter->f);
 +    track->selected = false;
 +    reselect_demux_stream(mpctx, track, false);
 +    track->selected = true;
 +    reselect_demux_stream(mpctx, track, false);
++    if (playing != MP_NOPTS_VALUE)
++        mp_decoder_wrapper_set_audio_start(track->dec, playing - SPLICE_WARMUP);
 +
 +    mp_filter_wakeup(ao_c->ao_filter);
 +    mp_wakeup_core(mpctx);
@@ -596,7 +701,7 @@ index 50c89e4..666ea00 100644
  static void ao_process(struct mp_filter *f)
  {
      struct ao_chain *ao_c = f->priv;
-@@ -1040,10 +1295,30 @@ static void ao_process(struct mp_filter *f)
+@@ -1040,10 +1320,30 @@ static void ao_process(struct mp_filter *f)
      if (ao_c->untimed_throttle)
          return;
  
@@ -629,7 +734,7 @@ index 50c89e4..666ea00 100644
      if (frame.type == MP_FRAME_AUDIO) {
          struct mp_aframe *af = frame.data;
  
-@@ -1065,7 +1340,7 @@ static void ao_process(struct mp_filter *f)
+@@ -1065,7 +1365,7 @@ static void ao_process(struct mp_filter *f)
                  return;
              }
          }
@@ -638,7 +743,7 @@ index 50c89e4..666ea00 100644
              ao_c->gap_frame = af;
              // (Nothing else requests the frame that's looked at.)
              if (!ao_c->gap_checked)
-@@ -1086,6 +1361,8 @@ static void ao_process(struct mp_filter *f)
+@@ -1086,6 +1386,8 @@ static void ao_process(struct mp_filter *f)
          }
  
          mpctx->shown_aframes += samples;
@@ -647,7 +752,7 @@ index 50c89e4..666ea00 100644
          double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;
          if (mpctx->video_status != STATUS_EOF)
              mpctx->delay += samples / real_samplerate;
-@@ -1308,6 +1585,22 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+@@ -1308,6 +1610,22 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
      if (!ao_c)
          return;
  
@@ -690,7 +795,7 @@ index c0b1f43..87abc1f 100644
          // As when the track is switched: the sound that's queued is not waited
          // for (an output with another format would be drained first, which
 diff --git a/player/core.h b/player/core.h
-index c45cac8..9d89e8a 100644
+index c45cac8..6e9a613 100644
 --- a/player/core.h
 +++ b/player/core.h
 @@ -240,6 +240,22 @@ struct ao_chain {
@@ -716,19 +821,29 @@ index c45cac8..9d89e8a 100644
  };
  
  /* Note that playback can be paused, stopped, etc. at any time. While paused,
-@@ -556,6 +572,8 @@ void uninit_audio_decoder(struct MPContext *mpctx);
+@@ -556,6 +572,9 @@ void uninit_audio_decoder(struct MPContext *mpctx);
  void reinit_audio_decoder(struct MPContext *mpctx);
  int reinit_audio_filters(struct MPContext *mpctx);
  double playing_audio_pts(struct MPContext *mpctx);
 +double audio_out_time_back(struct MPContext *mpctx, double media);
++double audio_media_ahead(struct MPContext *mpctx, double out);
 +bool audio_splice_speed_change(struct MPContext *mpctx);
  void fill_audio_out_buffers(struct MPContext *mpctx);
  double written_audio_pts(struct MPContext *mpctx);
  void clear_audio_output_buffers(struct MPContext *mpctx);
 diff --git a/player/video.c b/player/video.c
-index d1ccd53..3b64ea0 100644
+index d1ccd53..748e62e 100644
 --- a/player/video.c
 +++ b/player/video.c
+@@ -1052,7 +1052,7 @@ static void schedule_frame(struct MPContext *mpctx, struct vo_frame *frame)
+         vo_set_audio_speed_applied(mpctx->video_out, apply);
+ 
+         update_av_diff(mpctx, mpctx->time_frame > 0 ?
+-            mpctx->time_frame * mpctx->video_speed : 0);
++            audio_media_ahead(mpctx, mpctx->time_frame) : 0);
+     }
+ }
+ 
 @@ -1309,6 +1309,17 @@ void write_video(struct MPContext *mpctx)
      mpctx->time_frame -= get_relative_time(mpctx);
      update_avsync_before_frame(mpctx);

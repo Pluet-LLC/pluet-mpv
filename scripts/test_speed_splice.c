@@ -64,9 +64,10 @@ static void mp_frame_unref(struct mp_frame *frame)
 
 struct ao { double delay; double cut_ok_from, cut_ok_to; int cuts; double keep_min, keep_max; };
 struct MPContext {
-    double audio_speed, delay;
+    double audio_speed, video_speed, delay;
     int video_status;
     struct ao *ao;
+    struct ao_chain *ao_chain;
 };
 struct mp_pin { struct mp_frame queue[256]; int num; };
 struct mp_filter { struct mp_pin *ppins[1]; int progress; };
@@ -280,9 +281,31 @@ static void eof_while_pending(void)
     free(r.c.held);
 }
 
+// The A/V difference takes the time until a frame is shown at the speed of
+// the sound that plays in it: right after a change, the old one.
+static void media_ahead(void)
+{
+    struct ao_chain c = { .last_out_pts = 20 };
+    c.speed_seg[0] = (struct audio_speed_seg){ 10, 1 };
+    c.speed_seg[1] = (struct audio_speed_seg){ 14, 2 };
+    c.num_speed_seg = 2;
+    struct ao ao = { .delay = 15 };
+    struct MPContext mpctx = { .audio_speed = 0.5, .video_speed = 0.5,
+                               .ao = &ao, .ao_chain = &c };
+    // Playing 9 (1 s at 1x back from 10); the next 2 s of output play 1 s
+    // at 1x and 1 s at 2x: 3 s of media, not 1 at the current speed.
+    CLOSE(audio_media_ahead(&mpctx, 2), 3);
+    // Past the whole queue nothing more is counted.
+    CLOSE(audio_media_ahead(&mpctx, 20), 11);
+    // Without speed points: the current speed.
+    c.num_speed_seg = 0;
+    CLOSE(audio_media_ahead(&mpctx, 2), 1);
+}
+
 int main(void)
 {
     speed_points();
+    media_ahead();
     cut_in();
     no_cut();
     eof_while_pending();

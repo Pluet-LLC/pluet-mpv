@@ -4,7 +4,8 @@
 # until what's held reaches a point the output can cut at (ao_cut()), and then
 # follows the old exactly there, trimmed to the sample; an output that can't
 # cut has it follow all of the old. The playing point, the speed of each part
-# of the queue and the video's account of the written audio stay exact. Pass
+# of the queue, the video's account of the written audio and the A/V
+# difference's account of the time to the next frame stay exact. Pass
 # an already-patched mpv tree for offline use; otherwise fetch and patch the
 # pinned source.
 set -euo pipefail
@@ -26,7 +27,7 @@ python3 "$E" define "$audio" "$workdir/speed_splice_defs.inc" \
 : > "$workdir/speed_splice.inc"
 for fn in queued_media_back:double queued_out_back:double queued_speed_at:double \
           queued_speed_prune:void splice_held_start:double splice_held_end:double \
-          splice_finish:void splice_process:void; do
+          splice_finish:void splice_process:void audio_media_ahead:double; do
     python3 "$E" symbol "$audio" "$workdir/speed_splice.inc" --append \
         --fn "${fn%%:*}" --return "${fn#*:}"
 done
