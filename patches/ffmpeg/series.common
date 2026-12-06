@@ -87,3 +87,9 @@
 # certificate check options (test test_tls_certificate_checks.sh). After
 # 0043.
 0391-hls-dashdec-the-playlist-s-other-requests-take-its-certificate-check.patch
+# The AVIO buffer of a MOV/MP4 opened over a network, sized from the index:
+# each timestamp rescaled once and mostly without a division, and all streams
+# walked together in one pass instead of pair by pair, same result (test
+# test_index_buffer_size.sh). A 46-track film's open no longer spends seconds
+# (tens on 32-bit ARM) in it. 0322, the next of Pluet's own FFmpeg numbers.
+0322-seek-size-the-buffer-for-an-index-in-one-pass.patch

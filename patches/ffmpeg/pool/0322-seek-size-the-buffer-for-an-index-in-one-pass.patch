@@ -1,0 +1,473 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:00:00 +0000
+Subject: [PATCH] avformat/seek: size the buffer for an index in one pass
+
+A MOV/MP4 read from anything but a file, pipe or cache URL ends its header
+in ff_configure_buffers_for_index(). For every ordered pair of streams it
+walks both indexes side by side, rescaling both timestamps to AV_TIME_BASE
+at every step, to find how far apart in the file an entry and the other
+stream's first entry a second later lie. The cost is the number of streams
+times the number of entries, each step a 64-bit division or two: a film
+with one video, six audio and 39 subtitle tracks (1h45, 1.57M entries)
+needs 211M rescales, 0.6 s on an Apple M1 and, where a 64-bit division is a
+library call (32-bit ARM), tens of seconds with nothing read, which a player
+takes for a dead open.
+
+The result is the same, from less work:
+
+- Each timestamp is rescaled once, into a scratch array, and without a
+  division where it is the previous one plus the previous step: the
+  rescaled value is kept as quotient and remainder of (t * b + c / 2) / c,
+  as av_rescale_q() rounds it, and a step of a known size adds its own
+  quotient and remainder. A step of a new size costs one division; a
+  negative timestamp, or one whose product would not fit, goes to
+  av_rescale_q() itself. 234k divisions for that film instead of 211M.
+- When every stream's rescaled timestamps run forward (a MOV index's do),
+  the entry of b the pair walk measures an entry e of a to is the first one
+  of b not too early for e, which depends on e's timestamp only. So all
+  streams' entries are taken once, in time order (a heap), each stream's
+  "lead" (that first entry) moves only forward (a second heap), and e is
+  measured against every lead but its own stream's together. The leads are
+  kept ordered by position; within the 8 MiB the function counts, only the
+  lowest and the highest can be farthest from e. Where all leads are inside
+  it (an interleaved file) those are the first and the last, otherwise two
+  binary searches find them.
+- Indexes that go back take the pair walk, over the rescaled values; if
+  the scratch memory cannot be had, the old walk runs as it was.
+
+The largest entry size under 8 MiB, which the pair walk gathered from every
+entry of every stream once there were two streams, is taken in one pass.
+
+The buffer size and the short seek threshold come out as before
+(test_index_buffer_size.sh: 60000 generated indexes of up to 70 streams,
+sorted and unsorted timestamps, the ends of int64_t, mixed time bases,
+tolerances up to INT64_MAX, positions at the 8 MiB edges, allocations that
+fail, under ASan and UBSan, against the n8.0.1 walk; and the index of a
+generated 46-track MP4). In the function, on an Apple M1, for that file:
+n8.0.1 597 ms, here 56 ms; for its video, one audio and one subtitle track
+alone, 6.3 ms either way.
+
+Not upstream: master has the n8.0.1 function.
+---
+  libavformat/seek.c | 392 ++++++++++++++++++++++++++++++++++++++++++++++++++---
+  1 file changed, 372 insertions(+), 20 deletions(-)
+
+diff --git a/libavformat/seek.c b/libavformat/seek.c
+index c0d9437..2f6c3f6 100644
+--- a/libavformat/seek.c
++++ b/libavformat/seek.c
+@@ -172,25 +172,289 @@ int ff_index_search_timestamp(const AVIndexEntry *entries, int nb_entries,
+     return m;
+ }
+ 
+-void ff_configure_buffers_for_index(AVFormatContext *s, int64_t time_tolerance)
++/* ---- How far apart in the file the streams of an index lie --------------
++ *
++ * ff_configure_buffers_for_index() wants, over every ordered pair of streams
++ * (a, b), every entry e of a and the first entry f of b that the walk below
++ * reaches with f no earlier than e plus the tolerance: the largest
++ * |e.pos - f.pos| under INDEX_POS_SPAN. The plain walk does that pair by pair
++ * with two timestamp rescales per step. index_pos_delta() gets the same
++ * number with each timestamp rescaled once, mostly without a division, and,
++ * when every stream's timestamps run forward (as a MOV index's do), with one
++ * pass over all entries in time order instead of one per pair. */
++
++#define INDEX_POS_SPAN (INT64_C(1) << 23)
++
++typedef struct IndexStream {
++    const AVIndexEntry *e;
++    int64_t *ts;      ///< e[i].timestamp in AV_TIME_BASE units
++    int n;
++    int next;         ///< the entry measured from next
++    int lead;         ///< the first entry not too early for the latest one measured from
++    int at;           ///< place in the leads ordered by position; -1 once lead == n
++} IndexStream;
++
++/* The plain walk's test, as it is written there: f is passed over. */
++static av_always_inline int index_too_early(int64_t f_ts, int64_t e_ts, int64_t tolerance)
++{
++    return f_ts < e_ts || f_ts - (uint64_t)e_ts < (uint64_t)tolerance;
++}
++
++static av_always_inline uint64_t index_pos_dist(int64_t p, int64_t q)
++{
++    return p > q ? (uint64_t)p - (uint64_t)q : (uint64_t)q - (uint64_t)p;
++}
++
++/**
++ * av_rescale_q(e[i].timestamp, tb, AV_TIME_BASE_Q) for every entry, value
++ * for value. For a timestamp t >= 0 with t * b + c / 2 inside int64_t
++ * (b = tb.num * AV_TIME_BASE, c = tb.den, as av_rescale_q() forms them) that
++ * is (t * b + c / 2) / c. Kept as quotient and remainder, a step of the same
++ * size as the last one costs an addition and no division; a step of a new
++ * size costs one division, and anything else goes to av_rescale_q().
++ * @return whether the results never go back
++ */
++static int index_rescale(const AVIndexEntry *e, int n, AVRational tb, int64_t *ts)
++{
++    const int fast = tb.num > 0 && tb.den > 0;
++    const int64_t b = fast ? (int64_t)tb.num * AV_TIME_BASE : 0;
++    const int64_t c = fast ? tb.den : 1;
++    const int64_t t_max = fast ? (INT64_MAX - c / 2) / b : -1;
++    int64_t prev = 0, step = -1, step_q = 0, step_r = 0, q = 0, r = 0;
++    int have = 0, forward = 1;
++
++    for (int i = 0; i < n; i++) {
++        const int64_t t = e[i].timestamp;
++        if (t < 0 || t > t_max) {
++            ts[i] = av_rescale_q(t, tb, AV_TIME_BASE_Q);
++            have = 0;
++        } else {
++            if (have && t >= prev) {
++                const int64_t d = t - prev;   // t * b fits, so d * b does
++                if (d != step) {
++                    step   = d;
++                    step_q = d * b / c;
++                    step_r = d * b % c;
++                }
++                q += step_q;
++                r += step_r;
++                if (r >= c) {
++                    q++;
++                    r -= c;
++                }
++            } else {
++                const int64_t num = t * b + c / 2;
++                q = num / c;
++                r = num % c;
++                have = 1;
++            }
++            prev  = t;
++            ts[i] = q;
++        }
++        if (i && ts[i] < ts[i - 1])
++            forward = 0;
++    }
++    return forward;
++}
++
++/* The plain walk over rescaled timestamps, for indexes that go back. */
++static int64_t index_pos_delta_pairs(const IndexStream *st, unsigned nb, int64_t tolerance)
++{
++    uint64_t best = 0;
++
++    for (unsigned a = 0; a < nb; a++) {
++        for (unsigned b = 0; b < nb; b++) {
++            int j = 0;
++            if (a == b)
++                continue;
++            for (int i = 0; i < st[a].n && j < st[b].n; i++) {
++                while (j < st[b].n && index_too_early(st[b].ts[j], st[a].ts[i], tolerance))
++                    j++;
++                if (j < st[b].n) {
++                    const uint64_t d = index_pos_dist(st[a].e[i].pos, st[b].e[j].pos);
++                    if (d < INDEX_POS_SPAN && d > best)
++                        best = d;
++                }
++            }
++        }
++    }
++    return best;
++}
++
++/* The leads of the streams that have one, ordered by position. */
++typedef struct IndexLeads {
++    int64_t *pos;
++    unsigned *s;
++    unsigned n;
++} IndexLeads;
++
++/* Stream s's lead moved: from its place to where its new position belongs. */
++static void index_lead_moved(IndexStream *st, IndexLeads *l, unsigned s)
++{
++    const int64_t pos = st[s].e[st[s].lead].pos;
++    unsigned at = st[s].at;
++
++    while (at + 1 < l->n && l->pos[at + 1] < pos) {
++        l->pos[at] = l->pos[at + 1];
++        l->s[at]   = l->s[at + 1];
++        st[l->s[at]].at = at;
++        at++;
++    }
++    while (at > 0 && l->pos[at - 1] > pos) {
++        l->pos[at] = l->pos[at - 1];
++        l->s[at]   = l->s[at - 1];
++        st[l->s[at]].at = at;
++        at--;
++    }
++    l->pos[at] = pos;
++    l->s[at]   = s;
++    st[s].at   = at;
++}
++
++static void index_lead_gone(IndexStream *st, IndexLeads *l, unsigned s)
++{
++    for (unsigned at = st[s].at; at + 1 < l->n; at++) {
++        l->pos[at] = l->pos[at + 1];
++        l->s[at]   = l->s[at + 1];
++        st[l->s[at]].at = at;
++    }
++    st[s].at = -1;
++    l->n--;
++}
++
++/* In pos[from, to), ascending: the first position not too far below p
++ * (above == 0), or the first one too far above it. */
++static unsigned index_leads_until(const int64_t *pos, unsigned from, unsigned to,
++                                  int64_t p, int above)
++{
++    while (from < to) {
++        const unsigned mid = from + (to - from) / 2;
++        const int far = index_pos_dist(p, pos[mid]) >= INDEX_POS_SPAN;
++        if (above ? !(far && pos[mid] > p) : (far && pos[mid] < p))
++            from = mid + 1;
++        else
++            to = mid;
++    }
++    return from;
++}
++
++/* A binary heap of streams by a timestamp of theirs, the earliest on top. */
++typedef struct IndexHeapNode {
++    int64_t ts;
++    unsigned s;
++} IndexHeapNode;
++
++static void index_heap_down(IndexHeapNode *heap, unsigned size, unsigned i)
++{
++    const IndexHeapNode node = heap[i];
++
++    for (;;) {
++        unsigned child = 2 * i + 1;
++        if (child >= size)
++            break;
++        if (child + 1 < size && heap[child + 1].ts < heap[child].ts)
++            child++;
++        if (heap[child].ts >= node.ts)
++            break;
++        heap[i] = heap[child];
++        i = child;
++    }
++    heap[i] = node;
++}
++
++/**
++ * The pair walk's result in one pass, for streams whose timestamps never go
++ * back. Then the entry of b that the pair walk measures e to is the first one
++ * not too early for e: it depends on e's timestamp only, not on the pair.
++ * Taking every stream's entries in time order, each stream's lead (that first
++ * entry) only moves forward, and e is measured against all leads but its own
++ * stream's at once. Within INDEX_POS_SPAN of e only the leads at the lowest
++ * and the highest position can be farthest, and the leads are kept ordered by
++ * position: where all of them are within it (an interleaved file), those are
++ * the first and the last, otherwise two binary searches find them.
++ */
++static int64_t index_pos_delta_merged(IndexStream *st, unsigned nb, IndexLeads *l,
++                                      IndexHeapNode *from, IndexHeapNode *leads,
++                                      int64_t tolerance)
++{
++    unsigned nb_from = nb, nb_leads = nb;
++    uint64_t best = 0;
++
++    l->n = 0;
++    for (unsigned s = 0; s < nb; s++) {
++        st[s].next = st[s].lead = 0;
++        st[s].at = l->n++;
++        index_lead_moved(st, l, s);
++        from[s]  = (IndexHeapNode){ st[s].ts[0], s };
++        leads[s] = from[s];
++    }
++    for (unsigned i = nb / 2; i-- > 0;) {
++        index_heap_down(from, nb_from, i);
++        index_heap_down(leads, nb_leads, i);
++    }
++
++    while (nb_from) {
++        const unsigned sa  = from[0].s;
++        IndexStream *const a = &st[sa];
++        const int64_t e_ts  = from[0].ts;
++        const int64_t e_pos = a->e[a->next].pos;
++        unsigned lo, hi;
++
++        /* Every lead too early for this entry moves on. */
++        while (nb_leads && index_too_early(leads[0].ts, e_ts, tolerance)) {
++            const unsigned s = leads[0].s;
++            IndexStream *const b = &st[s];
++            while (++b->lead < b->n && index_too_early(b->ts[b->lead], e_ts, tolerance))
++                ;
++            if (b->lead < b->n) {
++                index_lead_moved(st, l, s);
++                leads[0].ts = b->ts[b->lead];
++            } else {
++                index_lead_gone(st, l, s);
++                leads[0] = leads[--nb_leads];
++            }
++            if (nb_leads)
++                index_heap_down(leads, nb_leads, 0);
++        }
++        if (!l->n)
++            break;  // nothing left to measure to
++
++        /* l[lo, hi): the leads within INDEX_POS_SPAN of e_pos. */
++        if (index_pos_dist(e_pos, l->pos[0]) < INDEX_POS_SPAN &&
++            index_pos_dist(e_pos, l->pos[l->n - 1]) < INDEX_POS_SPAN) {
++            lo = 0;
++            hi = l->n;
++        } else {
++            lo = index_leads_until(l->pos, 0, l->n, e_pos, 0);
++            hi = index_leads_until(l->pos, lo, l->n, e_pos, 1);
++        }
++        if (lo < hi && l->s[lo] == sa)
++            lo++;
++        if (lo < hi && l->s[hi - 1] == sa)
++            hi--;
++        if (lo < hi) {
++            const uint64_t d_lo = index_pos_dist(e_pos, l->pos[lo]);
++            const uint64_t d_hi = index_pos_dist(e_pos, l->pos[hi - 1]);
++            best = FFMAX(best, FFMAX(d_lo, d_hi));
++        }
++
++        if (++a->next < a->n)
++            from[0].ts = a->ts[a->next];
++        else
++            from[0] = from[--nb_from];
++        if (nb_from)
++            index_heap_down(from, nb_from, 0);
++    }
++    return best;
++}
++
++/**
++ * The plain walk with its rescales, for when the scratch memory of the others
++ * cannot be had.
++ */
++static int64_t index_pos_delta_plain(AVFormatContext *s, int64_t time_tolerance)
+ {
+     int64_t pos_delta = 0;
+-    int64_t skip = 0;
+-    //We could use URLProtocol flags here but as many user applications do not use URLProtocols this would be unreliable
+-    const char *proto = avio_find_protocol_name(s->url);
+-    FFIOContext *ctx;
+-
+-    av_assert0(time_tolerance >= 0);
+-
+-    if (!proto) {
+-        av_log(s, AV_LOG_INFO,
+-               "Protocol name not provided, cannot determine if input is local or "
+-               "a network protocol, buffers and access patterns cannot be configured "
+-               "optimally without knowing the protocol\n");
+-    }
+-
+-    if (proto && !(strcmp(proto, "file") && strcmp(proto, "pipe") && strcmp(proto, "cache")))
+-        return;
+ 
+     for (unsigned ist1 = 0; ist1 < s->nb_streams; ist1++) {
+         AVStream *const st1  = s->streams[ist1];
+@@ -206,9 +470,6 @@ void ff_configure_buffers_for_index(AVFormatContext *s, int64_t time_tolerance)
+                 const AVIndexEntry *const e1 = &sti1->index_entries[i1];
+                 int64_t e1_pts = av_rescale_q(e1->timestamp, st1->time_base, AV_TIME_BASE_Q);
+ 
+-                if (e1->size < (1 << 23))
+-                    skip = FFMAX(skip, e1->size);
+-
+                 for (; i2 < sti2->nb_index_entries; i2++) {
+                     const AVIndexEntry *const e2 = &sti2->index_entries[i2];
+                     int64_t e2_pts = av_rescale_q(e2->timestamp, st2->time_base, AV_TIME_BASE_Q);
+@@ -223,6 +484,97 @@ void ff_configure_buffers_for_index(AVFormatContext *s, int64_t time_tolerance)
+             }
+         }
+     }
++    return pos_delta;
++}
++
++static int64_t index_pos_delta(AVFormatContext *s, int64_t time_tolerance)
++{
++    IndexStream *st;
++    IndexHeapNode *heaps;
++    IndexLeads leads;
++    int64_t *ts, total = 0, delta;
++    unsigned nb = 0;
++    int forward = 1;
++
++    for (unsigned i = 0; i < s->nb_streams; i++) {
++        const FFStream *const sti = ffstream(s->streams[i]);
++        if (sti->nb_index_entries > 0) {
++            nb++;
++            total += sti->nb_index_entries;
++        }
++    }
++    if (nb < 2)
++        return 0;   // no pair to measure
++
++    st      = av_calloc(nb, sizeof(*st));
++    heaps   = av_malloc_array(nb, 2 * sizeof(*heaps));
++    leads.s = av_malloc_array(nb, sizeof(*leads.s));
++    ts      = av_malloc_array(total + nb, sizeof(*ts));  // and the leads' positions
++    if (!st || !heaps || !leads.s || !ts) {
++        av_freep(&st);
++        av_freep(&heaps);
++        av_freep(&leads.s);
++        av_freep(&ts);
++        return index_pos_delta_plain(s, time_tolerance);
++    }
++    leads.pos = ts + total;
++
++    nb = 0;
++    total = 0;
++    for (unsigned i = 0; i < s->nb_streams; i++) {
++        const AVStream *const avst = s->streams[i];
++        const FFStream *const sti  = cffstream(avst);
++        if (sti->nb_index_entries <= 0)
++            continue;
++        st[nb].e  = sti->index_entries;
++        st[nb].n  = sti->nb_index_entries;
++        st[nb].ts = ts + total;
++        forward &= index_rescale(st[nb].e, st[nb].n, avst->time_base, st[nb].ts);
++        total += st[nb].n;
++        nb++;
++    }
++
++    delta = forward ? index_pos_delta_merged(st, nb, &leads, heaps, heaps + nb, time_tolerance)
++                    : index_pos_delta_pairs(st, nb, time_tolerance);
++    av_free(st);
++    av_free(heaps);
++    av_free(leads.s);
++    av_free(ts);
++    return delta;
++}
++
++void ff_configure_buffers_for_index(AVFormatContext *s, int64_t time_tolerance)
++{
++    int64_t pos_delta = 0;
++    int64_t skip = 0;
++    //We could use URLProtocol flags here but as many user applications do not use URLProtocols this would be unreliable
++    const char *proto = avio_find_protocol_name(s->url);
++    FFIOContext *ctx;
++
++    av_assert0(time_tolerance >= 0);
++
++    if (!proto) {
++        av_log(s, AV_LOG_INFO,
++               "Protocol name not provided, cannot determine if input is local or "
++               "a network protocol, buffers and access patterns cannot be configured "
++               "optimally without knowing the protocol\n");
++    }
++
++    if (proto && !(strcmp(proto, "file") && strcmp(proto, "pipe") && strcmp(proto, "cache")))
++        return;
++
++    /* The largest entry under 8 MiB: every entry of every stream, once there
++     * are two streams to pair. */
++    if (s->nb_streams > 1) {
++        for (unsigned i = 0; i < s->nb_streams; i++) {
++            const FFStream *const sti = cffstream(s->streams[i]);
++            for (int j = 0; j < sti->nb_index_entries; j++)
++                if (sti->index_entries[j].size < (1 << 23))
++                    skip = FFMAX(skip, sti->index_entries[j].size);
++        }
++    }
++
++    pos_delta = index_pos_delta(s, time_tolerance);
+ 
+     pos_delta *= 2;
+     ctx = ffiocontext(s->pb);

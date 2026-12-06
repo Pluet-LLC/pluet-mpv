@@ -164,6 +164,9 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_hls_encoder_runs.sh', str(dest)], check=True)
                 # 0321: the last segment of a finished playlist, never served.
                 subprocess.run(['bash', 'scripts/test_hls_last_segment.sh', str(dest)], check=True)
+                # 0322: the buffer of a MOV/MP4 opened over a network, sized
+                # from its index in one pass (series.common).
+                subprocess.run(['bash', 'scripts/test_index_buffer_size.sh', str(dest)], check=True)
                 # The RPU check before libdovi, over libdovi's own test RPUs
                 # (clones the dovi_tool commit versions.json pins).
                 subprocess.run(['bash', 'scripts/test_dovi_rpu_check.sh', str(dest)], check=True)
