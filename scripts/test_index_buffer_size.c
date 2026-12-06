@@ -54,7 +54,7 @@ static void *t_alloc(size_t n, size_t size, int zero)
         return NULL;
     if (size && n > SIZE_MAX / size)
         return NULL;
-    return zero ? calloc(n ? n : 1, size) : malloc(n * size ? n * size : 1);
+    return zero ? calloc(n ? n : 1, size) : malloc(n * size != 0 ? n * size : 1);
 }
 #define av_calloc(n, s) t_alloc((n), (s), 1)
 #define av_malloc_array(n, s) t_alloc((n), (s), 0)
