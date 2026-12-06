@@ -34,6 +34,14 @@ for archive in "${archives[@]}"; do
         ios:arm64|isimulator:arm64|isimulator:x86_64|tvos:arm64|tvsimulator:arm64)
             grep -q '^_mp_spatial_create$' "$work/exports.txt"
             grep -q '^_sab_' "$work/exports.txt"
+            # The Swift bridge keeps nothing external but its entry points
+            # (build_spatial.py localize_bridge): no Swift symbol of its own or
+            # of the standard library's it specialized can meet an app's.
+            if grep -E '^(_\$s|_\$S|_symbolic|__swift|_\$e)' "$work/exports.txt" > "$work/swift.txt"; then
+                echo "$platform/$arch: external Swift symbols in libmpv.a:" >&2
+                head -20 "$work/swift.txt" >&2
+                exit 1
+            fi
             xcrun nm -m "$archive" > "$work/symbols.txt"
             grep -E 'weak external (\[no dead strip\] )?_rust_eh_personality$' "$work/symbols.txt"
             case "$platform" in

@@ -115,6 +115,58 @@ def compile_bridge(root, source, output, mpv, target, sdk, environment):
         "-file-prefix-map", f"{root}=/mpv-build", "-file-prefix-map", f"{source}=/spatial-audio-bridge",
         "-target", target, "-sdk", sdk, "-I", output / "include",
         *sources, resources, "-o", output / "libmpv_spatial.a", env=environment)
+    localize_bridge(output / "libmpv_spatial.a", output, target, sdk, environment)
+
+
+def localize_bridge(archive, output, target, sdk, environment):
+    """Leave only ao_spatial's entry points (mp_spatial_*) external in the bridge.
+
+    swiftc leaves the module's own symbols and the standard library
+    specializations it emitted (weak, hidden: Clock.sleep, Task thunks,
+    collection lookups...) external in the archive. Folded into libmpv.a they
+    sit in the app's own link, where ld64 coalesces each weak one with an app
+    object's copy of the same name, whichever comes first: an app built
+    with another Swift, or for another deployment target, can end up calling
+    the bridge's copy with its own expectations (layout, async context size),
+    or the bridge the app's. The bridge's objects are joined into one, the
+    hidden symbols kept as they are (`-keep_private_externs`), and nmedit then
+    makes every external symbol but the mp_spatial_* ones local: they resolve
+    within the object and nowhere else. The entry points stay hidden (the
+    Swift source is unchanged: @_cdecl of an internal function), which is all
+    ao_spatial.m's object in the same libmpv.a needs.
+    """
+    match = re.fullmatch(r"(arm64|x86_64)-apple-(macos|ios|tvos)([\d.]+)(-simulator)?", target)
+    if not match:
+        raise ValueError(f"Unsupported spatial target: {target}")
+    arch, platform, minimum, simulator = match.groups()
+    platform += simulator or ""
+    version = subprocess.check_output(["xcrun", "--sdk", str(sdk), "--show-sdk-version"], text=True).strip()
+    with tempfile.TemporaryDirectory(prefix="localize-", dir=output) as temporary:
+        work = Path(temporary)
+        objects = work / "objects"
+        objects.mkdir()
+        members = subprocess.check_output(["xcrun", "ar", "-t", str(archive)], text=True).splitlines()
+        members = [m for m in members if m.endswith(".o")]
+        if len(members) != len(set(members)):
+            raise ValueError(f"{archive}: duplicate archive member names would lose objects during extraction")
+        run("xcrun", "ar", "-x", archive, *members, cwd=objects)
+        combined = work / "MPVSpatial.o"
+        run("xcrun", "ld", "-r", "-arch", arch, "-platform_version", platform, minimum, version,
+            "-keep_private_externs", "-o", combined, *sorted(objects.glob("*.o")))
+        defined = subprocess.check_output(["xcrun", "nm", "-gUj", str(combined)], text=True).split()
+        entries = sorted(name for name in defined if name.startswith("_mp_spatial_"))
+        if not entries:
+            raise ValueError(f"{target}: the bridge defines no mp_spatial_* entry point")
+        keep = work / "entries.txt"
+        keep.write_text("".join(f"{name}\n" for name in entries))
+        run("xcrun", "nmedit", "-s", keep, combined)
+        left = subprocess.check_output(["xcrun", "nm", "-gUj", str(combined)], text=True).split()
+        if sorted(left) != entries:
+            raise ValueError(f"{target}: external symbols left in the bridge besides its entry points: "
+                             f"{sorted(set(left) - set(entries))}")
+        archive.unlink()
+        run("xcrun", "libtool", "-static", "-o", archive, combined, env=environment)
+    print(f"{target}: bridge keeps {len(entries)} entry points external, the rest local", flush=True)
 
 
 def build(root, source, output, mpv, target, sdk, rust_target, bridge_only=False):
