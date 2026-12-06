@@ -127,12 +127,13 @@ RULES = {
     # from. The source is the pinned toolchain's share/doc/rust.
     "rust-std": Rule(root=False, files=("COPYRIGHT-library.html",)),
     # Apple components (`apple`). Their prebuilts are read from the upstream source trees versions.json names.
-    # FreeType 2.12.1: freetype's texts, from before the autofitter took in HarfBuzz code.
+    # FreeType 2.15.0, built from source: freetype's texts (the autofitter's HarfBuzz code included).
     "libfreetype": Rule(
         files=("docs/FTL.TXT", "docs/GPLv2.TXT", "src/bdf/README", "src/pcf/README"),
         excerpts=(
             ("src/base/fthash.c", "Copyright 2000", MIT_END),
             ("src/gzip/zlib.h", "Copyright (C) 1995-", "madler@alumni.caltech.edu"),
+            ("src/autofit/ft-hb-ft.c", "Copyright", "MODIFICATIONS."),
         ),
     ),
     # HarfBuzz 8.1.1, as harfbuzz.

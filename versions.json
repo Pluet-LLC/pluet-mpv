@@ -244,19 +244,12 @@
       }
     },
     "libfreetype": {
-      "kind": "prebuilt",
-      "version": "0.17.4",
-      "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.4/libfreetype-all.zip",
-      "sha256": "f0eec59e51f4137ba57afa849393ba4815c25418870b9511990bd4ebeacdbfaf",
-      "provenance": "Hashed 2026-11-10: the archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 5789325 bytes), equals the sha256 GitHub publishes for that release asset (gh api .../releases/tags/<tag>, assets[].digest). Nothing was unzipped or run. The apple driver now refuses an archive that does not match.",
-      "upstream": {
-        "url": "https://github.com/freetype/freetype",
-        "mirror": "https://gitlab.freedesktop.org/freetype/freetype.git",
-        "ref": "VER-2-12-1",
-        "commit": "e8ebfe988b5f57bfb9a3ecb13c70d9791bce9ecf",
-        "version": "2.12.1",
-        "provenance": "mpvkit/libass-build 0.17.4 (Sources/BuildScripts/XCFrameworkBuild/main.swift) clones this ref from FreeType's GitHub mirror; the annotated tag 4cc0dd694aacb6f452608ac290e20332938d17ec dereferences to this commit there and on the freedesktop GitLab, resolved 2026-10-28 with git ls-remote."
-      },
+      "kind": "git",
+      "version": "2.15.0",
+      "url": "https://gitlab.freedesktop.org/freetype/freetype.git",
+      "ref": "VER-2-15-0",
+      "commit": "37515cf56ba3349656049edbed89ffc6f6466f2d",
+      "provenance": "Resolved 2026-12-06 with git ls-remote on the freedesktop GitLab: the annotated tag 631ee12ce7693c9ba9ea33f0235da99218045420 (VER-2-15-0) dereferences to this commit. Built from source (meson, static) in place of mpvkit/libass-build 0.17.4's FreeType 2.12.1, which can't read the 'hvgl' outlines of Apple's PingFang (CJK subtitles drawn as boxes on macOS 27).",
       "platforms": [
         "apple"
       ]

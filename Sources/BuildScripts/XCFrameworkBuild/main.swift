@@ -13,7 +13,7 @@ do {
     let builds: [BaseBuild] = [
         // libass
         ZipBaseBuild(library: .libunibreak),
-        ZipBaseBuild(library: .libfreetype),
+        BuildFreetype(),
         ZipBaseBuild(library: .libfribidi),
         ZipBaseBuild(library: .libharfbuzz),
         BuildASS(),
@@ -854,6 +854,23 @@ private class BuildPlacebo: BaseBuild {
             "-Dd3d11=disabled",
             "-Ddemos=false",
             "-Dtests=false",
+        ]
+    }
+}
+
+/// FreeType from source (meson), static, on the SDK's zlib. 2.15 reads the
+/// 'hvgl' outlines of Apple's own fonts (PingFang: Chinese, Japanese and
+/// Korean subtitles), which 2.12 (mpvkit's prebuilt) drew as boxes. No
+/// HarfBuzz (libass shapes with its own), PNG, bzip2 or Brotli.
+private class BuildFreetype: BaseBuild {
+    init() {
+        super.init(library: .libfreetype)
+    }
+
+    override func arguments(platform: PlatformType, arch: ArchType) -> [String] {
+        [
+            "-Ddefault_library=static", "-Dharfbuzz=disabled", "-Dpng=disabled", "-Dbzip2=disabled",
+            "-Dbrotli=disabled", "-Dzlib=system", "-Dtests=disabled",
         ]
     }
 }
