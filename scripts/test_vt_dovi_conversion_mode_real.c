@@ -7,6 +7,9 @@
 // pointer with an address nothing maps, as initialized state would (ProRes's
 // first member is a table of DSP function pointers). Reading it as an
 // AVClass, as av_opt_get_int(avctx->priv_data, ...) does, faults.
+// setenv() and unsetenv() are POSIX: glibc declares them under -std=c11 only
+// when asked to.
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
