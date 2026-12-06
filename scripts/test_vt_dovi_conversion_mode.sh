@@ -35,11 +35,13 @@ cc -O2 -std=c11 -Wall -Wextra -Werror -I"$workdir" \
 # contexts: every VideoToolbox hwaccel runs this resolution at init, and VP9's
 # and ProRes's priv_data do not start with an AVClass. A minimal host
 # libavcodec with those decoders is built from the same tree (about 2 min).
+# Plain C (--disable-asm): the code under test has no assembly, and a host
+# without nasm (CI's Ubuntu runner) cannot configure x86 assembly at all.
 source_dir="$(cd "$source_dir" && pwd)"
 build="$workdir/build"
 mkdir -p "$build"
 (cd "$build" && "$source_dir/configure" --disable-everything --disable-programs --disable-doc \
-    --disable-network --disable-autodetect --disable-avformat --disable-avdevice \
+    --disable-network --disable-autodetect --disable-asm --disable-avformat --disable-avdevice \
     --disable-avfilter --disable-swscale --disable-swresample \
     --enable-decoder=hevc,vp9,prores,h264 > configure.log 2>&1) \
     || { tail -20 "$build/configure.log"; exit 1; }

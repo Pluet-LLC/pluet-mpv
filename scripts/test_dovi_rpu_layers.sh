@@ -51,7 +51,7 @@ build="$workdir/build"
 mkdir -p "$build"
 (cd "$build" && "$ffmpeg_dir/configure" --disable-everything --disable-programs \
     --disable-doc --disable-avformat --disable-avdevice --disable-avfilter \
-    --disable-swscale --disable-swresample --disable-autodetect \
+    --disable-swscale --disable-swresample --disable-autodetect --disable-asm \
     --enable-decoder=hevc,av1 >/dev/null && make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)" \
     libavutil/libavutil.a libavcodec/libavcodec.a >/dev/null)
 
