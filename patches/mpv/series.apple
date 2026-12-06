@@ -167,3 +167,7 @@
 # Where the 1st generation Apple TV 4K starts at 50 Hz, and what it saved there
 # (test_avf_vsync_snap.sh).
 0358-avfoundation-first-generation-start-point-at-50-hz.patch
+# A speed change cut in without a break: the old sound plays until the new
+# one is made, then the output drops what follows the earliest point it can
+# cut at (test_speed_splice.sh).
+0362-player-a-speed-change-cut-in-without-a-break.patch

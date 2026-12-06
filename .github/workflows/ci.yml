@@ -123,6 +123,8 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_audio_passthrough_fallback.sh', str(dest)], check=True)
                 # The passthrough sink's stall watchdog on a fake clock.
                 subprocess.run(['bash', 'scripts/test_ao_avfoundation_stall.sh', str(dest)], check=True)
+                # 0362: a speed change cut in without a break.
+                subprocess.run(['bash', 'scripts/test_speed_splice.sh', str(dest)], check=True)
                 # The OSD's subtitle schedule query outside osd->lock (series.common).
                 subprocess.run(['bash', 'scripts/test_osd_sub_schedule_lock.sh', str(dest)], check=True)
                 # --sub-ass-render-threads reaching ass_set_threads().

@@ -1,0 +1,749 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 16:00:00 +0000
+Subject: [PATCH] player: a speed change cut in without a break
+
+0361 dropped what the output held at a speed change and fed it again
+through a new decoder: on a Mac the core was busy some 0.09 s, the sound
+broke off, and some 0.1-0.17 s of it was heard twice (audio-pts fell from
+6.01 to 5.85 and went on from there).
+
+Now an output that can take back what it queued (ao_cut(), a new pull-AO
+driver callback; ao_avfoundation's PCM path has it) keeps the old sound
+playing while the chain makes it again at the new speed from where
+playback is (decoder and filters reset, the stream read again, no new
+decoder). What's made is held until it reaches a point the output can cut
+at: the end of what the renderer holds, or the start of one of its
+buffers it can still flush (flushFromSourceTime:, refused too close to
+the playhead), the earliest one first. The output drops what follows that
+point, and the held sound, trimmed to the sample, follows it there. An
+output that can't cut (paused, no point in reach) has the new sound
+follow all of the old. Passthrough is never touched (0361's conditions).
+
+The queued sound is then at two speeds: the player keeps the points
+where its speed changes, so audio-pts and the video's timing take each
+part at its own speed. A short read after the cut no longer counts as an
+underrun, and gets its own output time (the delay counted a full one,
+75 ms too many). The queue is refilled 0.1 s of output per turn of the
+playloop, so its seconds aren't made in one go with the picture waiting.
+
+Measured on a Mac (ao_avfoundation, a 400 Hz + 100 Hz/s chirp, 1x to 2x
+at 6 s, 2x to 1x at 9 s, 1x to 1.5x at 10.3 s), rebuilding what the
+renderer was given from its buffers and the flushes: no sample uncovered
+or covered twice, the chirp's media position goes on without a step back
+(only scaletempo2's own ~15 ms lag at 2x), the new speed heard 0.12-0.2 s
+after the change (0.6 s when only the renderer's end was in reach),
+audio-pts without a step back (was 0.07-0.11 s before the short-read fix),
+setting the speed 0.2-0.5 ms of core time (was ~110 ms).
+
+Test: test_speed_splice.sh.
+---
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+index 9aeed11..3be005d 100644
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -113,6 +113,8 @@ int ao_query_and_reset_events(struct ao *ao, int events);
+ void ao_request_reload(struct ao *ao);
+ void ao_request_pcm_fallback(struct ao *ao);
+ bool ao_drains_itself(struct ao *ao);
++bool ao_can_cut(struct ao *ao);
++double ao_cut(struct ao *ao, double keep_min, double keep_max);
+ bool ao_get_route_id(char *buf, size_t size);
+ struct ao_route_watch;
+ struct ao_route_watch *ao_route_watch_create(void);
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 8c79347..febe49b 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -1147,6 +1147,12 @@ static void feed(struct ao *ao)
+     int64_t time_delta = CMTimeGetNanoseconds(CMTimeMake(request_sample_count, samplerate));
+     bool eof;
+     int real_sample_count = ao_read_data(ao, data, request_sample_count, end_time_av - cur_time_av + cur_time_mp + time_delta, &eof, false, true);
++    // A short read (the queue refilling after a cut) was given the output
++    // time of a full one, which the delay would count until the next read.
++    if (real_sample_count > 0 && real_sample_count < request_sample_count) {
++        ao_set_end_time_ns(ao, end_time_av - cur_time_av + cur_time_mp +
++            CMTimeGetNanoseconds(CMTimeMake(real_sample_count, samplerate)));
++    }
+     if (eof) {
+         [p->renderer stopRequestingMediaData];
+         p->pcm_started = false;
+@@ -1229,6 +1235,97 @@ static void pcm_request_data(struct ao *ao)
+     }];
+ }
+ 
++// Have the renderer drop what it holds from a buffer's start on. It renders
++// some way ahead of the clock and refuses a time it has got to (on a Mac the
++// earliest it took was 0.7 s ahead), keeping all it has.
++static bool pcm_flush_from(struct ao *ao, CMTime at)
++{
++    struct priv *p = ao->priv;
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
++    __block BOOL flushed = NO;
++    [p->renderer flushFromSourceTime:at completionHandler:^(BOOL succeeded) {
++        flushed = succeeded;
++        dispatch_semaphore_signal(done);
++    }];
++    // The answer comes from the renderer's own queue, in well under a
++    // millisecond. Without one, what it holds is unknown: start over.
++    bool answered = !dispatch_semaphore_wait(done,
++        dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
++    dispatch_release(done);
++    if (!answered) {
++        MP_ERR(ao, "the renderer did not answer a flush\n");
++        ao_request_reload(ao);
++        return false;
++    }
++    return flushed;
++}
++
++// See ao_driver.cut. The renderer's queue is cut at the start of one of its
++// buffers, or left whole if it ends in the window; what the core queued after
++// it goes (drop_unread). The renderer plays the next buffer right after what
++// it kept.
++static int64_t cut(struct ao *ao, int64_t keep_min_ns, int64_t keep_max_ns,
++                   int64_t (*drop_unread)(struct ao *ao, int64_t end_time_ns))
++{
++    struct priv *p = ao->priv;
++    __block int64_t dropped = -1;
++
++    if (p->spdif)
++        return -1;
++
++    void (^cut_block)(void) = ^{
++        if (!p->pcm_started || p->pcm_paused || p->pcm_eof || p->end_time_av < 0)
++            return;
++        int64_t now = CMTimeGetNanoseconds([p->synchronizer currentTime]);
++        pcm_drop_played(p);
++        int64_t end = p->end_time_av;
++        NSUInteger count = p->pcm_queued.count;
++        NSUInteger from = count;
++        if (end - now < keep_min_ns)
++            return;
++        if (end - now > keep_max_ns) {
++            [p->renderer stopRequestingMediaData];
++#if TARGET_OS_OSX
++            pcm_cancel_pending_feed(p);
++#endif
++            bool cut_done = false;
++            for (NSUInteger n = 0; n < count; n++) {
++                CMSampleBufferRef b = (CMSampleBufferRef)p->pcm_queued[n];
++                CMTime start = CMSampleBufferGetPresentationTimeStamp(b);
++                int64_t ahead = CMTimeGetNanoseconds(start) - now;
++                if (ahead < keep_min_ns)
++                    continue;
++                if (ahead > keep_max_ns)
++                    break;
++                if (pcm_flush_from(ao, start)) {
++                    end = CMTimeGetNanoseconds(start);
++                    from = n;
++                    cut_done = true;
++                    break;
++                }
++            }
++            if (!cut_done) {
++                pcm_request_data(ao);
++                return;
++            }
++        }
++        int64_t samples = 0;
++        for (NSUInteger n = from; n < count; n++)
++            samples += CMSampleBufferGetNumSamples((CMSampleBufferRef)p->pcm_queued[n]);
++        [p->pcm_queued removeObjectsInRange:NSMakeRange(from, count - from)];
++        p->end_time_av = end;
++        samples += drop_unread(ao, end - now + mp_time_ns());
++        dropped = samples;
++        if (from < count)
++            pcm_request_data(ao);
++    };
++    if (dispatch_get_specific(&avfoundation_queue_key) == p)
++        cut_block();
++    else
++        dispatch_sync(p->queue, cut_block);
++    return dropped;
++}
++
+ // The desired transport state. A start that is not scheduled yet waits with a
+ // pause.
+ static void avp_set_playing(struct priv *p, bool playing)
+@@ -2104,6 +2201,7 @@ void ao_avfoundation_route_watch_destroy(struct ao_route_watch *w) {}
+     .control        = control,
+     .reset          = stop,
+     .start          = start,
++    .cut            = cut,
+     .set_pause      = set_pause,
+     .list_devs      = ca_get_device_list,
+     .priv_size      = sizeof(struct priv),
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+index e840370..c5b22ca 100644
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -65,6 +65,9 @@ struct buffer_state {
+     bool tail;                  // pull AOs: no longer streaming after EOF, but
+                                 // the device still plays what it was given
+     bool tail_paused;           // driver->set_pause() was used on the tail
++    bool refilling;             // pull AOs: cut (ao_cut_buffered()), and the
++                                // queue not refilled yet, which isn't an
++                                // underrun
+ 
+     int64_t queued_time_ns;     // duration of samples that have been queued to
+                                 // the device but have not been played.
+@@ -190,8 +193,11 @@ static int ao_read_data_locked(struct ao *ao, void **data, int samples,
+     if (pos > 0)
+         p->end_time_ns = out_time_ns;
+ 
++    if (pos == samples || *eof || !p->playing)
++        p->refilling = false;
++
+     if (pos < samples && p->playing && !p->paused &&
+-        !(*eof && ao->drains_itself))
++        !(*eof && ao->drains_itself) && !p->refilling)
+     {
+         p->playing = false;
+         ao->wakeup_cb(ao->wakeup_ctx);
+@@ -364,6 +370,62 @@ double ao_get_delay(struct ao *ao)
+     return driver_delay + pending / (double)ao->samplerate;
+ }
+ 
++// A driver's cut() calls this with its reading stopped: drop what it hasn't
++// read yet, and set the output time of the last sample it keeps (as for
++// ao_read_data()). Returns the samples dropped.
++static int64_t ao_cut_buffered(struct ao *ao, int64_t end_time_ns)
++{
++    struct buffer_state *p = ao->buffer_state;
++
++    mp_mutex_lock(&p->lock);
++    int64_t dropped = mp_async_queue_get_samples(p->queue);
++    if (p->pending)
++        dropped += mp_aframe_get_size(p->pending);
++    TA_FREEP(&p->pending);
++    mp_async_queue_reset(p->queue);
++    mp_filter_reset(p->filter_root);
++    mp_async_queue_resume_reading(p->queue);
++    if (p->streaming)
++        p->end_time_ns = end_time_ns;
++    p->refilling = true;
++    mp_mutex_unlock(&p->lock);
++
++    return dropped;
++}
++
++// Whether the output can take back queued sound without a break (ao_cut()).
++bool ao_can_cut(struct ao *ao)
++{
++    return ao->driver->cut && !ao->driver->write && !ao->stream_silence;
++}
++
++// Drop the sound queued for output from a point keep_min to keep_max seconds
++// ahead on; what's written next is played right after it, without a break.
++// Returns the seconds of output dropped, or -1 if the output can't: it isn't
++// playing, or no point in the window can be cut at.
++double ao_cut(struct ao *ao, double keep_min, double keep_max)
++{
++    struct buffer_state *p = ao->buffer_state;
++
++    if (!ao_can_cut(ao))
++        return -1;
++
++    mp_mutex_lock(&p->lock);
++    bool playing = p->playing && !p->paused && p->streaming;
++    mp_mutex_unlock(&p->lock);
++    if (!playing)
++        return -1;
++
++    // The driver takes the lock in ao_cut_buffered(), from its own thread if
++    // need be, as its reading does.
++    int64_t dropped = ao->driver->cut(ao, MP_TIME_S_TO_NS(keep_min),
++                                      MP_TIME_S_TO_NS(keep_max),
++                                      ao_cut_buffered);
++    if (dropped < 0)
++        return -1;
++    return dropped / (double)ao->samplerate;
++}
++
+ // Fully stop playback; clear buffers, including queue.
+ void ao_reset(struct ao *ao)
+ {
+@@ -394,6 +456,7 @@ void ao_reset(struct ao *ao)
+     p->hw_paused = false;
+     p->tail = p->tail_paused = false;
+     p->end_time_ns = 0;
++    p->refilling = false;
+ 
+     mp_mutex_unlock(&p->lock);
+ 
+diff --git a/audio/out/internal.h b/audio/out/internal.h
+index 8da0e70..5badb16 100644
+--- a/audio/out/internal.h
++++ b/audio/out/internal.h
+@@ -182,6 +182,16 @@ struct ao_driver {
+     // until reset(). For drivers that hold audio back until they get more.
+     void (*end_of_stream)(struct ao *ao);
+ 
++    // pull based, optional: while playing, drop what is queued for output
++    // from a point keep_min_ns to keep_max_ns ahead on, where the next sample
++    // read follows without a break. With its reading stopped, the driver
++    // calls drop_unread() for what it hasn't read yet, with the output time
++    // of the last sample it keeps (as for ao_read_data()); that returns the
++    // samples it dropped. Returns the samples dropped in all, or -1 if no
++    // point in the window allows a cut.
++    int64_t (*cut)(struct ao *ao, int64_t keep_min_ns, int64_t keep_max_ns,
++                   int64_t (*drop_unread)(struct ao *ao, int64_t end_time_ns));
++
+     // optional: mpv's software volume changed (ao_set_gain()). For drivers
+     // whose output it never reaches, such as a bitstream the host renders.
+     void (*set_gain)(struct ao *ao, float gain);
+diff --git a/player/audio.c b/player/audio.c
+index 50c89e4..666ea00 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include <stddef.h>
++#include <string.h>
+ #include <stdbool.h>
+ #include <inttypes.h>
+ #include <limits.h>
+@@ -216,9 +217,20 @@ static bool has_video_track(struct MPContext *mpctx)
+     return false;
+ }
+ 
++static void splice_drop_held(struct ao_chain *ao_c)
++{
++    for (int n = 0; n < ao_c->num_held; n++)
++        mp_frame_unref(&ao_c->held[n]);
++    ao_c->num_held = 0;
++}
++
+ static void ao_chain_reset_state(struct ao_chain *ao_c)
+ {
+     ao_c->last_out_pts = MP_NOPTS_VALUE;
++    splice_drop_held(ao_c);
++    ao_c->splice_pending = false;
++    ao_c->refill_paced = false;
++    ao_c->num_speed_seg = 0;
+     TA_FREEP(&ao_c->gap_frame);
+     ao_c->gap_checked = false;
+     ao_c->gaps_unreliable = false;
+@@ -290,6 +302,7 @@ static void ao_chain_uninit(struct ao_chain *ao_c)
+     talloc_free(ao_c->filter->f);
+     talloc_free(ao_c->ao_filter);
+     talloc_free(ao_c->gap_frame);
++    splice_drop_held(ao_c);
+     talloc_free(ao_c);
+ }
+ 
+@@ -811,6 +824,81 @@ double written_audio_pts(struct MPContext *mpctx)
+     return mpctx->ao_chain ? mpctx->ao_chain->last_out_pts : MP_NOPTS_VALUE;
+ }
+ 
++// --- speed changes spliced in
++//
++// After a speed change the output still holds sound made at the old speed, up
++// to where the new one was cut in, so the speed of what's queued changes along
++// it. ao_c->speed_seg[] has the points where it does.
++
++// The media time the last out seconds of the queue (ending at written pts)
++// take.
++static double queued_media_back(struct ao_chain *ao_c, double speed, double out)
++{
++    double pos = ao_c->last_out_pts;
++    double media = 0;
++    for (int n = ao_c->num_speed_seg - 1; n >= 0 && out > 0; n--) {
++        double seg_out = (pos - ao_c->speed_seg[n].pts) / speed;
++        if (seg_out > 0) {
++            double part = MPMIN(out, seg_out);
++            media += part * speed;
++            pos -= part * speed;
++            out -= part;
++        }
++        speed = ao_c->speed_seg[n].speed;
++    }
++    return media + MPMAX(out, 0) * speed;
++}
++
++// The output time the last media seconds of the queue take.
++static double queued_out_back(struct ao_chain *ao_c, double speed, double media)
++{
++    double pos = ao_c->last_out_pts;
++    double out = 0;
++    for (int n = ao_c->num_speed_seg - 1; n >= 0 && media > 0; n--) {
++        double seg_media = pos - ao_c->speed_seg[n].pts;
++        if (seg_media > 0) {
++            double part = MPMIN(media, seg_media);
++            out += part / speed;
++            pos -= part;
++            media -= part;
++        }
++        speed = ao_c->speed_seg[n].speed;
++    }
++    return out + MPMAX(media, 0) / speed;
++}
++
++// The speed the queued sound just before pts was made at.
++static double queued_speed_at(struct ao_chain *ao_c, double speed, double pts)
++{
++    for (int n = 0; n < ao_c->num_speed_seg; n++) {
++        if (pts <= ao_c->speed_seg[n].pts)
++            return ao_c->speed_seg[n].speed;
++    }
++    return speed;
++}
++
++// Forget the points that were played.
++static void queued_speed_prune(struct ao_chain *ao_c, double playing)
++{
++    int n = 0;
++    while (n < ao_c->num_speed_seg && ao_c->speed_seg[n].pts <= playing)
++        n++;
++    ao_c->num_speed_seg -= n;
++    memmove(ao_c->speed_seg, ao_c->speed_seg + n,
++            ao_c->num_speed_seg * sizeof(ao_c->speed_seg[0]));
++}
++
++// The output time the media seconds back from the written pts take, for the
++// video's timing.
++double audio_out_time_back(struct MPContext *mpctx, double media)
++{
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    if (!ao_c || !ao_c->num_speed_seg || ao_c->last_out_pts == MP_NOPTS_VALUE)
++        return media / mpctx->video_speed;
++    return queued_out_back(ao_c, mpctx->audio_speed, media);
++}
++// --- end speed changes
++
+ // Return pts value corresponding to currently playing audio adjusted for AO delay
+ // and playback speed.
+ double playing_audio_pts(struct MPContext *mpctx)
+@@ -818,6 +906,9 @@ double playing_audio_pts(struct MPContext *mpctx)
+     double pts = written_audio_pts(mpctx);
+     if (pts == MP_NOPTS_VALUE || !mpctx->ao)
+         return pts;
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    if (ao_c->num_speed_seg)
++        return pts - queued_media_back(ao_c, mpctx->audio_speed, ao_get_delay(mpctx->ao));
+     return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);
+ }
+ 
+@@ -1000,6 +1091,170 @@ static struct mp_frame read_audio_frame(struct ao_chain *ao_c, struct mp_pin *pi
+ }
+ // --- end audio gaps
+ 
++// --- speed changes spliced in (the cut)
++
++// The least output time the new sound has to reach the output before the
++// old one runs out.
++#define SPLICE_MIN_LEAD 0.1
++
++// After the cut, the output's queue is refilled this much output time per
++// turn of the playloop (some 2 ms of decoding and stretching at 2x), so the
++// seconds it holds aren't made in one go with the picture waiting; unless
++// less than SPLICE_REFILL_LOW is left.
++#define SPLICE_REFILL_TURN 0.1
++#define SPLICE_REFILL_LOW 0.3
++
++// The start pts of what's held.
++static double splice_held_start(struct ao_chain *ao_c)
++{
++    for (int n = 0; n < ao_c->num_held; n++) {
++        if (ao_c->held[n].type == MP_FRAME_AUDIO)
++            return mp_aframe_get_pts(ao_c->held[n].data);
++    }
++    return MP_NOPTS_VALUE;
++}
++
++// The end pts of what's held; *eof if the end of the stream is held too.
++static double splice_held_end(struct ao_chain *ao_c, bool *eof)
++{
++    *eof = false;
++    for (int n = ao_c->num_held - 1; n >= 0; n--) {
++        if (ao_c->held[n].type == MP_FRAME_EOF)
++            *eof = true;
++        if (ao_c->held[n].type == MP_FRAME_AUDIO)
++            return mp_aframe_end_pts(ao_c->held[n].data);
++    }
++    return MP_NOPTS_VALUE;
++}
++
++// The new sound follows the old at pts: the output dropped what was queued
++// after it, and what's held is trimmed to start there, to the sample.
++static void splice_finish(struct ao_chain *ao_c, double pts)
++{
++    struct MPContext *mpctx = ao_c->mpctx;
++
++    double speed = queued_speed_at(ao_c, mpctx->audio_speed, pts);
++    while (ao_c->num_speed_seg &&
++           ao_c->speed_seg[ao_c->num_speed_seg - 1].pts >= pts)
++        ao_c->num_speed_seg--;
++    ao_c->speed_seg[ao_c->num_speed_seg++] = (struct audio_speed_seg){pts, speed};
++
++    if (mpctx->video_status != STATUS_EOF)
++        mpctx->delay -= ao_c->last_out_pts - pts;
++    ao_c->last_out_pts = pts;
++
++    int num = 0;
++    for (int n = 0; n < ao_c->num_held; n++) {
++        struct mp_frame frame = ao_c->held[n];
++        if (frame.type == MP_FRAME_AUDIO) {
++            mp_aframe_clip_timestamps(frame.data, pts, MP_NOPTS_VALUE);
++            if (!mp_aframe_get_size(frame.data)) {
++                mp_frame_unref(&frame);
++                continue;
++            }
++        }
++        ao_c->held[num++] = frame;
++    }
++    ao_c->num_held = num;
++    ao_c->splice_pending = false;
++    ao_c->refill_paced = true;
++    ao_c->refill_turn = 0;
++    MP_VERBOSE(mpctx, "new speed cut in at %f\n", pts);
++}
++
++// While a speed change is pending: hold what the chain makes at the new
++// speed, the old sound playing on, until the output can cut it in.
++static void splice_process(struct ao_chain *ao_c, struct mp_filter *f)
++{
++    struct MPContext *mpctx = ao_c->mpctx;
++
++    bool eof;
++    double end = splice_held_end(ao_c, &eof);
++    if (!eof && (end == MP_NOPTS_VALUE || end < ao_c->splice_end)) {
++        if (!mp_pin_out_request_data(f->ppins[0]))
++            return;
++        struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
++        if (frame.type == MP_FRAME_AUDIO || frame.type == MP_FRAME_EOF) {
++            MP_TARRAY_APPEND(ao_c, ao_c->held, ao_c->num_held, frame);
++        } else {
++            mp_frame_unref(&frame);
++        }
++        mp_filter_internal_mark_progress(f);
++        end = splice_held_end(ao_c, &eof);
++        if (end == MP_NOPTS_VALUE && !eof)
++            return;
++    }
++
++    // All of the old sound plays first.
++    if (eof || end >= ao_c->splice_end) {
++        splice_finish(ao_c, ao_c->splice_end);
++        mp_filter_internal_mark_progress(f);
++        return;
++    }
++
++    // Else the earliest point the output can cut at that what's held reaches
++    // to; tried again as more is held.
++    if (ao_c->splice_tried != MP_NOPTS_VALUE && end - ao_c->splice_tried < 0.05)
++        return;
++    ao_c->splice_tried = end;
++    double speed = mpctx->audio_speed;
++    double written = ao_c->last_out_pts;
++    double delay = ao_get_delay(ao_c->ao);
++    double keep_max = delay - queued_out_back(ao_c, speed, written - end);
++    double keep_min = delay - queued_out_back(ao_c, speed,
++                                              written - splice_held_start(ao_c));
++    keep_min = MPMAX(keep_min, SPLICE_MIN_LEAD);
++    if (keep_max <= keep_min)
++        return;
++    double dropped = ao_cut(ao_c->ao, keep_min, keep_max);
++    if (dropped < 0)
++        return;
++    splice_finish(ao_c, written - queued_media_back(ao_c, speed, dropped));
++    mp_filter_internal_mark_progress(f);
++}
++
++// A speed change, while a PCM output holds seconds made at the old speed:
++// the old sound plays on while the chain makes it again from where playback
++// is at the new speed, and the output cuts the new sound in at the earliest
++// point it can (splice_process()). No break, nothing played twice, and the
++// position stays exact. Call before the new speed is set (audio_speed is the
++// old one). Returns false if this output or state doesn't allow it.
++bool audio_splice_speed_change(struct MPContext *mpctx)
++{
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    struct track *track = ao_c ? ao_c->track : NULL;
++    if (!track || !track->dec || !track->stream || !ao_c->ao ||
++        !ao_can_cut(ao_c->ao) || mpctx->audio_status != STATUS_PLAYING ||
++        mpctx->play_dir != 1 || ao_c->out_eof || ao_c->gap_frame ||
++        ao_c->jump_pts != MP_NOPTS_VALUE ||
++        ao_c->last_out_pts == MP_NOPTS_VALUE || ao_c->filter->ao_needs_update)
++        return false;
++
++    if (!ao_c->splice_pending) {
++        if (ao_c->num_speed_seg >= MP_ARRAY_SIZE(ao_c->speed_seg) - 1)
++            return false;
++        ao_c->speed_seg[ao_c->num_speed_seg++] =
++            (struct audio_speed_seg){ao_c->last_out_pts, mpctx->audio_speed};
++        ao_c->splice_pending = true;
++        ao_c->splice_end = ao_c->last_out_pts;
++    }
++    // (Changed again before it was cut in: made again at the newest speed.)
++    splice_drop_held(ao_c);
++    ao_c->splice_tried = MP_NOPTS_VALUE;
++
++    mp_filter_reset(track->dec->f);
++    mp_filter_reset(ao_c->filter->f);
++    track->selected = false;
++    reselect_demux_stream(mpctx, track, false);
++    track->selected = true;
++    reselect_demux_stream(mpctx, track, false);
++
++    mp_filter_wakeup(ao_c->ao_filter);
++    mp_wakeup_core(mpctx);
++    return true;
++}
++// --- end speed changes
++
+ static void ao_process(struct mp_filter *f)
+ {
+     struct ao_chain *ao_c = f->priv;
+@@ -1040,10 +1295,30 @@ static void ao_process(struct mp_filter *f)
+     if (ao_c->untimed_throttle)
+         return;
+ 
+-    if (!mp_pin_can_transfer_data(ao_c->queue_filter->pins[0], f->ppins[0]))
++    if (ao_c->splice_pending) {
++        splice_process(ao_c, f);
++        return;
++    }
++
++    // Refilling after a speed change: on in the next turn (fill_audio_out_buffers()).
++    if (ao_c->refill_paced && ao_c->refill_turn >= SPLICE_REFILL_TURN &&
++        ao_get_delay(ao_c->ao) > SPLICE_REFILL_LOW)
+         return;
+ 
+-    struct mp_frame frame = read_audio_frame(ao_c, f->ppins[0]);
++    // What was made for a speed change goes first.
++    bool held = ao_c->num_held > 0;
++    struct mp_frame frame;
++    if (held) {
++        if (!mp_pin_in_needs_data(ao_c->queue_filter->pins[0]))
++            return;
++        frame = ao_c->held[0];
++        MP_TARRAY_REMOVE_AT(ao_c->held, ao_c->num_held, 0);
++        mp_filter_internal_mark_progress(f);
++    } else {
++        if (!mp_pin_can_transfer_data(ao_c->queue_filter->pins[0], f->ppins[0]))
++            return;
++        frame = read_audio_frame(ao_c, f->ppins[0]);
++    }
+     if (frame.type == MP_FRAME_AUDIO) {
+         struct mp_aframe *af = frame.data;
+ 
+@@ -1065,7 +1340,7 @@ static void ao_process(struct mp_filter *f)
+                 return;
+             }
+         }
+-        if (handle_audio_gap(ao_c, af)) {
++        if (!held && handle_audio_gap(ao_c, af)) {
+             ao_c->gap_frame = af;
+             // (Nothing else requests the frame that's looked at.)
+             if (!ao_c->gap_checked)
+@@ -1086,6 +1361,8 @@ static void ao_process(struct mp_filter *f)
+         }
+ 
+         mpctx->shown_aframes += samples;
++        if (ao_c->refill_paced)
++            ao_c->refill_turn += samples / (double)mp_aframe_get_rate(af);
+         double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;
+         if (mpctx->video_status != STATUS_EOF)
+             mpctx->delay += samples / real_samplerate;
+@@ -1308,6 +1585,22 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+     if (!ao_c)
+         return;
+ 
++    if (ao_c->num_speed_seg && mpctx->ao)
++        queued_speed_prune(ao_c, playing_audio_pts(mpctx));
++
++    if (ao_c->refill_paced) {
++        if (!ao_c->ao || ao_c->out_eof || mpctx->audio_status != STATUS_PLAYING ||
++            mp_async_queue_is_full(ao_c->ao_queue))
++        {
++            ao_c->refill_paced = false;
++            mp_filter_wakeup(ao_c->ao_filter);
++        } else if (ao_c->refill_turn >= SPLICE_REFILL_TURN) {
++            ao_c->refill_turn = 0;
++            mp_filter_wakeup(ao_c->ao_filter);
++            mp_set_timeout(mpctx, 0.004);
++        }
++    }
++
+     if (ao_c->filter->failed_output_conversion) {
+         error_on_track(mpctx, ao_c->track);
+         return;
+diff --git a/player/command.c b/player/command.c
+index c0b1f43..87abc1f 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -8684,6 +8684,14 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+         ao_get_delay(mpctx->ao) > SPEED_REFEED_MIN_QUEUED)
+         flags |= UPDATE_AD;
+ 
++    // An output that can take back what it queued keeps the old sound
++    // playing until the new one is made, and cuts it in without a break.
++    if ((flags & UPDATE_AD) && !(callback->flags & UPDATE_AD) &&
++        (opt_ptr == &opts->playback_speed || opt_ptr == &opts->playback_pitch ||
++         opt_ptr == &opts->pitch_correction) &&
++        audio_splice_speed_change(mpctx))
++        flags &= ~UPDATE_AD;
++
+     if (flags & UPDATE_AD && mpctx->ao_chain) {
+         // As when the track is switched: the sound that's queued is not waited
+         // for (an output with another format would be drained first, which
+diff --git a/player/core.h b/player/core.h
+index c45cac8..9d89e8a 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -240,6 +240,22 @@ struct ao_chain {
+ 
+     bool ao_underrun;   // last known AO state
+     bool underrun;      // for cache pause logic
++
++    // A speed change spliced in (audio_splice_speed_change()).
++    bool splice_pending;        // the new sound is made, not cut in yet
++    double splice_end;          // where the old sound ends (written pts)
++    double splice_tried;        // end of what was held at the last try
++    struct mp_frame *held;      // made at the new speed, not written yet
++    int num_held;
++    bool refill_paced;          // the queue refilled a turn at a time
++    double refill_turn;         // output seconds written in this turn
++    // Where the speed of the queued sound changes: what's before .pts (back
++    // to the one before) was made at .speed, what's after the last one at
++    // mpctx->audio_speed.
++    struct audio_speed_seg {
++        double pts, speed;
++    } speed_seg[8];
++    int num_speed_seg;
+ };
+ 
+ /* Note that playback can be paused, stopped, etc. at any time. While paused,
+@@ -556,6 +572,8 @@ void uninit_audio_decoder(struct MPContext *mpctx);
+ void reinit_audio_decoder(struct MPContext *mpctx);
+ int reinit_audio_filters(struct MPContext *mpctx);
+ double playing_audio_pts(struct MPContext *mpctx);
++double audio_out_time_back(struct MPContext *mpctx, double media);
++bool audio_splice_speed_change(struct MPContext *mpctx);
+ void fill_audio_out_buffers(struct MPContext *mpctx);
+ double written_audio_pts(struct MPContext *mpctx);
+ void clear_audio_output_buffers(struct MPContext *mpctx);
+diff --git a/player/video.c b/player/video.c
+index d1ccd53..3b64ea0 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -1309,6 +1309,17 @@ void write_video(struct MPContext *mpctx)
+     mpctx->time_frame -= get_relative_time(mpctx);
+     update_avsync_before_frame(mpctx);
+ 
++    // Right after a speed change, the audio written past the frame is partly
++    // at the old speed (audio.c, speed_seg), which the audio timing above took
++    // at the new one.
++    if (mpctx->audio_status == STATUS_PLAYING && mpctx->ao &&
++        !ao_untimed(mpctx->ao) && !mpctx->display_sync_active &&
++        vo->opts->video_sync != VS_NONE && mpctx->video_status >= STATUS_READY)
++    {
++        mpctx->time_frame += mpctx->delay / mpctx->video_speed -
++                             audio_out_time_back(mpctx, mpctx->delay);
++    }
++
+     // Enforce timing subtitles to video frames.
+     osd_set_force_video_pts(mpctx->osd, MP_NOPTS_VALUE);
+ 
