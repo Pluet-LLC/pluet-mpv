@@ -161,6 +161,7 @@ static void reset(bool hevc)
 {
     videotoolbox_forget_pictures(&vt);
     free(vt.kept);
+    free(vt.bitstream);
     memset(&vt, 0, sizeof(vt));
     memset(&session, 0, sizeof(session));
     session.hevc = hevc;
