@@ -40,6 +40,11 @@
 #   clipped layers     no composite for a run its clip hides whole, no shadow
 #                      for one whose shadow it hides (text that has left the
 #                      screen, a shadow thrown off it)
+# And one that changes what is drawn:
+#   named instances    a variable font's named instances found by their
+#                      PostScript name, weighed by their 'wght' coordinate
+#                      and opened with their outlines (PingFang Regular
+#                      instead of Medium for Chinese on Apple)
 0001-ass-fast-blur-kernels.patch
 0002-ass-parse-and-rasterize-faster.patch
 0003-ass-threaded-rendering-image-pool-and-layout-cache.patch
@@ -54,3 +59,4 @@
 0012-ass-parse-drawings-and-numbers-faster.patch
 0014-ass-no-bitmaps-for-transparent-runs.patch
 0015-ass-spare-a-run-the-layers-its-clip-hides.patch
+0016-ass-named-instances-of-variable-fonts.patch

@@ -1,0 +1,139 @@
+ass: named instances of variable fonts
+
+Apple's PingFang (PingFangUI.ttc, what CoreText falls back to for Chinese)
+is a variable font: its Regular, Light, Medium... are named instances of
+one face, which FreeType opens as face index (instance << 16) | face. The
+CoreText provider names each by its PostScript name with index -1, and
+ass_face_open() looked for the name among the faces' default instances
+only, so every weight but the default one failed ("Failed to find font
+'PingFangSC-Regular'") and Chinese subtitles were drawn in PingFang's
+default instance, Medium, beside Regular Japanese and Korean.
+
+The search now goes on among the named instances of the faces whose own
+PostScript name has the same family part (six opens for PingFang SC, not
+the file's ~300). A named instance's weight is its 'wght' coordinate, not
+the OS/2 class of the default instance, so the selector tells Regular
+(400) from Medium (500). And a named instance is set on the face after it
+is opened (FT_Set_Named_Instance): FreeType 2.15's 'hvgl' driver keeps the
+default instance's outlines for a face opened by an instance's index.
+
+Measured on macOS 27 with the CoreText provider, 56 px, coverage per
+character: Chinese Simplified 506 -> 399, Traditional 559 -> 445,
+Japanese 414 -> 376, Korean 401 -> 401.
+---
+diff --git a/libass/ass_font.c b/libass/ass_font.c
+index 4323d24..b5b4666 100644
+--- a/libass/ass_font.c
++++ b/libass/ass_font.c
+@@ -28,6 +28,7 @@
+ #include FT_OUTLINE_H
+ #include FT_TRUETYPE_IDS_H
+ #include FT_TYPE1_TABLES_H
++#include FT_MULTIPLE_MASTERS_H
+ #include <limits.h>
+ 
+ #include "ass.h"
+@@ -433,6 +434,17 @@ static void set_font_metrics(FT_Face face)
+     }
+ }
+ 
++// Opened by its index, a named instance of a variable font should already
++// have its coordinates; FreeType 2.15's 'hvgl' driver (Apple's PingFang)
++// leaves it at the default instance (PingFang's Medium) until they are set.
++static FT_Face use_named_instance(FT_Face face)
++{
++    FT_Long instance = face->face_index >> 16;
++    if (instance > 0 && FT_HAS_MULTIPLE_MASTERS(face))
++        FT_Set_Named_Instance(face, instance);
++    return face;
++}
++
+ FT_Face ass_face_open(ASS_Library *lib, FT_Library ftlib, const char *path,
+                       const char *postscript_name, int index)
+ {
+@@ -444,7 +456,7 @@ FT_Face ass_face_open(ASS_Library *lib, FT_Library ftlib, const char *path,
+     }
+ 
+     if (index >= 0) {
+-        return face;
++        return use_named_instance(face);
+     } else {
+         // The font provider gave us a postscript name and is not sure
+         // about the face index.. so use the postscript name to find the
+@@ -474,7 +486,33 @@ FT_Face ass_face_open(ASS_Library *lib, FT_Library ftlib, const char *path,
+                 return face;
+         }
+ 
++        // A named instance of a variable font (PingFang's Regular, Light...
++        // in PingFangUI.ttc) is a face of its own only by its index:
++        // (instance << 16) | face. Look among the instances of the faces
++        // whose own name has the same part before the style, the family's.
++        int num_faces = face->num_faces;
+         FT_Done_Face(face);
++        const char *dash = strrchr(postscript_name, '-');
++        size_t family_len = dash ? dash - postscript_name : strlen(postscript_name);
++        for (int i = 0; i < num_faces; i++) {
++            if (FT_New_Face(ftlib, path, i, &face))
++                continue;
++            int instances = face->style_flags >> 16;
++            const char *face_psname = FT_Get_Postscript_Name(face);
++            bool family = face_psname && instances > 0 &&
++                          strncmp(face_psname, postscript_name, family_len) == 0 &&
++                          (face_psname[family_len] == '-' || !face_psname[family_len]);
++            FT_Done_Face(face);
++            for (int j = 1; family && j <= instances; j++) {
++                if (FT_New_Face(ftlib, path, ((FT_Long) j << 16) | i, &face))
++                    continue;
++                face_psname = FT_Get_Postscript_Name(face);
++                if (face_psname && strcmp(face_psname, postscript_name) == 0)
++                    return use_named_instance(face);
++                FT_Done_Face(face);
++            }
++        }
++
+         ass_msg(lib, MSGL_WARN, "Failed to find font '%s' in file: '%s'",
+                 postscript_name, path);
+         return NULL;
+@@ -534,7 +572,7 @@ FT_Face ass_face_stream(ASS_Library *lib, FT_Library ftlib, const char *name,
+         return NULL;
+     }
+ 
+-    return face;
++    return use_named_instance(face);
+ }
+ 
+ /**
+@@ -670,8 +708,33 @@ bool ass_face_is_postscript(FT_Face face)
+ /**
+  * \brief Get face weight
+  **/
++// The weight of a named instance of a variable font: its 'wght' coordinate,
++// or 0. Its OS/2 table is the default instance's.
++static int named_instance_weight(FT_Face face)
++{
++    if (!(face->face_index >> 16) || !FT_HAS_MULTIPLE_MASTERS(face) || !face->glyph)
++        return 0;
++    FT_MM_Var *mm;
++    if (FT_Get_MM_Var(face, &mm))
++        return 0;
++    int weight = 0;
++    FT_UInt instance = face->face_index >> 16;
++    if (instance <= mm->num_namedstyles) {
++        FT_Fixed *coords = mm->namedstyle[instance - 1].coords;
++        for (FT_UInt i = 0; i < mm->num_axis; i++) {
++            if (mm->axis[i].tag == FT_MAKE_TAG('w', 'g', 'h', 't'))
++                weight = FFMINMAX((coords[i] + 0x8000) >> 16, 1, 1000);
++        }
++    }
++    FT_Done_MM_Var(face->glyph->library, mm);
++    return weight;
++}
++
+ int ass_face_get_weight(FT_Face face)
+ {
++    int instance_weight = named_instance_weight(face);
++    if (instance_weight)
++        return instance_weight;
+     TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
+     FT_UShort os2Weight = os2 ? os2->usWeightClass : 0;
+     switch (os2Weight) {
