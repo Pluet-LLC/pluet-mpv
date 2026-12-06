@@ -54,6 +54,10 @@ let package = Package(
                 .linkedFramework("Security"),
                 .linkedFramework("VideoToolbox"),
                 .linkedLibrary("bz2"),
+                // FreeType 2.15's HVF driver (Apple's own fonts, PingFang among them) calls the system's
+                // libhvf, there from macOS 15.4, iOS and tvOS 18.4; every call is weak, so earlier systems
+                // load the app and just lack HVF fonts.
+                .linkedLibrary("hvf"),
                 .linkedLibrary("iconv"),
                 .linkedLibrary("expat"),
                 .linkedLibrary("resolv"),
@@ -73,8 +77,8 @@ let package = Package(
 
         .binaryTarget(
             name: "Libfreetype",
-            url: "https://github.com/mpvkit/libass-build/releases/download/0.17.4/Libfreetype.xcframework.zip",
-            checksum: "f2840aba1ce35e51c0595557eee82c908dac8e32108ecc0661301c06061e051c"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libfreetype-2.15.0-a2243663912d.xcframework.zip",
+            checksum: "a2243663912dfc78286e4c9ec3a6da7971c3351a56b15a5689f1a9103cb799f3"
         ),
 
         .binaryTarget(
@@ -91,8 +95,8 @@ let package = Package(
 
         .binaryTarget(
             name: "Libass",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-302f8d7a9ba2/Libass-7ea89a5c8d7a.xcframework.zip",
-            checksum: "0c55d5c7f31801e5712045c7d0f4b9d126dfe80722c8faad3773ea37d9a18b60"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libass-80be6d02074a.xcframework.zip",
+            checksum: "0f8c899b693727f8f86096c0b9cfcf0d3d135bfea14a000bcf29d178bba6377b"
         ),
 
         .binaryTarget(
@@ -156,38 +160,38 @@ let package = Package(
 
         .binaryTarget(
             name: "Libavcodec",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-778590b03bcc/Libavcodec-ced49f163362.xcframework.zip",
-            checksum: "c3d10e17eded8a24af44d2a6be919911d3586970a2fd2759fe2940b7a8dfaec5"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libavcodec-a499ae83dda5.xcframework.zip",
+            checksum: "f1a68f034881def839bfab3e5a072c0e2dc5f64651f3629f2e2bc58114358ebe"
         ),
         .binaryTarget(
             name: "Libavdevice",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-778590b03bcc/Libavdevice-ced49f163362.xcframework.zip",
-            checksum: "49cc535f7217ce919cdaccf3aad98c4653b2eade685170a28b201ebf89fc0605"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libavdevice-a499ae83dda5.xcframework.zip",
+            checksum: "074a56cbfdc36f3891fd159d2e64300e79e4c17b8610be3ae2a1c0c0aaac5b3d"
         ),
         .binaryTarget(
             name: "Libavformat",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-778590b03bcc/Libavformat-ced49f163362.xcframework.zip",
-            checksum: "6a756b734cc1853754f70a159d71fe1650ac4ffcf4e86857289d43488906cac8"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libavformat-a499ae83dda5.xcframework.zip",
+            checksum: "251f8318bb050faadd2769035d185894022b08c93de3e5fd67a3b21706399d95"
         ),
         .binaryTarget(
             name: "Libavfilter",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-778590b03bcc/Libavfilter-ced49f163362.xcframework.zip",
-            checksum: "704d9a2f51d4291ff3ff978c9c912ec416b59810a7e19bc0cf2a24fbc4f116d7"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libavfilter-a499ae83dda5.xcframework.zip",
+            checksum: "5a29a5ba06074f20a52cb1340d7bdcf9b487d0c464c76f617a7285304598c8be"
         ),
         .binaryTarget(
             name: "Libavutil",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-778590b03bcc/Libavutil-ced49f163362.xcframework.zip",
-            checksum: "5f40769acbef503379d905db36c901a35aa4eec60f45a9a0f9b766545d9cf182"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libavutil-a499ae83dda5.xcframework.zip",
+            checksum: "6cbefa9c24bb1d98e3fef07c929fc8da9231665775167e2ea2dbdee2492ab761"
         ),
         .binaryTarget(
             name: "Libswresample",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-778590b03bcc/Libswresample-ced49f163362.xcframework.zip",
-            checksum: "fb6aa7a6864b433e64115243c5eab2a88afcdc2ea90ca38381c9058baac35b6b"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libswresample-a499ae83dda5.xcframework.zip",
+            checksum: "212e53224a9a9f55adaa421691fff7b0b7c78ef8f621249ffd02656ac979229b"
         ),
         .binaryTarget(
             name: "Libswscale",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-778590b03bcc/Libswscale-ced49f163362.xcframework.zip",
-            checksum: "343add12af9abd289070d0d21217e0f99d6b52cc7380756e366823b3260ae7e2"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libswscale-a499ae83dda5.xcframework.zip",
+            checksum: "10492ba77c592993d13bb5e28691793a69de7de3785b01daf8321b2bace58874"
         ),
 
         .binaryTarget(
@@ -204,8 +208,8 @@ let package = Package(
 
         .binaryTarget(
             name: "Libmpv",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-11b1ce72e1b5/Libmpv-a3608bef6f07.xcframework.zip",
-            checksum: "24ab3bd4fecda6a2d4d76ef3b53d2ba49bbd2de85185c585b325756f3c1b3824"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libmpv-957f795e4557.xcframework.zip",
+            checksum: "4945be6ff38110288f08fbfaa563216812b5b40a4d2339e50ef6ee9522ea5844"
         ),
 
         .binaryTarget(
