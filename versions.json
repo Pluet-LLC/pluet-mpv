@@ -245,7 +245,7 @@
     },
     "libfreetype": {
       "kind": "git",
-      "version": "2.15.0",
+      "version": "VER-2-15-0",
       "url": "https://gitlab.freedesktop.org/freetype/freetype.git",
       "ref": "VER-2-15-0",
       "commit": "37515cf56ba3349656049edbed89ffc6f6466f2d",
