@@ -1,0 +1,61 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:00:00 +0000
+Subject: [PATCH] player: a speed change makes the queued sound again
+
+The speed filter's output that the audio output already holds keeps the
+speed it was made at. AVSampleBufferAudioRenderer (ao_avfoundation's PCM
+path, Apple's) holds some 2.4 s of it: after a change from 1x to 2x on a
+Mac, that much sound went on at 1x, and audio-pts and time-pos jumped
+back 2.4 s at once (the delay is taken at the new speed) and caught up
+over the next 2.4 s. Hold-to-fast-forward, a menu speed change and a
+shared session's rate change all did that.
+
+A change of --speed, --pitch or --audio-pitch-correction while PCM plays
+through an output that holds more than 0.25 s now does what a new audio
+decoder does since 0353: the queued sound is dropped, the part of it not
+heard is read again from the demuxer's cache, and it goes through a new
+chain at the new speed. The picture goes on and nothing is skipped; no
+seek. Passthrough (which no speed filter made), shallow outputs
+(audiounit, WASAPI), and a chain that isn't playing yet are left as
+they were.
+
+Test: test_speed_refeed.sh (when), test_audio_decoder_change.sh (the
+refeed).
+---
+ player/command.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/player/command.c b/player/command.c
+index b7fe742..272a76e 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -8543,6 +8543,9 @@ void mp_option_change_callback(void *ctx, struct m_config_option *co, uint64_t f
+     }
+ }
+ 
++// The most sound made at the old speed that a speed change leaves queued.
++#define SPEED_REFEED_MIN_QUEUED 0.25
++
+ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *callback)
+ {
+     struct MPOpts *opts = mpctx->opts;
+@@ -8657,6 +8660,19 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+     if (flags & UPDATE_DEMUXER)
+         mpctx->demuxer_changed = true;
+ 
++    // A speed change: the sound the output holds was made by the speed filter
++    // as it was. With a deep output (AVSampleBufferAudioRenderer keeps some
++    // 2.4 s) that much went on at the old speed, and the playback position
++    // jumped back by it. What wasn't heard is made again at the new speed,
++    // as for a new decoder below (the speed filters follow further down).
++    // Shallow outputs (audiounit, WASAPI) are left as they were.
++    if ((opt_ptr == &opts->playback_speed || opt_ptr == &opts->playback_pitch ||
++         opt_ptr == &opts->pitch_correction) &&
++        mpctx->ao_chain && mpctx->ao && !mpctx->ao_chain->spdif_passthrough &&
++        mpctx->audio_status == STATUS_PLAYING && !ao_untimed(mpctx->ao) &&
++        ao_get_delay(mpctx->ao) > SPEED_REFEED_MIN_QUEUED)
++        flags |= UPDATE_AD;
++
+     if (flags & UPDATE_AD && mpctx->ao_chain) {
+         // As when the track is switched: the sound that's queued is not waited
+         // for (an output with another format would be drained first, which

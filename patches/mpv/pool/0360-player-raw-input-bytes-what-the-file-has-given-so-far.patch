@@ -1,0 +1,279 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:00:00 +0000
+Subject: [PATCH] player: raw-input-bytes, what the file has given so far
+
+A client that gives up on a load that seems stuck has nothing to tell a
+dead one from one that reads on: demuxer-cache-state exists only once the
+file is open and changes only between the demuxer's steps, so it stands
+still through a MOV/MP4 whose index sits at the end of the file, a
+Matroska seek that builds its missing index by reading up to the target,
+or an HTTP read that has to wait for the server.
+
+raw-input-bytes is the number of bytes read from the file since it started
+loading: counted by the top-level stream as each read returns (an atomic
+the stream adds to, so the core reads it while the opener or the demuxer
+thread is busy), plus what the demuxer reads beside it (libavformat's
+nested HLS/DASH requests, a timeline's sources) as the demuxer reports it.
+It is 0 when a file starts loading and only grows until the next one; a
+prefetch for another file is not counted. Observers are told of a change at
+most twice a second, while opening (the core looks every 0.5 s then) and
+while playing (with the cache updates that wake the core during reads).
+Unavailable with no file.
+---
+ DOCS/man/input.rst |  7 +++++++
+ demux/demux.c      |  6 ++++++
+ demux/demux.h      |  4 ++++
+ player/command.c   | 14 ++++++++++++++
+ player/core.h      |  9 +++++++++
+ player/loadfile.c  | 10 ++++++++++
+ player/playloop.c  | 21 +++++++++++++++++++++
+ stream/stream.c    |  2 ++
+ stream/stream.h    |  4 ++++
+ 9 files changed, 77 insertions(+)
+
+diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
+index f4de9c5..2c2fe08 100644
+--- a/DOCS/man/input.rst
++++ b/DOCS/man/input.rst
+@@ -2746,6 +2746,13 @@ Property list
+         Sum of packet bytes (plus some overhead estimation) of the entire packet
+         queue, including cached seekable ranges.
+ 
++``raw-input-bytes``
++    The bytes read from the file being loaded or played since it started
++    loading, counted as they are read, also while the file is still being
++    opened or a seek is reading (when ``demuxer-cache-state`` does not change).
++    0 when a file starts loading. Observers are told of a change at most twice
++    a second. Unavailable with no file.
++
+ ``demuxer-via-network``
+     Whether the stream demuxed via the main demuxer is most likely played via
+     network. What constitutes "network" is not always clear, might be used for
+diff --git a/demux/demux.c b/demux/demux.c
+index f36d87d..b2170fe 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -307,6 +307,7 @@ struct demux_internal {
+     bool enable_recording;
+     struct mp_recorder *recorder;
+     int64_t slave_unbuffered_read_bytes; // value reported from demuxer impl.
++    atomic_uint_least64_t *input_bytes;  // demuxer_params.input_bytes
+     int64_t hack_unbuffered_read_bytes;  // for demux_get_bytes_read_hack()
+     int64_t cache_unbuffered_read_bytes; // for demux_reader_state.bytes_per_second
+     int64_t byte_level_seeks;            // for demux_reader_state.byte_level_seeks
+@@ -3706,6 +3707,7 @@ static struct demuxer *open_given_type(struct mpv_global *global,
+         .seeking_in_progress = MP_NOPTS_VALUE,
+         .demux_ts = MP_NOPTS_VALUE,
+         .owns_stream = !params->external_stream,
++        .input_bytes = params->input_bytes,
+     };
+     mp_mutex_init(&in->lock);
+     mp_cond_init(&in->wakeup);
+@@ -3890,6 +3892,8 @@ struct demuxer *demux_open_url(const char *url,
+         talloc_free(priv_cancel);
+         return NULL;
+     }
++    if (!params->external_stream)
++        s->input_bytes = params->input_bytes;
+     struct demuxer *d = demux_open(s, priv_cancel, params, global);
+     if (d) {
+         talloc_steal(d->in, priv_cancel);
+@@ -4947,6 +4951,8 @@ void demux_report_unbuffered_read_bytes(struct demuxer *demuxer, int64_t new)
+     mp_assert(demuxer == in->d_thread);
+ 
+     in->slave_unbuffered_read_bytes += new;
++    if (in->input_bytes && new > 0)
++        atomic_fetch_add_explicit(in->input_bytes, new, memory_order_relaxed);
+ }
+ 
+ // Return bytes read since last query. It's a hack because it works only if
+diff --git a/demux/demux.h b/demux/demux.h
+index 03ee7b3..6bf448a 100644
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -23,6 +23,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdbool.h>
++#include <stdatomic.h>
+ 
+ #include "misc/bstr.h"
+ #include "common/common.h"
+@@ -222,6 +223,9 @@ struct demuxer_params {
+     int stream_flags;
+     struct stream *external_stream; // if set, use this, don't open or close streams
+     bool allow_playlist_create;
++    // Where the bytes read from the source are counted as they come (the
++    // top-level demuxer's stream, and what the demuxer reads around it).
++    atomic_uint_least64_t *input_bytes;
+     // result
+     bool demuxer_failed;
+ };
+diff --git a/player/command.c b/player/command.c
+index b059417..b7fe742 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1617,6 +1617,19 @@ static int mp_property_demuxer_cache_idle(void *ctx, struct m_property *prop,
+     return m_property_bool_ro(action, arg, s.idle);
+ }
+ 
++// The bytes read from the file being loaded or played since it started
++// loading, also while the opening or a seek is busy (demuxer-cache-state
++// changes only between them).
++static int mp_property_raw_input_bytes(void *ctx, struct m_property *prop,
++                                       int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    if (!mpctx->playing)
++        return M_PROPERTY_UNAVAILABLE;
++    uint64_t bytes = atomic_load_explicit(&mpctx->input_bytes, memory_order_relaxed);
++    return m_property_int64_ro(action, arg, MPMIN(bytes, INT64_MAX));
++}
++
+ static int mp_property_demuxer_cache_state(void *ctx, struct m_property *prop,
+                                            int action, void *arg)
+ {
+@@ -4796,6 +4809,7 @@ static const struct m_property mp_properties_base[] = {
+     {"demuxer-cache-idle", mp_property_demuxer_cache_idle},
+     {"demuxer-start-time", mp_property_demuxer_start_time},
+     {"demuxer-cache-state", mp_property_demuxer_cache_state},
++    {"raw-input-bytes", mp_property_raw_input_bytes},
+     {"cache-buffering-state", mp_property_cache_buffering},
+     {"paused-for-cache", mp_property_paused_for_cache},
+     {"demuxer-via-network", mp_property_demuxer_is_network},
+diff --git a/player/core.h b/player/core.h
+index c36f6b0..c45cac8 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -500,6 +500,13 @@ typedef struct MPContext {
+     int num_abort_list;
+     bool abort_all; // during final termination
+ 
++    // raw-input-bytes: the bytes read from the file being loaded or played,
++    // counted by the stream and the demuxer as they come, also while a seek
++    // or the opening is still busy. 0 when a file starts loading.
++    atomic_uint_least64_t input_bytes;
++    uint64_t input_bytes_said;    // the value observers were last told
++    double input_bytes_said_at;   // and when
++
+     // --- Owned by MPContext
+     mp_thread open_thread;
+     bool open_active; // open_thread is a valid thread handle, all setup
+@@ -677,6 +684,8 @@ int get_chapter_count(struct MPContext *mpctx);
+ int get_cache_buffering_percentage(struct MPContext *mpctx);
+ void execute_queued_seek(struct MPContext *mpctx);
+ void run_playloop(struct MPContext *mpctx);
++#define INPUT_BYTES_INTERVAL 0.5
++void update_input_bytes(struct MPContext *mpctx);
+ void mp_idle(struct MPContext *mpctx);
+ void idle_loop(struct MPContext *mpctx);
+ int handle_force_window(struct MPContext *mpctx, bool force);
+diff --git a/player/loadfile.c b/player/loadfile.c
+index 1381681..96d1c29 100644
+--- a/player/loadfile.c
++++ b/player/loadfile.c
+@@ -1290,6 +1290,8 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
+         .is_top_level = true,
+         .allow_playlist_create = mpctx->playlist->num_entries <= 1 &&
+                                  !mpctx->playlist->playlist_dir,
++        // A prefetch reads for another file than the one loading now.
++        .input_bytes = mpctx->open_for_prefetch ? NULL : &mpctx->input_bytes,
+     };
+     struct demuxer *demux =
+         demux_open_url(mpctx->open_url, &p, mpctx->open_cancel, mpctx->global);
+@@ -1412,6 +1414,10 @@ static void open_demux_reentrant(struct MPContext *mpctx)
+     mp_cancel_set_parent(mpctx->open_cancel, mpctx->playback_abort);
+ 
+     while (!atomic_load(&mpctx->open_done)) {
++        // What the opening reads, said as it reads (a MOV/MP4 index at the
++        // end of the file, a playlist): look again in a while.
++        update_input_bytes(mpctx);
++        mp_set_timeout(mpctx, INPUT_BYTES_INTERVAL);
+         mp_idle(mpctx);
+ 
+         if (mpctx->stop_play)
+@@ -1836,6 +1842,10 @@ static void play_current_file(struct MPContext *mpctx)
+ 
+     mpctx->error_playing = MPV_ERROR_LOADING_FAILED;
+     mpctx->filename = NULL;
++    atomic_store(&mpctx->input_bytes, 0);
++    mpctx->input_bytes_said = 0;
++    mpctx->input_bytes_said_at = 0;
++    mp_notify_property(mpctx, "raw-input-bytes");
+     mpctx->shown_aframes = 0;
+     mpctx->shown_vframes = 0;
+     mpctx->last_chapter_seek = -2;
+diff --git a/player/playloop.c b/player/playloop.c
+index afc9dc2..939ccd3 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -723,6 +723,26 @@ static void clear_underruns(struct MPContext *mpctx)
+     }
+ }
+ 
++// raw-input-bytes moved: observers are told at most every
++// INPUT_BYTES_INTERVAL, and the core looks again then while it moves. While
++// the demuxer reads (a seek building an index, buffering), the cache updates
++// wake the core anyway.
++void update_input_bytes(struct MPContext *mpctx)
++{
++    uint64_t bytes = atomic_load_explicit(&mpctx->input_bytes, memory_order_relaxed);
++    if (bytes == mpctx->input_bytes_said)
++        return;
++    double now = mp_time_sec();
++    double due = mpctx->input_bytes_said_at + INPUT_BYTES_INTERVAL;
++    if (now >= due) {
++        mpctx->input_bytes_said = bytes;
++        mpctx->input_bytes_said_at = now;
++        mp_notify_property(mpctx, "raw-input-bytes");
++        due = now + INPUT_BYTES_INTERVAL;
++    }
++    mp_set_timeout(mpctx, due - now);
++}
++
+ static void handle_update_cache(struct MPContext *mpctx)
+ {
+     bool force_update = false;
+@@ -1401,6 +1421,7 @@ void run_playloop(struct MPContext *mpctx)
+     mp_wait_events(mpctx);
+ 
+     handle_update_cache(mpctx);
++    update_input_bytes(mpctx);
+ 
+     mp_process_input(mpctx);
+ 
+diff --git a/stream/stream.c b/stream/stream.c
+index b4d412d..20786c3 100644
+--- a/stream/stream.c
++++ b/stream/stream.c
+@@ -536,6 +536,8 @@ static int stream_read_unbuffered(stream_t *s, void *buf, int len)
+     s->eof = 0;
+     s->pos += res;
+     s->total_unbuffered_read_bytes += res;
++    if (s->input_bytes)
++        atomic_fetch_add_explicit(s->input_bytes, res, memory_order_relaxed);
+     return res;
+ }
+ 
+diff --git a/stream/stream.h b/stream/stream.h
+index ed40d06..4f3d1c1 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -23,6 +23,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <inttypes.h>
++#include <stdatomic.h>
+ #include <sys/types.h>
+ 
+ #include "common/common.h"
+@@ -337,6 +338,9 @@ typedef struct stream {
+     // Read statistic for fill_buffer calls. All bytes read by fill_buffer() are
+     // added to this. The user can reset this as needed.
+     uint64_t total_unbuffered_read_bytes;
++    // If set, every byte read is added here too, as it is read: a count
++    // another thread can watch while this stream is busy (raw-input-bytes).
++    atomic_uint_least64_t *input_bytes;
+     // Seek statistics. The user can reset this as needed.
+     uint64_t total_stream_seeks;
+ 

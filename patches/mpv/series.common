@@ -109,3 +109,13 @@
 # HLS pieces with other initialization sections (FFmpeg 0314): their decoders
 # are made with their own parameters.
 0354-demux-lavf-hls-pieces-with-their-own-parameters.patch
+# Subtitles keep a fallback font of their own (--sub-fallback-font) for
+# glyphs the styled font lacks, apart from the style's font.
+0359-sub-a-fallback-font-of-its-own.patch
+# raw-input-bytes: what the open file has read so far, also while it is still
+# opening or seeking, so a client can tell a slow start from a dead one.
+0360-player-raw-input-bytes-what-the-file-has-given-so-far.patch
+# A speed change refills the output with sound made at the new speed instead
+# of playing out what was queued at the old one; 0353's refeed, no seek
+# (test_speed_refeed.sh).
+0361-player-a-speed-change-makes-the-queued-sound-again.patch

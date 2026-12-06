@@ -229,6 +229,7 @@ header says what it covers. "PR" is `ci.yml`, "main" is `publish.yml`.
 | `test_audio_reload_held_frame.sh` | an AO reload with a held frame still opens the next AO (patch 0034) | PR, main |
 | `test_audiotrack_timing.sh` | AudioTrack clock, writes, passthrough, recreate retry, stream silence, pause, the passthrough resume and the core's resume clock (patch 0144), and a track whose core has no audio waiting instead of writing nothing (0150) | PR, main |
 | `test_audiotrack_truehd.sh [media]` | raw TrueHD reassembly from IEC 61937 MAT bursts (needs host ffmpeg) | PR |
+| `test_speed_refeed.sh` | a speed or pitch change with more than 0.25 s of sound queued makes that sound again at the new speed (0353's refeed), and not with passthrough, while paused or starting, with little queued, or for other options (patch 0361) | PR |
 | `test_audio_gap.sh` | holes in decoded sound and timestamp jumps (patch 0341), and the end of the stream at a hardware decoder's fallback (0338) | PR |
 | `test_ass_pixel_ids.sh` | the ids mp_ass_packer gives libass bitmaps: one id means one unchanged bitmap of a list that stayed held (patch 0234) | PR, main |
 | `test_av_log_routing.sh` | FFmpeg log lines reach the mpv instance that logged them (patch 0209), and one that no instance takes is turned away before the lock (0233) | PR, main |

@@ -1,0 +1,82 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:00:00 +0000
+Subject: [PATCH] sub: a fallback font of its own
+
+libass takes one font family to fall back to when the font a subtitle asks
+for, or a glyph of its text, cannot be found, and mpv gives it --sub-font's.
+An app that ships a font covering many scripts (CJK, Hangul, Arabic,
+Hebrew...) and lets the viewer set --sub-font to another loses that font as
+the fallback: lines in those scripts turn to boxes.
+
+--sub-fallback-font (and --osd-fallback-font) names the fallback family on
+its own; empty, the default, keeps --sub-font's, as before. A change sets
+the fonts up again, as --sub-fonts-dir does.
+---
+ DOCS/man/options.rst | 7 +++++++
+ sub/ass_mp.c         | 8 +++++++-
+ sub/osd.c            | 1 +
+ sub/osd.h            | 1 +
+ 4 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index a4ec1e7..40ea577 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -3194,6 +3194,13 @@ Subtitles
+         options) are ignored when ASS-subtitles are rendered, unless
+         ``--sub-ass=no`` is specified.
+ 
++``--sub-fallback-font=<name>``
++    The font family libass falls back to when the font a subtitle asks for, or
++    a glyph of its text, is not found (empty by default: ``--sub-font``'s).
++    With it, a font with wide script coverage can stay the fallback while
++    ``--sub-font`` names another. ``--osd-fallback-font`` does the same for
++    the OSD. Changing it sets the fonts up again.
++
+ ``--sub-font-size=<size>``
+     Specify the sub font size. The unit is the size in scaled pixels at a
+     window height of 720. The actual pixel size is scaled with the window
+diff --git a/sub/ass_mp.c b/sub/ass_mp.c
+index b8e9e5a..452c088 100644
+--- a/sub/ass_mp.c
++++ b/sub/ass_mp.c
+@@ -92,8 +92,14 @@ void mp_ass_configure_fonts(ASS_Renderer *priv, struct osd_style_opts *opts,
+     if (opts->font_provider == 2)
+         font_provider = ASS_FONTPROVIDER_FONTCONFIG;
+ 
++    // The family libass falls back to for a font or a glyph it cannot find:
++    // --sub-font's, unless a fallback of its own is given, so that a wide
++    // coverage font stays the fallback whatever font the text is set in.
++    const char *fallback = opts->fallback_font && opts->fallback_font[0]
++                         ? opts->fallback_font : opts->font;
++
+     mp_verbose(log, "Setting up fonts...\n");
+-    ass_set_fonts(priv, default_font, opts->font, font_provider, config, 1);
++    ass_set_fonts(priv, default_font, fallback, font_provider, config, 1);
+     mp_verbose(log, "Done.\n");
+ 
+     talloc_free(tmp);
+diff --git a/sub/osd.c b/sub/osd.c
+index fdf0f6c..e0a65eb 100644
+--- a/sub/osd.c
++++ b/sub/osd.c
+@@ -75,6 +75,7 @@ static const m_option_t style_opts[] = {
+         {"auto", 0}, {"none", 1}, {"fontconfig", 2}), .flags = UPDATE_SUB_HARD},
+     {"fonts-dir", OPT_STRING(fonts_dir),
+         .flags = M_OPT_FILE | UPDATE_SUB_HARD},
++    {"fallback-font", OPT_STRING(fallback_font), .flags = UPDATE_SUB_HARD},
+     {0}
+ };
+ 
+diff --git a/sub/osd.h b/sub/osd.h
+index 452e11a..8481caa 100644
+--- a/sub/osd.h
++++ b/sub/osd.h
+@@ -186,6 +186,7 @@ struct osd_style_opts {
+     int justify;
+     int font_provider;
+     char *fonts_dir;
++    char *fallback_font;
+ };
+ 
+ struct osd_bar_style_opts {
