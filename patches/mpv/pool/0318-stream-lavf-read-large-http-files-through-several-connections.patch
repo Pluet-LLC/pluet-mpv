@@ -56,6 +56,20 @@ file from a server on the LAN, 1 -> 4 connections, 2-3 runs each:
 scripts/test_http_parallel.sh checks every byte through the stream
 layer's walk, retries and a server's connection limit, and prints the
 speedup (24 MiB at 2 MB/s per connection: 3.5x with 4).
+
+A resume opens the same connections every time. A fetch the reader
+leaves with no more than a short seek (256 KiB) left is read out, so its
+connection carries the next request, as FFmpeg's own short seek would:
+the index at the end of a file, read in part before the resume, keeps
+its connection. A stop that comes after a chunk's last bytes keeps the
+connection too. Until the reader reads on, the chunk the reader's
+open-ended reply is about to run on into is left to that reply instead
+of being asked for on another connection. With 4 connections a resume
+opens 6: the stream layer's, the index's, the reader's own and the three
+others once it reads on, where the index's connection carries one of
+them or the reader's own (before: 6 to 8, depending on which worker woke
+first and whether the index's reply had ended when the reader left it).
+
 ---
 diff --git a/meson.build b/meson.build
 index bd3513e..1cc001e 100644
@@ -322,10 +336,10 @@ index 85f8876..eccaab2 100644
          return NULL;
 diff --git a/stream/http_parallel.c b/stream/http_parallel.c
 new file mode 100644
-index 0000000..cbe9a9c
+index 0000000..72832cb
 --- /dev/null
 +++ b/stream/http_parallel.c
-@@ -0,0 +1,619 @@
+@@ -0,0 +1,652 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -377,6 +391,9 @@ index 0000000..cbe9a9c
 +
 +#define MAX_CONNECTIONS 8
 +#define MAX_ATTEMPTS 4
++// FFmpeg's short_seek_size as stream_lavf.c sets it: a reply with no more
++// than this left is read out, and the connection carries the next request.
++#define SHORT_SEEK 262144
 +
 +struct chunk {
 +    int64_t index;      // -1: free
@@ -397,8 +414,10 @@ index 0000000..cbe9a9c
 +    pthread_t thread;
 +    int id;
 +    AVIOContext *avio;
-+    // Where the connection's reply stands, or -1 without one.
++    // Where the connection's reply stands, or -1 without one, and where
++    // that reply ends (the end of the resource for an open-ended one).
 +    int64_t pos;
++    int64_t reply_end;
 +    // The reader left this worker's chunk: stop the fetch. Read by the
 +    // connection's interrupt callback.
 +    volatile int abort;
@@ -576,12 +595,20 @@ index 0000000..cbe9a9c
 +        if (c && (c->fetcher >= 0 || c->failed || c->filled == c->length))
 +            continue;
 +        // A chunk another idle connection stands at is that one's to fetch
-+        // (an open-ended reply runs on into it with no request).
++        // (an open-ended reply runs on into it with no request). Until the
++        // reader reads on, so is the chunk the reader's open-ended reply is
++        // about to run on into: the reader gets there as that reply's last
++        // bytes of the chunk before arrive, and a second open-ended reply
++        // would leave the first one useless.
 +        int64_t start = i * p->chunk_size + (c ? c->filled : 0);
++        bool reading_on = p->pos - p->run_start >= p->params.sequential_threshold;
 +        bool others = false;
 +        for (int n = 0; n < p->num_workers; n++) {
 +            struct worker *o = &p->workers[n];
-+            if (o != w && n < p->active_limit && o->avio && o->chunk < 0 && o->pos == start)
++            if (o != w && n < p->active_limit && o->avio &&
++                (o->chunk < 0 ? o->pos == start
++                              : !reading_on && o->open_ended &&
++                                (o->chunk + 1) * p->chunk_size == start))
 +                others = true;
 +        }
 +        if (others && w->pos != start)
@@ -674,6 +701,13 @@ index 0000000..cbe9a9c
 +        // a chunk's end. Chunks fetched ahead are asked for one by one.
 +        bool open_ended = c->index == p->pos / p->chunk_size &&
 +                          p->pos - p->run_start < p->params.sequential_threshold;
++        // A reply read on goes as far as the furthest it was asked for (a
++        // bounded one is continued with another request); a new one, as far
++        // as this request asks.
++        int64_t reply_end = open_ended ? p->params.size : end;
++        if (w->avio && w->pos == start && w->reply_end > reply_end)
++            reply_end = w->reply_end;
++        w->reply_end = reply_end;
 +        pthread_mutex_unlock(&p->lock);
 +        int err = connect_at(w, start, open_ended ? 0 : end);
 +        pthread_mutex_lock(&p->lock);
@@ -700,8 +734,9 @@ index 0000000..cbe9a9c
 +        }
 +        pthread_mutex_lock(&p->lock);
 +        if (c->filled == c->length || w->abort || p->closing) {
-+            if (w->abort || p->closing) {
-+                // An interrupted reply is unusable.
++            if ((w->abort || p->closing) && c->filled < c->length) {
++                // An interrupted reply is unusable. One that got all its
++                // chunk's bytes before the stop is not.
 +                pthread_mutex_unlock(&p->lock);
 +                close_connection(w);
 +                pthread_mutex_lock(&p->lock);
@@ -713,6 +748,10 @@ index 0000000..cbe9a9c
 +        pthread_mutex_unlock(&p->lock);
 +        close_connection(w);
 +        pthread_mutex_lock(&p->lock);
++        // The reader has left the chunk (a fetch near its end is not stopped
++        // at a seek): no new connection for it.
++        if (!in_window(p, c->index))
++            break;
 +        int working = 0;
 +        for (int n = 0; n < p->num_workers; n++)
 +            working += n != w->id && p->workers[n].avio != NULL;
@@ -741,6 +780,11 @@ index 0000000..cbe9a9c
 +    c->fetcher = -1;
 +    w->chunk = -1;
 +    w->abort = 0;
++    // A stop that came after the last bytes left the connection usable,
++    // also the one taken over from the stream layer, whose interrupt flag
++    // the stop raised.
++    if (w->adopted && w->avio && p->params.adopt_abort)
++        *p->params.adopt_abort = 0;
 +    pthread_cond_broadcast(&p->wakeup);
 +}
 +
@@ -807,6 +851,7 @@ index 0000000..cbe9a9c
 +    if (params->adopt) {
 +        p->workers[0].avio = params->adopt;
 +        p->workers[0].pos = 0;
++        p->workers[0].reply_end = params->size;
 +        p->workers[0].adopted = true;
 +        p->workers[0].open_ended = true;
 +    }
@@ -901,8 +946,10 @@ index 0000000..cbe9a9c
 +            // chunk then starts again where the reader is.
 +            int64_t at = pos - c->index * p->chunk_size;
 +            bool own = at >= 0 && at < c->length;
-+            if (!in_window(p, c->index) || (own && (at < c->begin || at > c->filled + 262144)))
-+                stop_worker(&p->workers[c->fetcher]);
++            struct worker *w = &p->workers[c->fetcher];
++            if (own ? at < c->begin || at > c->filled + 262144 :
++                      !in_window(p, c->index) && w->reply_end - w->pos > SHORT_SEEK)
++                stop_worker(w);
 +        }
 +        pthread_cond_broadcast(&p->wakeup);
 +    }

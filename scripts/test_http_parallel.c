@@ -243,6 +243,31 @@ static struct mp_http_parallel *open_parallel(struct server *s, int connections,
     return p;
 }
 
+// As open_parallel(), with the reader's threshold stream_lavf.c gives it.
+static struct mp_http_parallel *open_parallel_as_mpv(struct server *s, int connections)
+{
+    char url[128];
+    url_of(s, url, sizeof(url));
+    AVDictionary *d = options(), *copy = NULL;
+    av_dict_copy(&copy, d, 0);
+    AVIOContext *avio = NULL;
+    adopt_abort = 0;
+    AVIOInterruptCB cb = {.callback = primary_interrupt};
+    if (avio_open2(&avio, url, AVIO_FLAG_READ, &cb, &d) < 0) {
+        printf("cannot open %s\n", url);
+        exit(2);
+    }
+    av_dict_free(&d);
+    struct mp_http_parallel_params params = {
+        .url = url, .options = copy, .size = avio_size(avio), .connections = connections,
+        .chunk_size = 2 * MiB, .sequential_threshold = 4 * MiB, .adopt = avio,
+        .adopt_abort = &adopt_abort,
+    };
+    struct mp_http_parallel *p = mp_http_parallel_create(&params);
+    av_dict_free(&copy);
+    return p;
+}
+
 // Reads [pos, pos + len) and checks every byte.
 static bool read_check(struct mp_http_parallel *p, int64_t pos, int64_t len)
 {
@@ -446,6 +471,33 @@ int main(int argc, char **argv)
         double took = now() - t0;
         mp_http_parallel_destroy(p);
         CHECK(ok && !more && took < 60, "a resource that is gone (404) fails the read (after %.1f s)", took);
+    }
+
+    // 9. A resume as mpv makes it on a fast network: the headers, the index
+    // at the end (Cues, read in part), then the place to resume from, read
+    // on. It opens the same connections every time: the stream layer's, one
+    // for the index, the one the reader's open-ended reply is replaced by
+    // once it reads on, and one for each other connection; the index's
+    // carries on with the next request. A fetch the reader left that has
+    // little left is read out instead of dropping its connection, and the
+    // chunk an open-ended reply is about to run on into is not asked for
+    // again on another one.
+    {
+        struct server *lan = start_server(30000000, 2, 0);
+        int runs = 12, same = 0, low = 99, high = 0;
+        for (int run = 0; run < runs; run++) {
+            int before = atomic_load(&lan->connections);
+            struct mp_http_parallel *p = open_parallel_as_mpv(lan, 4);
+            bool ok = read_check(p, 0, 1642835) && read_check(p, SIZE - 153575, 100000) &&
+                      read_check(p, 50 * MiB + 777777, 24 * MiB);
+            mp_http_parallel_destroy(p);
+            int n = atomic_load(&lan->connections) - before;
+            low = n < low ? n : low;
+            high = n > high ? n : high;
+            same += ok && n == 6;
+        }
+        CHECK(same == runs, "a resume over 4 connections opens 6 every time (%d of %d runs; %d to %d)",
+              same, runs, low, high);
     }
 
     printf(failures ? "%d FAILED\n" : "http parallel: all passed\n", failures);
