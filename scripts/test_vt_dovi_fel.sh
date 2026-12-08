@@ -7,9 +7,9 @@
 #
 # The stream is made here: pictures and RPUs by test_vt_dovi_fel_fixture.c,
 # both layers encoded with x265, joined by test_vt_dovi_fel_mux.py, put in
-# Matroska by FFmpeg's own muxer. Needs x265 and libdovi (Homebrew), and a
-# Mac whose VideoToolbox decodes HEVC Main 10 (a virtual Mac without it
-# skips, with a warning).
+# Matroska by FFmpeg's own muxer. Needs x265 and libdovi (Homebrew: x265,
+# dovi_tool), and a Mac whose VideoToolbox decodes HEVC Main 10 (a virtual
+# Mac without it skips, with a warning).
 # Usage: test_vt_dovi_fel.sh [patched-ffmpeg-tree]
 set -euo pipefail
 
@@ -26,7 +26,7 @@ if [[ -z "$ffmpeg_dir" ]]; then
 fi
 prefix="$(brew --prefix)"
 for tool in x265; do
-    command -v "$tool" >/dev/null || { echo "$tool is missing (brew install x265 libdovi)" >&2; exit 1; }
+    command -v "$tool" >/dev/null || { echo "$tool is missing (brew install x265 dovi_tool)" >&2; exit 1; }
 done
 [[ -f "$prefix/include/libdovi/rpu_parser.h" ]] || { echo "libdovi is missing (brew install libdovi)" >&2; exit 1; }
 
