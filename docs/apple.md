@@ -143,13 +143,29 @@ sets it on the decoders that have it, and
 `PLUET_DV_CONVERSION_MODE`, else `PLEZY_DV_CONVERSION_MODE`, once when the
 hardware decoder opens (FFmpeg patch 0300, mpv patch 0301).
 
-Neither VideoToolbox nor FFmpeg decodes the enhancement layer: a minimal one
-(MEL) loses nothing, a full one (FEL) loses picture. mpv's
-`video-params/dolby-vision-el` (and `video-dec-params/...`) says which the
-current frame's RPU describes, `mel` or `fel`, decided as libdovi's
-`is_mel()` (mpv patch 0316), so a player can ask whether to show Dolby
-Vision without the layer or, with `--vd-lavc-dv-conversion=hevc-strip` and
-`--vf=format:dolbyvision=no`, the HDR10 base.
+A minimal enhancement layer (MEL) loses nothing in the 8.1 conversion. A
+full one (FEL) carries a residual the base layer never gets; FFmpeg patch
+0323 folds it back as far as a luma curve can carry it. In a Dolby Vision
+session with the 8.1 conversion, each FEL picture's layer (1080p HEVC inside
+UNSPEC63 NAL units) is decoded in a second VideoToolbox session, its luma
+residual measured on a grid of every 4th sample against the base layer's
+luma, fitted per piece of the RPU's luma curve (order 0 to 2), and the
+picture's `DolbyVisionRPUData` replaced by an 8.1 RPU that keeps the
+stream's prediction curves with the fit added to luma. Local detail and the
+residual's colour are not restored. On synthetic streams the folded luma is
+about 14 times closer to the composed picture than the prediction alone;
+the fold costs 0.7 ms a picture at 720p and 2.8 ms at 4K with a 1080p layer
+on an Apple M1. If it costs more than a fifth of a picture's time on average
+over 48 pictures, it stops for the stream and logs a warning (pictures keep
+the stream's prediction); at verbose level the decoder logs that the layer
+is folded and the measured cost. A picture whose layer did not decode keeps
+the stream's prediction; a seek decodes the same RPUs again
+(`scripts/test_dovi_fold.sh`, `scripts/test_vt_dovi_fel.sh`).
+
+mpv's `video-params/dolby-vision-el` (and `video-dec-params/...`) says which
+layer the current frame's RPU describes, `mel` or `fel`, decided as libdovi's
+`is_mel()` (mpv patch 0316). With `--vd-lavc-dv-conversion=hevc-strip` and
+`--vf=format:dolbyvision=no` a player shows the HDR10 base.
 
 Dolby Vision profile 10 (AV1) has no VideoToolbox session of its own. The
 AV1 decoders export each frame's RPU as `AV_FRAME_DATA_DOVI_RPU_BUFFER` in

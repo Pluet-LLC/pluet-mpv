@@ -1,0 +1,1192 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:00:00 +0000
+Subject: [PATCH] avcodec/videotoolbox: fold a Dolby Vision profile 7 full
+ enhancement layer into each picture's 8.1 RPU
+
+VideoToolbox plays a profile 7 stream (UHD Blu-ray) through 0003's
+conversion to profile 8.1: the base layer, and an RPU whose prediction
+curves are kept for a minimal enhancement layer (MEL), but made the
+identity for a full one (FEL), whose residual the base layer never gets.
+A FEL title then plays as its HDR10 base layer with Dolby Vision display
+management: brightness and contrast of the base grade, not the mastered
+picture.
+
+The mastered picture of a FEL is the base layer through the RPU's
+prediction plus the layer's residual. Its luma residual mostly follows the
+base layer's luma (the grade lifting or lowering tones), which a luma curve
+can carry. So, for each picture:
+
+- the enhancement layer (1080p HEVC inside UNSPEC63 NAL units) is decoded
+  in a second VideoToolbox session of its own, beside the base layer's;
+  its parameter sets come from the wrapped NAL units, it starts at an IRAP
+  after a flush or an error, and it decodes synchronously;
+- its luma residual (the RPU's NLQ, linear dead zone) is measured on a
+  grid of every 4th sample against the base layer's luma where it sits,
+  and fitted by least squares, piece by piece of the RPU's own luma curve,
+  with a polynomial of order 0 to 2 (by the samples and the range of tones
+  each piece has; a fit is dropped where it would reach past 1.5 times the
+  largest residual measured);
+- the picture's RPU is written as profile 8.1 (no residual, no NLQ, the
+  prediction curves of the stream kept, the fit added to the luma curve,
+  the display management blocks as they were) with FFmpeg's RPU writer,
+  and replaces the DolbyVisionRPUData attachment of the picture's buffer,
+  which the display's Dolby Vision decoder reads.
+
+What a curve cannot carry, the residual's local detail and its colour, is
+not restored: nothing here evaluates the prediction or the residual on a
+picture, only the residual's samples are read. On a synthetic 720p and a
+4K stream with a 1080p layer, against the composed picture's luma at the
+layer's samples (mean, 12-bit codes): folded 9.9, the prediction alone
+138.8, the base layer alone 149.5. The fold costs 0.7 ms a picture for
+720p and 2.8 ms for 4K on an Apple M1.
+
+Where the fold costs more than a fifth of a picture's time on average
+over 48 pictures, it stops for the stream (logged) and the pictures keep
+the stream's prediction (as for a minimal layer): a fold never costs a
+frame. A picture whose layer did not decode keeps the stream's prediction.
+Minimal layers and every other profile are left as they are. The fold
+depends only on the access unit's own layers, so a seek decodes the same
+RPUs again.
+
+Tests: scripts/test_dovi_fold.sh (the fit and the 8.1 RPU, host),
+scripts/test_vt_dovi_fel.sh (end to end through VideoToolbox on a Mac).
+---
+  configure                 |   2 +-
+  libavcodec/Makefile       |   3 +-
+  libavcodec/dovi_fold.c    | 333 +++++++++++++++++++++++++++++++++
+  libavcodec/dovi_fold.h    | 130 +++++++++++++
+  libavcodec/videotoolbox.c |  33 +++-
+  libavcodec/vt_dovi_fel.c  | 465 ++++++++++++++++++++++++++++++++++++++++++++++
+  libavcodec/vt_dovi_fel.h  |  63 +++++++
+  libavcodec/vt_internal.h  |   4 +
+  8 files changed, 1030 insertions(+), 3 deletions(-)
+
+diff --git a/configure b/configure
+index 78c1d45..5fb421a 100755
+--- a/configure
++++ b/configure
+@@ -3259,7 +3259,7 @@ hevc_vaapi_hwaccel_select="hevc_decoder"
+ hevc_vdpau_hwaccel_deps="vdpau VdpPictureInfoHEVC"
+ hevc_vdpau_hwaccel_select="hevc_decoder"
+ hevc_videotoolbox_hwaccel_deps="videotoolbox"
+-hevc_videotoolbox_hwaccel_select="hevc_decoder"
++hevc_videotoolbox_hwaccel_select="hevc_decoder dovi_rpuenc"
+ hevc_vulkan_hwaccel_deps="vulkan"
+ hevc_vulkan_hwaccel_select="hevc_decoder"
+ mjpeg_nvdec_hwaccel_deps="nvdec"
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index c6d8108..6d74acf 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -100,6 +100,7 @@ OBJS-$(CONFIG_DOVI_RPUDEC)             += dovi_rpu.o dovi_rpudec.o
+ OBJS-$(CONFIG_DOVI_RPUENC)             += dovi_rpu.o dovi_rpuenc.o
+ OBJS-$(CONFIG_MEDIACODEC)              += dovi_convert.o
+ OBJS-$(CONFIG_VIDEOTOOLBOX)            += dovi_convert.o
++OBJS-$(CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL) += dovi_fold.o vt_dovi_fel.o
+ OBJS-$(CONFIG_ERROR_RESILIENCE)        += error_resilience.o
+ OBJS-$(CONFIG_EVCPARSE)                += evc_parse.o evc_ps.o
+ OBJS-$(CONFIG_EXIF)                    += exif.o tiff_common.o
+@@ -1339,7 +1340,7 @@ SKIPHEADERS-$(CONFIG_VULKAN)           += ffv1_vulkan.h vulkan_video.h \
+ SKIPHEADERS-$(CONFIG_V4L2_M2M)         += v4l2_buffers.h v4l2_context.h v4l2_m2m.h
+ SKIPHEADERS-$(CONFIG_ZLIB)             += zlib_wrapper.h
+ SKIPHEADERS-$(CONFIG_MEDIACODEC)       += dovi_convert.h
+-SKIPHEADERS-$(CONFIG_VIDEOTOOLBOX)     += dovi_convert.h
++SKIPHEADERS-$(CONFIG_VIDEOTOOLBOX)     += dovi_convert.h vt_dovi_fel.h
+ 
+ TESTPROGS = avcodec                                                     \
+             avpacket                                                    \
+diff --git a/libavcodec/dovi_fold.c b/libavcodec/dovi_fold.c
+new file mode 100644
+index 0000000..e2950bc
+--- /dev/null
++++ b/libavcodec/dovi_fold.c
+@@ -0,0 +1,333 @@
++/*
++ * Dolby Vision profile 7: a full enhancement layer folded into the luma
++ * curve of a profile 8.1 RPU
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <math.h>
++#include <string.h>
++
++#include "libavutil/error.h"
++#include "libavutil/intreadwrite.h"
++#include "libavutil/macros.h"
++#include "libavutil/mem.h"
++
++#include "dovi_fold.h"
++
++int ff_dovi_fold_full_el(const AVDOVIRpuDataHeader *hdr, const AVDOVIDataMapping *map)
++{
++    uint64_t one;
++
++    if (!hdr || !map || hdr->disable_residual_flag ||
++        map->nlq_method_idc != AV_DOVI_NLQ_LINEAR_DZ ||
++        hdr->coef_log2_denom > 63)
++        return 0;
++    one = UINT64_C(1) << hdr->coef_log2_denom;
++    /* A minimal layer adds nothing: no offset, a gain of exactly 1, no
++     * dead zone, on all three components. */
++    for (int c = 0; c < 3; c++) {
++        const AVDOVINLQParams *nlq = &map->nlq[c];
++        if (nlq->nlq_offset || nlq->vdr_in_max != one ||
++            nlq->linear_deadzone_slope || nlq->linear_deadzone_threshold)
++            return 1;
++    }
++    return 0;
++}
++
++/* The luma piece the base layer code [code] is in. */
++static int piece_of(const AVDOVIReshapingCurve *curve, int code)
++{
++    int i = 0;
++    while (i < curve->num_pivots - 2 && code >= curve->pivots[i + 1])
++        i++;
++    return i;
++}
++
++int ff_dovi_fold_measure(DOVIFoldStats *st, const AVDOVIRpuDataHeader *hdr,
++                         const AVDOVIDataMapping *map,
++                         const DOVIFoldPlane *bl, const DOVIFoldPlane *el,
++                         int step)
++{
++    const AVDOVIReshapingCurve *curve = &map->curves[0];
++    const AVDOVINLQParams *nlq = &map->nlq[0];
++    double scale, slope, threshold, max, bl_norm;
++    int ratio_x, ratio_y, code_max, el_max;
++
++    memset(st, 0, sizeof(*st));
++    for (int i = 0; i < DOVI_FOLD_MAX_PIECES; i++) {
++        st->s_min[i] = 1.0;
++        st->s_max[i] = 0.0;
++    }
++    if (!ff_dovi_fold_full_el(hdr, map) || step < 1 ||
++        curve->num_pivots < 2 || curve->num_pivots > DOVI_FOLD_MAX_PIECES + 1 ||
++        hdr->bl_bit_depth < 8 || hdr->bl_bit_depth > 16 ||
++        hdr->el_bit_depth < 8 || hdr->el_bit_depth > 16 ||
++        !bl->data || !el->data || el->width <= 0 || el->height <= 0)
++        return AVERROR_INVALIDDATA;
++
++    /* The layer is half the base layer's size (UHD Blu-ray) or the same. */
++    ratio_x = bl->width  / el->width;
++    ratio_y = bl->height / el->height;
++    if (ratio_x < 1 || ratio_x > 2 || ratio_x != ratio_y ||
++        el->width * ratio_x > bl->width + 1 || el->height * ratio_y > bl->height + 1)
++        return AVERROR_INVALIDDATA;
++
++    st->num_pieces = curve->num_pivots - 1;
++    scale     = 1.0 / (double)(UINT64_C(1) << hdr->coef_log2_denom);
++    slope     = nlq->linear_deadzone_slope * scale;
++    threshold = nlq->linear_deadzone_threshold * scale;
++    max       = nlq->vdr_in_max * scale;
++    bl_norm   = 1.0 / (1 << hdr->bl_bit_depth);
++    code_max  = (1 << hdr->bl_bit_depth) - 1;
++    el_max    = (1 << hdr->el_bit_depth) - 1;
++
++    for (int y = step / 2; y < el->height; y += step) {
++        const uint16_t *el_row = (const uint16_t *)(el->data + y * el->linesize);
++        int by = y * ratio_y;
++        const uint16_t *bl_row0, *bl_row1;
++        if (by >= bl->height)
++            break;
++        bl_row0 = (const uint16_t *)(bl->data + by * bl->linesize);
++        bl_row1 = ratio_y > 1 && by + 1 < bl->height ?
++                  (const uint16_t *)(bl->data + (by + 1) * bl->linesize) : bl_row0;
++        for (int x = step / 2; x < el->width; x += step) {
++            int bx = x * ratio_x, code, e, rr, p;
++            double s, r, s2;
++            if (bx >= bl->width)
++                break;
++            /* Horizontally on the same column, vertically between the two
++             * rows the layer's sample covers. */
++            code = ((bl_row0[bx] >> bl->shift) + (bl_row1[bx] >> bl->shift) + 1) >> 1;
++            code = FFMIN(code, code_max);
++            e = FFMIN(el_row[x] >> el->shift, el_max);
++            rr = e - nlq->nlq_offset;
++            if (!rr) {
++                r = 0.0;
++            } else {
++                r = (FFABS(rr) - 0.5) * slope + threshold;
++                r = FFMIN(r, max);
++                if (rr < 0)
++                    r = -r;
++            }
++            p = piece_of(curve, code);
++            s = code * bl_norm;
++            s2 = s * s;
++            st->s[p][0] += 1.0;
++            st->s[p][1] += s;
++            st->s[p][2] += s2;
++            st->s[p][3] += s2 * s;
++            st->s[p][4] += s2 * s2;
++            st->r[p][0] += r;
++            st->r[p][1] += r * s;
++            st->r[p][2] += r * s2;
++            st->r_abs_max[p] = FFMAX(st->r_abs_max[p], fabs(r));
++            st->s_min[p] = FFMIN(st->s_min[p], s);
++            st->s_max[p] = FFMAX(st->s_max[p], s);
++            st->n[p]++;
++        }
++    }
++    return 0;
++}
++
++/* Least squares of the residual against 1, s, ..., s^(order-1) in [piece]:
++ * Gaussian elimination with partial pivoting on the normal equations. */
++static int fit(const DOVIFoldStats *st, int piece, int order, double c[3])
++{
++    double a[3][4];
++
++    for (int i = 0; i < order; i++) {
++        for (int j = 0; j < order; j++)
++            a[i][j] = st->s[piece][i + j];
++        a[i][order] = st->r[piece][i];
++    }
++    for (int col = 0; col < order; col++) {
++        int best = col;
++        for (int row = col + 1; row < order; row++)
++            if (fabs(a[row][col]) > fabs(a[best][col]))
++                best = row;
++        if (fabs(a[best][col]) < 1e-12 * st->n[piece])
++            return AVERROR(EDOM);
++        if (best != col)
++            for (int k = 0; k <= order; k++)
++                FFSWAP(double, a[col][k], a[best][k]);
++        for (int row = 0; row < order; row++) {
++            double f;
++            if (row == col)
++                continue;
++            f = a[row][col] / a[col][col];
++            for (int k = col; k <= order; k++)
++                a[row][k] -= f * a[col][k];
++        }
++    }
++    for (int i = 0; i < 3; i++)
++        c[i] = i < order ? a[i][order] / a[i][i] : 0.0;
++    return 0;
++}
++
++/* Fewest samples for a constant, a line, a parabola in one piece; how much
++ * of the piece's width they must span for the line and the parabola. */
++#define MIN_SAMPLES_0  32
++#define MIN_SAMPLES_1  128
++#define MIN_SAMPLES_2  512
++#define MIN_SPAN_1     0.10
++#define MIN_SPAN_2     0.30
++
++/* The polynomial (c, of order 1 to 3 terms) that fits the residual in
++ * [piece] of [curve], or 0 terms for none. A fit that reaches further
++ * than the largest residual measured anywhere in the piece (a parabola
++ * bending away outside the tones that were seen) gives way to a lower
++ * order. */
++static int fold_piece(const DOVIFoldStats *st, const AVDOVIReshapingCurve *curve,
++                      int piece, double bl_norm, double c[3])
++{
++    double lo = curve->pivots[piece] * bl_norm;
++    double hi = curve->pivots[piece + 1] * bl_norm;
++    double width = FFMAX(hi - lo, 1e-6);
++    double span = st->s_max[piece] - st->s_min[piece];
++    int64_t n = st->n[piece];
++    int order;
++
++    if (n < MIN_SAMPLES_0)
++        return 0;
++    if (n >= MIN_SAMPLES_2 && span >= MIN_SPAN_2 * width)
++        order = 3;
++    else if (n >= MIN_SAMPLES_1 && span >= MIN_SPAN_1 * width)
++        order = 2;
++    else
++        order = 1;
++
++    for (; order >= 1; order--) {
++        double bound = 1.5 * st->r_abs_max[piece] + 1e-9;
++        int ok = 1;
++        if (fit(st, piece, order, c) < 0)
++            continue;
++        for (int k = 0; k <= 16 && ok; k++) {
++            double s = lo + (hi - lo) * k / 16.0;
++            double v = c[0] + (c[1] + c[2] * s) * s;
++            ok = fabs(v) <= bound;
++        }
++        if (ok)
++            return order;
++    }
++    return 0;
++}
++
++int ff_dovi_fold_metadata(AVDOVIMetadata *metadata, const DOVIFoldStats *st,
++                          int *folded)
++{
++    AVDOVIRpuDataHeader *hdr = av_dovi_get_header(metadata);
++    AVDOVIDataMapping *map = av_dovi_get_mapping(metadata);
++    AVDOVIReshapingCurve *luma = &map->curves[0];
++    int full_el, changed = 0;
++
++    if (folded)
++        *folded = 0;
++    /* Only an RPU of type 2 has the header fields below, and only one
++     * with fixed point coefficients can be written back. Every profile 7
++     * RPU is both. */
++    if (hdr->rpu_type != 2 || (hdr->rpu_format & 0x700) ||
++        hdr->coef_data_type != 0 /* fixed */ ||
++        hdr->coef_log2_denom < 13 || hdr->coef_log2_denom > 32 ||
++        hdr->bl_bit_depth < 8 || hdr->bl_bit_depth > 16)
++        return AVERROR_INVALIDDATA;
++
++    full_el = ff_dovi_fold_full_el(hdr, map);
++
++    if (full_el && st && st->num_pieces == luma->num_pivots - 1) {
++        const double one = (double)(INT64_C(1) << hdr->coef_log2_denom);
++        const double bl_norm = 1.0 / (1 << hdr->bl_bit_depth);
++        for (int i = 0; i < st->num_pieces; i++) {
++            double c[3];
++            int order;
++            if (luma->mapping_idc[i] != AV_DOVI_MAPPING_POLYNOMIAL)
++                continue;
++            order = fold_piece(st, luma, i, bl_norm, c);
++            if (!order)
++                continue;
++            /* A profile 8.1 polynomial has at most a square term. */
++            if (order == 3)
++                luma->poly_order[i] = 2;
++            else if (order == 2 && luma->poly_order[i] < 1)
++                luma->poly_order[i] = 1;
++            for (int k = 0; k < 3; k++)
++                luma->poly_coef[i][k] += llrint(c[k] * one);
++            changed++;
++        }
++    }
++
++    /* No residual, nothing to resample: a single layer. The prediction is
++     * kept, the stream's own (what a minimal layer's conversion keeps). */
++    hdr->el_spatial_resampling_filter_flag = 0;
++    hdr->disable_residual_flag = 1;
++    map->nlq_method_idc = AV_DOVI_NLQ_NONE;
++    memset(map->nlq, 0, sizeof(map->nlq));
++    memset(map->nlq_pivots, 0, sizeof(map->nlq_pivots));
++
++    /* The extension blocks in the order of their levels, as Dolby's own
++     * streams have them; blocks of one level keep their order. */
++    for (int i = 1; i < metadata->num_ext_blocks; i++) {
++        AVDOVIDmData tmp = *av_dovi_get_ext(metadata, i);
++        int j = i;
++        for (; j > 0 && av_dovi_get_ext(metadata, j - 1)->level > tmp.level; j--)
++            *av_dovi_get_ext(metadata, j) = *av_dovi_get_ext(metadata, j - 1);
++        *av_dovi_get_ext(metadata, j) = tmp;
++    }
++
++    if (folded)
++        *folded = changed;
++    return 0;
++}
++
++void ff_dovi_fold_writer_init(DOVIFoldWriter *w, void *logctx,
++                              const AVDOVIDecoderConfigurationRecord *cfg)
++{
++    memset(w, 0, sizeof(*w));
++    w->enc.logctx = logctx;
++    w->enc.enable = 1;
++    w->enc.cfg.dv_version_major = 1;
++    w->enc.cfg.dv_version_minor = 0;
++    w->enc.cfg.dv_profile = 8;
++    w->enc.cfg.dv_level = cfg ? cfg->dv_level : 0;
++    w->enc.cfg.rpu_present_flag = 1;
++    w->enc.cfg.el_present_flag = 0;
++    w->enc.cfg.bl_present_flag = 1;
++    w->enc.cfg.dv_bl_signal_compatibility_id = 1; /* HDR10 */
++    w->enc.cfg.dv_md_compression = AV_DOVI_COMPRESSION_NONE;
++}
++
++void ff_dovi_fold_writer_uninit(DOVIFoldWriter *w)
++{
++    ff_dovi_ctx_unref(&w->enc);
++}
++
++int ff_dovi_fold_write(DOVIFoldWriter *w, const AVDOVIMetadata *metadata,
++                       uint8_t **out, int *out_size)
++{
++    int ret;
++
++    *out = NULL;
++    *out_size = 0;
++    /* Each RPU whole, never as a reference to one before it: pictures
++     * reach the display in another order than they were decoded in. */
++    ff_dovi_ctx_flush(&w->enc);
++    w->enc.enable = 1;
++    ret = ff_dovi_rpu_generate(&w->enc, metadata, FF_DOVI_WRAP_NAL, out, out_size);
++    if (ret < 0)
++        ff_dovi_ctx_flush(&w->enc);
++    return ret;
++}
+diff --git a/libavcodec/dovi_fold.h b/libavcodec/dovi_fold.h
+new file mode 100644
+index 0000000..89d499b
+--- /dev/null
++++ b/libavcodec/dovi_fold.h
+@@ -0,0 +1,130 @@
++/*
++ * Dolby Vision profile 7: a full enhancement layer folded into the luma
++ * curve of a profile 8.1 RPU
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef AVCODEC_DOVI_FOLD_H
++#define AVCODEC_DOVI_FOLD_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "libavutil/dovi_meta.h"
++
++#include "dovi_rpu.h"
++
++/*
++ * A profile 7 stream (UHD Blu-ray) has an HDR10 base layer, an enhancement
++ * layer and an RPU per picture. With a full enhancement layer (FEL) the
++ * layer carries a residual: the mastered picture is the base layer through
++ * the RPU's prediction curves plus that residual. A decoder that takes one
++ * layer (profile 8.1) gets no residual.
++ *
++ * The fold puts the residual's effect on brightness back. For each picture,
++ * the luma residual is measured against the base layer's luma, over a grid
++ * of the enhancement layer's samples, and fitted, piece by piece of the
++ * RPU's own luma curve, with a polynomial of at most the second order (what
++ * a profile 8.1 RPU can carry). The picture's 8.1 RPU keeps the stream's
++ * prediction (as for a minimal layer) with that polynomial added to its luma
++ * curve. The display's Dolby Vision decoder does the rest. What a curve
++ * cannot carry (local detail, the residual's colour) is not restored.
++ *
++ * Nothing here evaluates the prediction on a picture: only the residual is
++ * read, at the sampled positions.
++ */
++
++#define DOVI_FOLD_MAX_PIECES 8
++
++typedef struct DOVIFoldStats {
++    /* Per luma piece: sums of s^0..s^4 and of r*s^0..r*s^2, where s is the
++     * base layer's luma (code / 2^bl_bit_depth) and r the residual. */
++    double s[DOVI_FOLD_MAX_PIECES][5];
++    double r[DOVI_FOLD_MAX_PIECES][3];
++    double r_abs_max[DOVI_FOLD_MAX_PIECES];
++    double s_min[DOVI_FOLD_MAX_PIECES], s_max[DOVI_FOLD_MAX_PIECES];
++    int64_t n[DOVI_FOLD_MAX_PIECES];
++    int num_pieces;
++} DOVIFoldStats;
++
++/**
++ * Whether [metadata] has a full enhancement layer: a residual that adds to
++ * the picture. 0 for a minimal one (MEL), none, or an RPU without a mapping.
++ */
++int ff_dovi_fold_full_el(const AVDOVIRpuDataHeader *hdr, const AVDOVIDataMapping *map);
++
++/**
++ * One plane of 16-bit samples, the code in the top bits (value >> shift).
++ */
++typedef struct DOVIFoldPlane {
++    const uint8_t *data;
++    ptrdiff_t linesize;     /* in bytes */
++    int width, height;
++    int shift;              /* 16 - bit depth for MSB aligned samples */
++} DOVIFoldPlane;
++
++/**
++ * Measure the luma residual of one picture: every [step]th sample of the
++ * enhancement layer's luma in each direction, against the base layer's
++ * luma where it sits (horizontally on the same column, vertically between
++ * the two rows it covers, for a layer of half the size; the same sample for
++ * one of the same size).
++ *
++ * @return 0, or AVERROR_INVALIDDATA when the layers' sizes or the RPU
++ *         cannot be used (stats then say nothing)
++ */
++int ff_dovi_fold_measure(DOVIFoldStats *stats,
++                         const AVDOVIRpuDataHeader *hdr,
++                         const AVDOVIDataMapping *map,
++                         const DOVIFoldPlane *bl_luma,
++                         const DOVIFoldPlane *el_luma, int step);
++
++/**
++ * The profile 8.1 equivalent of the profile 7 metadata in [metadata],
++ * changed in place: no residual, no NLQ, no enhancement layer resampling,
++ * the prediction curves kept; with [stats] (a measured picture of a full
++ * layer) the fitted residual is added to each luma piece it covers. The
++ * display management blocks are kept, in the order of their levels.
++ *
++ * @param folded  set to the number of luma pieces changed (may be NULL)
++ * @return 0, or AVERROR_INVALIDDATA for metadata the RPU writer cannot
++ *         write back (another RPU type, floating point coefficients)
++ */
++int ff_dovi_fold_metadata(AVDOVIMetadata *metadata, const DOVIFoldStats *stats,
++                          int *folded);
++
++typedef struct DOVIFoldWriter {
++    DOVIContext enc;
++} DOVIFoldWriter;
++
++void ff_dovi_fold_writer_init(DOVIFoldWriter *w, void *logctx,
++                              const AVDOVIDecoderConfigurationRecord *cfg);
++void ff_dovi_fold_writer_uninit(DOVIFoldWriter *w);
++
++/**
++ * Write [metadata] (from ff_dovi_fold_metadata()) as an RPU in the form a
++ * Dolby Vision decoder of VideoToolbox attaches to its pictures
++ * (DolbyVisionRPUData): the UNSPEC62 NAL unit without its two byte header,
++ * from the 0x19 prefix, emulation prevention bytes in.
++ *
++ * @param out  av_free() it
++ */
++int ff_dovi_fold_write(DOVIFoldWriter *w, const AVDOVIMetadata *metadata,
++                       uint8_t **out, int *out_size);
++
++#endif /* AVCODEC_DOVI_FOLD_H */
+diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
+index 8de778a..3ff4526 100644
+--- a/libavcodec/videotoolbox.c
++++ b/libavcodec/videotoolbox.c
+@@ -27,6 +27,7 @@
+ #include <string.h>
+ #include "libavutil/hwcontext_videotoolbox.h"
+ #include "dovi_convert.h"
++#include "vt_dovi_fel.h"
+ #include "libavutil/dovi_meta.h"
+ #include "libavutil/mastering_display_metadata.h"
+ #include "libavutil/mem.h"
+@@ -591,6 +592,9 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx)
+     av_freep(&vtctx->bitstream);
+     videotoolbox_forget_pictures(vtctx);
+     av_freep(&vtctx->kept);
++#if CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL
++    ff_vt_dovi_fel_free(&vtctx->dovi_fel);
++#endif
+     if (vtctx->frame)
+         CVPixelBufferRelease(vtctx->frame);
+ 
+@@ -2401,6 +2405,30 @@ static int videotoolbox_hevc_decode_params(AVCodecContext *avctx,
+     return videotoolbox_common_decode_slice(avctx, buffer, size);
+ }
+ 
++// Profile 7 converted to 8.1 in a Dolby Vision session: a full enhancement
++// layer is folded into the picture's RPU (vt_dovi_fel.h). The picture is in
++// the frame's buffer by now: the session decodes synchronously.
++static void videotoolbox_hevc_fold_dovi_el(AVCodecContext *avctx, AVFrame *frame)
++{
++#if CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL
++    HEVCContext *h = avctx->priv_data;
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++    const AVDOVIDecoderConfigurationRecord *dovi = videotoolbox_dovi_get_conf(avctx);
++    VTHWFrame *ref;
++
++    if (!videotoolbox_session_is_dovi(avctx) ||
++        !videotoolbox_dovi_needs_p81_conversion(avctx, dovi) ||
++        !frame->buf[0])
++        return;
++    ref = (VTHWFrame *)frame->buf[0]->data;
++    if (!ref->pixbuf)
++        return;
++    if (!vtctx->dovi_fel)
++        vtctx->dovi_fel = ff_vt_dovi_fel_alloc(avctx, dovi);
++    ff_vt_dovi_fel_picture(vtctx->dovi_fel, avctx, h, ref->pixbuf);
++#endif
++}
++
+ static int videotoolbox_hevc_end_frame(AVCodecContext *avctx)
+ {
+     HEVCContext *h = avctx->priv_data;
+@@ -2434,7 +2462,10 @@ static int videotoolbox_hevc_end_frame(AVCodecContext *avctx)
+         vtctx->bitstream_size = 0;
+         return ret;
+     }
+-    return videotoolbox_end_frame(avctx, frame, &pic);
++    ret = videotoolbox_end_frame(avctx, frame, &pic);
++    if (ret >= 0)
++        videotoolbox_hevc_fold_dovi_el(avctx, frame);
++    return ret;
+ }
+ 
+ static int videotoolbox_mpeg_start_frame(AVCodecContext *avctx,
+diff --git a/libavcodec/vt_dovi_fel.c b/libavcodec/vt_dovi_fel.c
+new file mode 100644
+index 0000000..bfece0c
+--- /dev/null
++++ b/libavcodec/vt_dovi_fel.c
+@@ -0,0 +1,465 @@
++/*
++ * VideoToolbox: a Dolby Vision profile 7 full enhancement layer folded into
++ * each picture's profile 8.1 RPU
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <string.h>
++
++#include <CoreMedia/CoreMedia.h>
++#include <VideoToolbox/VideoToolbox.h>
++
++#include "libavutil/intreadwrite.h"
++#include "libavutil/log.h"
++#include "libavutil/mem.h"
++#include "libavutil/time.h"
++
++#include "dovi_fold.h"
++#include "hevc/hevc.h"
++#include "hevc/hevcdec.h"
++#include "vt_dovi_fel.h"
++
++/* Every 4th sample of the layer's luma each way: 130 000 of a 1080p layer. */
++#define FOLD_STEP        4
++/* What the fold may cost on average, as a share of a picture's time, over
++ * the pictures it is timed on before it is kept or stopped. */
++#define FOLD_BUDGET      0.20
++#define FOLD_TIMED       48
++#define MAX_PARAM_SETS   16
++#define MAX_PARAM_SIZE   4096
++
++struct VTDoviFEL {
++    void *logctx;
++    DOVIFoldWriter writer;
++    DOVIFoldStats stats;
++
++    VTDecompressionSessionRef session;
++    CMVideoFormatDescriptionRef desc;
++    CVPixelBufferRef out;
++    OSStatus out_status;
++
++    /* The layer's parameter sets: those the session has, and the newest
++     * seen (taken at the next picture decoding can start from). */
++    uint8_t *ps[MAX_PARAM_SETS];
++    int ps_size[MAX_PARAM_SETS];
++    int nb_ps;
++    uint8_t *next_ps[MAX_PARAM_SETS];
++    int next_ps_size[MAX_PARAM_SETS];
++    int nb_next_ps;
++
++    uint8_t *au;
++    unsigned au_alloc;
++    int au_size;
++
++    unsigned flushes;
++    int need_start;     /* a picture decoding can start from */
++    int stopped;        /* too slow here: no more folding */
++    int timed;
++    int64_t time;       /* us, all timed pictures */
++    int64_t interval;   /* us, a picture's time */
++    int logged_fold, logged_format, logged_layer, logged_write;
++};
++
++static void session_close(VTDoviFEL *f)
++{
++    if (f->session) {
++        VTDecompressionSessionInvalidate(f->session);
++        CFRelease(f->session);
++        f->session = NULL;
++    }
++    if (f->desc) {
++        CFRelease(f->desc);
++        f->desc = NULL;
++    }
++    if (f->out) {
++        CVPixelBufferRelease(f->out);
++        f->out = NULL;
++    }
++}
++
++static void free_ps(uint8_t **ps, int *nb)
++{
++    for (int i = 0; i < *nb; i++)
++        av_freep(&ps[i]);
++    *nb = 0;
++}
++
++VTDoviFEL *ff_vt_dovi_fel_alloc(AVCodecContext *avctx,
++                                const AVDOVIDecoderConfigurationRecord *cfg)
++{
++    VTDoviFEL *f = av_mallocz(sizeof(*f));
++    if (!f)
++        return NULL;
++    f->logctx = avctx;
++    f->need_start = 1;
++    ff_dovi_fold_writer_init(&f->writer, avctx, cfg);
++    if (avctx->framerate.num > 0 && avctx->framerate.den > 0)
++        f->interval = av_rescale(1000000, avctx->framerate.den, avctx->framerate.num);
++    if (f->interval <= 0 || f->interval > 1000000)
++        f->interval = 41708; /* 23.976 */
++    return f;
++}
++
++void ff_vt_dovi_fel_free(VTDoviFEL **pf)
++{
++    VTDoviFEL *f = *pf;
++    if (!f)
++        return;
++    session_close(f);
++    free_ps(f->ps, &f->nb_ps);
++    free_ps(f->next_ps, &f->nb_next_ps);
++    ff_dovi_fold_writer_uninit(&f->writer);
++    av_freep(&f->au);
++    av_freep(pf);
++}
++
++static void output_callback(void *opaque, void *source, OSStatus status,
++                            VTDecodeInfoFlags flags, CVImageBufferRef image,
++                            CMTime pts, CMTime duration)
++{
++    VTDoviFEL *f = opaque;
++
++    if (f->out) {
++        CVPixelBufferRelease(f->out);
++        f->out = NULL;
++    }
++    f->out_status = status;
++    if (image)
++        f->out = CVPixelBufferRetain(image);
++}
++
++static int session_open(VTDoviFEL *f)
++{
++    const uint8_t *ptrs[MAX_PARAM_SETS];
++    size_t sizes[MAX_PARAM_SETS];
++    VTDecompressionOutputCallbackRecord cb = { output_callback, f };
++    CFMutableDictionaryRef attrs, surface;
++    CFNumberRef format;
++    OSType pix_fmt = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
++    OSStatus status;
++
++    session_close(f);
++    for (int i = 0; i < f->nb_ps; i++) {
++        ptrs[i]  = f->ps[i];
++        sizes[i] = f->ps_size[i];
++    }
++    status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
++        kCFAllocatorDefault, f->nb_ps, ptrs, sizes, 4, NULL, &f->desc);
++    if (status != noErr) {
++        f->desc = NULL;
++        return AVERROR_EXTERNAL;
++    }
++
++    attrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 2,
++                                      &kCFTypeDictionaryKeyCallBacks,
++                                      &kCFTypeDictionaryValueCallBacks);
++    surface = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
++                                        &kCFTypeDictionaryKeyCallBacks,
++                                        &kCFTypeDictionaryValueCallBacks);
++    format = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pix_fmt);
++    if (!attrs || !surface || !format) {
++        if (attrs)   CFRelease(attrs);
++        if (surface) CFRelease(surface);
++        if (format)  CFRelease(format);
++        return AVERROR(ENOMEM);
++    }
++    CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, format);
++    CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, surface);
++    status = VTDecompressionSessionCreate(kCFAllocatorDefault, f->desc, NULL,
++                                          attrs, &cb, &f->session);
++    CFRelease(format);
++    CFRelease(surface);
++    CFRelease(attrs);
++    if (status != noErr) {
++        f->session = NULL;
++        session_close(f);
++        return AVERROR_EXTERNAL;
++    }
++    return 0;
++}
++
++static int same_ps(VTDoviFEL *f)
++{
++    if (f->nb_ps != f->nb_next_ps)
++        return 0;
++    for (int i = 0; i < f->nb_ps; i++)
++        if (f->ps_size[i] != f->next_ps_size[i] ||
++            memcmp(f->ps[i], f->next_ps[i], f->ps_size[i]))
++            return 0;
++    return 1;
++}
++
++static int append(VTDoviFEL *f, const uint8_t *nal, int size)
++{
++    uint8_t *tmp = av_fast_realloc(f->au, &f->au_alloc, f->au_size + 4 + size);
++    if (!tmp)
++        return AVERROR(ENOMEM);
++    f->au = tmp;
++    AV_WB32(f->au + f->au_size, size);
++    memcpy(f->au + f->au_size + 4, nal, size);
++    f->au_size += 4 + size;
++    return 0;
++}
++
++/* The enhancement layer's picture of the access unit in [h], or NULL. Its
++ * NAL units travel in the base layer's access unit, each inside an
++ * UNSPEC63 NAL unit (two bytes of header, then the layer's own NAL unit). */
++static CVPixelBufferRef decode_layer(VTDoviFEL *f, const HEVCContext *h)
++{
++    int start = 0, new_ps = 0, vcl = 0;
++    CMBlockBufferRef block = NULL;
++    CMSampleBufferRef sample = NULL;
++    VTDecodeInfoFlags info = 0;
++    OSStatus status;
++
++    f->au_size = 0;
++    for (int i = 0; i < h->pkt.nb_nals; i++) {
++        const H2645NAL *nal = &h->pkt.nals[i];
++        const uint8_t *el;
++        int size, type;
++
++        if (nal->type != HEVC_NAL_UNSPEC63 || nal->raw_size < 2 + 3)
++            continue;
++        el   = nal->raw_data + 2;
++        size = nal->raw_size - 2;
++        type = (el[0] >> 1) & 0x3F;
++        switch (type) {
++        case HEVC_NAL_VPS:
++        case HEVC_NAL_SPS:
++        case HEVC_NAL_PPS:
++            if (!new_ps) {
++                free_ps(f->next_ps, &f->nb_next_ps);
++                new_ps = 1;
++            }
++            if (f->nb_next_ps < MAX_PARAM_SETS && size <= MAX_PARAM_SIZE) {
++                f->next_ps[f->nb_next_ps] = av_memdup(el, size);
++                if (f->next_ps[f->nb_next_ps])
++                    f->next_ps_size[f->nb_next_ps++] = size;
++            }
++            break;
++        case HEVC_NAL_SEI_PREFIX:
++            if (append(f, el, size) < 0)
++                return NULL;
++            break;
++        default:
++            if (type < HEVC_NAL_VPS) {
++                if (type >= HEVC_NAL_BLA_W_LP && type <= HEVC_NAL_RSV_IRAP_VCL23)
++                    start = 1;
++                vcl = 1;
++                if (append(f, el, size) < 0)
++                    return NULL;
++            }
++            break;
++        }
++    }
++    if (!vcl)
++        return NULL;
++
++    if (start && f->nb_next_ps && (!f->session || !same_ps(f))) {
++        free_ps(f->ps, &f->nb_ps);
++        for (int i = 0; i < f->nb_next_ps; i++) {
++            f->ps[i] = av_memdup(f->next_ps[i], f->next_ps_size[i]);
++            if (!f->ps[i]) {
++                free_ps(f->ps, &f->nb_ps);
++                return NULL;
++            }
++            f->ps_size[i] = f->next_ps_size[i];
++            f->nb_ps++;
++        }
++        if (session_open(f) < 0) {
++            if (!f->logged_layer++)
++                av_log(f->logctx, AV_LOG_WARNING, "Dolby Vision: the enhancement "
++                       "layer's decoder did not open\n");
++            return NULL;
++        }
++    }
++    if (!f->session)
++        return NULL;
++    if (f->need_start && !start)
++        return NULL;
++
++    status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL,
++                                                f->au_size, kCFAllocatorDefault,
++                                                NULL, 0, f->au_size, 0, &block);
++    if (status == noErr)
++        status = CMBlockBufferReplaceDataBytes(f->au, block, 0, f->au_size);
++    if (status == noErr)
++        status = CMSampleBufferCreateReady(kCFAllocatorDefault, block, f->desc,
++                                           1, 0, NULL, 0, NULL, &sample);
++    if (block)
++        CFRelease(block);
++    if (status != noErr)
++        return NULL;
++
++    if (f->out) {
++        CVPixelBufferRelease(f->out);
++        f->out = NULL;
++    }
++    f->out_status = noErr;
++    status = VTDecompressionSessionDecodeFrame(f->session, sample, 0, NULL, &info);
++    if (status == noErr && (info & kVTDecodeInfo_Asynchronous))
++        status = VTDecompressionSessionWaitForAsynchronousFrames(f->session);
++    CFRelease(sample);
++
++    if (status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr)
++        session_close(f);
++    if (status != noErr || f->out_status != noErr || !f->out) {
++        /* Its next pictures need this one: wait for the next start. */
++        f->need_start = 1;
++        if (!f->logged_layer++)
++            av_log(f->logctx, AV_LOG_WARNING, "Dolby Vision: a picture of the "
++                   "enhancement layer did not decode (%d); its pictures are "
++                   "folded again from the next keyframe\n", (int)status);
++        return NULL;
++    }
++    f->need_start = 0;
++    return f->out;
++}
++
++static int plane_of(CVPixelBufferRef buf, DOVIFoldPlane *p)
++{
++    OSType fmt = CVPixelBufferGetPixelFormatType(buf);
++
++    if (fmt != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
++        fmt != kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
++        return AVERROR(ENOSYS);
++    p->data     = CVPixelBufferGetBaseAddressOfPlane(buf, 0);
++    p->linesize = CVPixelBufferGetBytesPerRowOfPlane(buf, 0);
++    p->width    = CVPixelBufferGetWidthOfPlane(buf, 0);
++    p->height   = CVPixelBufferGetHeightOfPlane(buf, 0);
++    p->shift    = 6; /* 10 bits at the top of 16 */
++    return p->data ? 0 : AVERROR(EINVAL);
++}
++
++/* Measure [bl] against the layer's picture [el]: 1 when stats say something. */
++static int measure(VTDoviFEL *f, const AVDOVIRpuDataHeader *hdr,
++                   const AVDOVIDataMapping *map,
++                   CVPixelBufferRef bl, CVPixelBufferRef el)
++{
++    DOVIFoldPlane bp, ep;
++    int ret;
++
++    if (CVPixelBufferLockBaseAddress(bl, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
++        return 0;
++    if (CVPixelBufferLockBaseAddress(el, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
++        CVPixelBufferUnlockBaseAddress(bl, kCVPixelBufferLock_ReadOnly);
++        return 0;
++    }
++    ret = plane_of(bl, &bp);
++    if (ret >= 0)
++        ret = plane_of(el, &ep);
++    if (ret >= 0)
++        ret = ff_dovi_fold_measure(&f->stats, hdr, map, &bp, &ep, FOLD_STEP);
++    CVPixelBufferUnlockBaseAddress(el, kCVPixelBufferLock_ReadOnly);
++    CVPixelBufferUnlockBaseAddress(bl, kCVPixelBufferLock_ReadOnly);
++    if (ret == AVERROR(ENOSYS) && !f->logged_format++)
++        av_log(f->logctx, AV_LOG_WARNING, "Dolby Vision: pictures of format "
++               "0x%x and 0x%x are not measured; the enhancement layer is not "
++               "folded\n", (unsigned)CVPixelBufferGetPixelFormatType(bl),
++               (unsigned)CVPixelBufferGetPixelFormatType(el));
++    return ret >= 0;
++}
++
++static void attach(CVPixelBufferRef pixbuf, const uint8_t *rpu, int size)
++{
++    CFDataRef data = CFDataCreate(kCFAllocatorDefault, rpu, size);
++    if (!data)
++        return;
++    CVBufferSetAttachment(pixbuf, CFSTR("DolbyVisionRPUData"), data,
++                          kCVAttachmentMode_ShouldPropagate);
++    CFRelease(data);
++}
++
++void ff_vt_dovi_fel_picture(VTDoviFEL *f, AVCodecContext *avctx,
++                            HEVCContext *h, CVPixelBufferRef pixbuf)
++{
++    AVDOVIMetadata *md = NULL;
++    const AVDOVIRpuDataHeader *hdr;
++    const AVDOVIDataMapping *map;
++    int64_t start = av_gettime_relative();
++    int measured = 0, folded = 0, ret, size;
++    uint8_t *rpu = NULL;
++    H2645NAL *last;
++
++    if (!f || !pixbuf)
++        return;
++    if (f->flushes != h->nb_flushes) {
++        f->flushes    = h->nb_flushes;
++        f->need_start = 1;
++    }
++
++    /* Only an access unit with its own RPU (the last NAL unit, as the
++     * decoder reads it) changes anything. */
++    if (h->pkt.nb_nals < 2)
++        return;
++    last = &h->pkt.nals[h->pkt.nb_nals - 1];
++    if (last->type != HEVC_NAL_UNSPEC62 || last->nuh_layer_id || last->temporal_id)
++        return;
++    if (ff_dovi_get_metadata(&h->dovi_ctx, &md) <= 0 || !md)
++        return;
++    hdr = av_dovi_get_header(md);
++    map = av_dovi_get_mapping(md);
++    if (!ff_dovi_fold_full_el(hdr, map)) {
++        /* A minimal layer: the 8.1 conversion already keeps its picture.
++         * Its layer is not decoded. */
++        av_free(md);
++        return;
++    }
++
++    if (!f->stopped) {
++        CVPixelBufferRef el = decode_layer(f, h);
++        if (el)
++            measured = measure(f, hdr, map, pixbuf, el);
++    }
++
++    ret = ff_dovi_fold_metadata(md, measured ? &f->stats : NULL, &folded);
++    if (ret >= 0)
++        ret = ff_dovi_fold_write(&f->writer, md, &rpu, &size);
++    if (ret >= 0) {
++        attach(pixbuf, rpu, size);
++        if (!f->logged_fold && folded) {
++            f->logged_fold = 1;
++            av_log(avctx, AV_LOG_VERBOSE, "Dolby Vision profile 7: the full "
++                   "enhancement layer is folded into each picture's luma "
++                   "curve\n");
++        }
++    } else if (!f->logged_write++) {
++        av_log(avctx, AV_LOG_WARNING, "Dolby Vision: a profile 7 RPU could not "
++               "be written as 8.1 with its prediction (%d); the picture keeps "
++               "the conversion's\n", ret);
++    }
++    av_free(rpu);
++    av_free(md);
++
++    if (!f->stopped && f->timed < FOLD_TIMED) {
++        f->time += av_gettime_relative() - start;
++        if (++f->timed == FOLD_TIMED &&
++            f->time <= FOLD_BUDGET * f->interval * FOLD_TIMED)
++            av_log(avctx, AV_LOG_VERBOSE, "Dolby Vision: folding the "
++                   "enhancement layer takes %.2f ms a picture here\n",
++                   f->time / 1000.0 / FOLD_TIMED);
++        else if (f->timed == FOLD_TIMED) {
++            f->stopped = 1;
++            session_close(f);
++            av_log(avctx, AV_LOG_WARNING, "Dolby Vision: folding the enhancement "
++                   "layer takes %.1f ms a picture here, more than this stream's "
++                   "%.1f ms allow; the pictures keep the stream's prediction\n",
++                   f->time / 1000.0 / FOLD_TIMED, FOLD_BUDGET * f->interval / 1000.0);
++        }
++    }
++}
+diff --git a/libavcodec/vt_dovi_fel.h b/libavcodec/vt_dovi_fel.h
+new file mode 100644
+index 0000000..dcccbc8
+--- /dev/null
++++ b/libavcodec/vt_dovi_fel.h
+@@ -0,0 +1,63 @@
++/*
++ * VideoToolbox: a Dolby Vision profile 7 full enhancement layer folded into
++ * each picture's profile 8.1 RPU
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef AVCODEC_VT_DOVI_FEL_H
++#define AVCODEC_VT_DOVI_FEL_H
++
++#include <CoreVideo/CoreVideo.h>
++
++#include "libavutil/dovi_meta.h"
++
++#include "avcodec.h"
++
++struct HEVCContext;
++
++/*
++ * A profile 7 stream converted to profile 8.1 for VideoToolbox (FFmpeg 0003)
++ * plays its base layer; the enhancement layer is not decoded by that
++ * session. With a full layer (FEL), each picture's enhancement layer is
++ * decoded here, in a second VideoToolbox session of its own, its luma
++ * residual measured against the base layer's picture and folded into the
++ * luma curve of the picture's 8.1 RPU (dovi_fold.h), which then replaces
++ * the DolbyVisionRPUData attachment the display reads. The prediction curves
++ * of the stream are kept (what a minimal layer keeps). A picture whose layer
++ * did not decode gets the stream's prediction without the fold.
++ *
++ * Minimal layers and other profiles are left as they are. Where the fold
++ * costs more than a fifth of a picture's time on average, it stops for the
++ * stream (logged): the pictures keep the stream's prediction.
++ */
++
++typedef struct VTDoviFEL VTDoviFEL;
++
++VTDoviFEL *ff_vt_dovi_fel_alloc(AVCodecContext *avctx,
++                                const AVDOVIDecoderConfigurationRecord *cfg);
++
++void ff_vt_dovi_fel_free(VTDoviFEL **fel);
++
++/**
++ * The picture of the access unit the HEVC decoder [h] just decoded, into
++ * [pixbuf] (in decode order).
++ */
++void ff_vt_dovi_fel_picture(VTDoviFEL *fel, AVCodecContext *avctx,
++                            struct HEVCContext *h, CVPixelBufferRef pixbuf);
++
++#endif /* AVCODEC_VT_DOVI_FEL_H */
+diff --git a/libavcodec/vt_internal.h b/libavcodec/vt_internal.h
+index 4789cfc..ddbbb6f 100644
+--- a/libavcodec/vt_internal.h
++++ b/libavcodec/vt_internal.h
+@@ -57,6 +57,10 @@ typedef struct VTContext {
+     // as a warning, the rest at verbose level.
+     unsigned dovi_rpus_refused;
+ 
++    // Profile 7 with a full enhancement layer: the layer decoded beside the
++    // base layer and folded into each picture's 8.1 RPU (vt_dovi_fel.h).
++    struct VTDoviFEL *dovi_fel;
++
+     // The pictures the decoder has taken since the last one it can start
+     // from, for decoding them again when a damaged picture or a lost session
+     // leaves it without its reference pictures (see videotoolbox_recover()).

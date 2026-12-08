@@ -133,6 +133,15 @@ jobs:
       - name: Test AVFoundation Dolby Vision profile 5 RPU selection
         run: ./scripts/test_avf_dovi_profile5_rpu.sh
 
+      # 0323 end to end: the stream is made with x265, the RPU check needs
+      # libdovi; a runner whose VideoToolbox cannot decode HEVC Main 10
+      # skips with a warning.
+      - name: Install Dolby Vision fold test dependencies
+        run: brew install x265 libdovi
+
+      - name: Test VideoToolbox Dolby Vision profile 7 enhancement layer fold
+        run: bash ./scripts/test_vt_dovi_fel.sh
+
       - name: Test AVFoundation host-mode clock rules
         run: ./scripts/test_avf_host_present.sh
 

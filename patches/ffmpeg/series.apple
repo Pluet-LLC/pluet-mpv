@@ -60,3 +60,7 @@
 # 0315 by the time decoding again takes, not one at a time
 # (test_vt_recover_devices.sh).
 0316-videotoolbox-estimate-the-time-of-decoding-again.patch
+# Profile 7 with a full enhancement layer: the layer decoded beside the base
+# layer and its luma residual folded into each picture's 8.1 RPU, where the
+# device keeps up (tests test_dovi_fold.sh, test_vt_dovi_fel.sh).
+0323-videotoolbox-fold-a-dolby-vision-profile-7-full-enhancement-layer.patch
