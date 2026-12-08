@@ -31,8 +31,11 @@ name: Publish binaries
 # Those two are not derived from the group list: the matrix row names the group
 # and the uploaded-artifact prefix its build job uploads, and the build job
 # itself is per platform, so a new group is a group.json, its build job, and a
-# row in the record matrix below. The android build lives in android.yml,
-# which ci.yml runs for pull requests too.
+# row in the record matrix below. The android group (platforms/android,
+# android.yml) is left out: its series is the Android player this fork was
+# made from, which no longer applies on mpv 0.42 and which the Pluet app never
+# played through (its Android engine is built from the app's android/engine;
+# docs/android.md). Its committed artifacts.json section stays as it is.
 #
 # Only main, and the corruptmods fork's pluet branch, publish: a dispatch on
 # any other branch builds, records and verifies everything stale (against the
@@ -148,71 +151,8 @@ jobs:
       - name: Test AVFoundation user shader output size
         run: ./scripts/test_avf_shader_target.sh
 
-      - name: Test MediaCodec timing cadence
-        run: bash ./scripts/test_mediacodec_timing.sh
-
-      - name: Test MediaCodec vsync sampler under Android 11 mode switches
-        run: bash ./scripts/test_mediacodec_vsync.sh
-
-      - name: Test MediaCodec subtitle geometry
-        run: bash ./scripts/test_mediacodec_geometry.sh
-
-      - name: Test MediaCodec OSD scheduler
-        run: bash ./scripts/test_mediacodec_osd.sh
-
-      - name: Test MediaCodec OSD surface retirement
-        run: bash ./scripts/test_mediacodec_rebind.sh
-
-      - name: Test MediaCodec OSD-plane letterbox fill
-        run: bash ./scripts/test_mediacodec_letterbox.sh
-
-      - name: Test the decoder busy policies
-        run: bash ./scripts/test_lavc_busy_policy.sh
-
-      - name: Test MediaCodec Dolby Vision packet filter
-        run: bash ./scripts/test_mediacodec_dv_filter.sh
-
-      - name: Test MediaCodec input sizing and submission
-        run: bash ./scripts/test_mediacodec_input.sh
-
-      - name: Test MediaCodec end of stream after a flush
-        run: bash ./scripts/test_mediacodec_eos.sh
-
-      - name: Test MediaCodec flush before the first input
-        run: bash ./scripts/test_mediacodec_flush.sh
-
-      - name: Test MediaCodec errors across a flush
-        run: bash ./scripts/test_mediacodec_error.sh
-
-      - name: Test a paused MediaCodec decoder with the output buffers held
-        run: bash ./scripts/test_mediacodec_paused.sh
-
-      - name: Test MediaCodec output crop transitions
-        run: bash ./scripts/test_mediacodec_crop.sh
-
-      - name: Test MediaCodec static HDR metadata on decoded frames
-        run: bash ./scripts/test_mediacodec_hdr.sh
-
-      - name: Test MediaCodec rendered-frame feedback ring
-        run: bash ./scripts/test_mediacodec_rendered.sh
-
-      - name: Test the MediaCodec media3_rate switch
-        run: bash ./scripts/test_mediacodec_rate.sh
-
-      - name: Test MediaCodec pre-decode frame shedding
-        run: bash ./scripts/test_mediacodec_shed.sh
-
-      - name: Test MediaCodec presentation order for decode-order timestamps
-        run: bash ./scripts/test_mediacodec_reorder.sh
-
-      - name: Test the core's frame queue for a self-timed VO
-        run: bash ./scripts/test_player_queue_frames.sh
-
       - name: Test the audio output reload with a frame held for the old AO
         run: bash ./scripts/test_audio_reload_held_frame.sh
-
-      - name: Test the video chain releasing the frame that holds its decoder
-        run: bash ./scripts/test_player_release_held_frame.sh
 
       - name: Test the packets a refresh seek reads back
         run: bash ./scripts/test_demux_refresh.sh
@@ -240,14 +180,6 @@ jobs:
 
       - name: Test HTTP connection reuse across seeks
         run: bash ./scripts/test_http_persistent.sh
-
-      # The mpv-android AAR's JNI glue (platforms/android/lib/src/main/cpp)
-      # against fakes, compiled with the patched mpv and FFmpeg headers.
-      - name: Test the android JNI glue
-        run: bash ./scripts/test_android_glue.sh
-
-      - name: Test Android AudioTrack deadline timing
-        run: bash ./scripts/test_audiotrack_timing.sh
 
       # The one harness that builds a dependency: the libass series' layout
       # cache is only observable through ass_render_frame itself.
@@ -282,12 +214,7 @@ jobs:
       # The stale libraries of the apple group, comma-separated: the `libs=`
       # argument the apple build legs need.
       stale_apple: ${{ steps.stale.outputs.stale_apple }}
-      # The stale artifacts of the android group with both delimiters
-      # (`,libmpv-android,mpv-android,`): the tarball legs run only for the
-      # first; the AAR is stale whenever the group is, since its key covers
-      # the tarballs' key.
-      stale_android: ${{ steps.stale.outputs.stale_android }}
-      # The stale groups with both delimiters (`,apple,android,`), so a gate is
+      # The stale groups with both delimiters (`,apple,linux,`), so a gate is
       # an exact `contains(..., ',<group>,')` test rather than a substring
       # guess. Empty when every group is already published, which is what skips
       # the build, publish and manifest jobs.
@@ -315,7 +242,8 @@ jobs:
         run: |
           # The group list and the per-group platform variants are discovered,
           # not restated here: keys.py reads them out of platforms/*/group.json.
-          groups="$(python3 scripts/keys.py groups)"
+          # Every group but android (see the top of this file).
+          groups="$(python3 scripts/keys.py groups | tr ' ' '\n' | grep -vx android | paste -sd' ' -)"
           # A dispatch may narrow the run to some groups; each must exist.
           requested="${REQUESTED_GROUPS}"
           if [ -n "${requested// /}" ]; then
@@ -350,9 +278,6 @@ jobs:
             fi
             if [ "${group}" = "apple" ]; then
               echo "stale_apple=${stale}" >> "$GITHUB_OUTPUT"
-            fi
-            if [ "${group}" = "android" ]; then
-              echo "stale_android=,${stale}," >> "$GITHUB_OUTPUT"
             fi
           done
           # Both delimiters, so `contains(..., ',<group>,')` is an exact test:
@@ -560,18 +485,6 @@ jobs:
             ./Package.swift
           if-no-files-found: error
 
-  build-android:
-    name: Build android
-    needs: plan
-    if: contains(needs.plan.outputs.stale_groups, ',android,')
-    permissions:
-      contents: read
-    # The tarball legs only when libmpv-android is stale; the AAR always, from
-    # this run's tarballs or the published ones artifacts.json pins.
-    uses: ./.github/workflows/android.yml
-    with:
-      natives: ${{ contains(needs.plan.outputs.stale_android, ',libmpv-android,') }}
-
   build-linux:
     name: Build linux ${{ matrix.arch }}
     needs: plan
@@ -759,7 +672,7 @@ jobs:
     # the group name and its artifact glob, both of which come from the group's
     # own group.json (via `keys.py groups`/`variants`) rather than being
     # restated here.
-    needs: [plan, release, build-android, build-linux, build-windows]
+    needs: [plan, release, build-linux, build-windows]
     # always(): a group with nothing stale has a *skipped* build job, and a
     # skipped need would otherwise skip this job -- silently publishing nothing
     # and leaving the commit unpinnable. The per-row gate below decides which
@@ -775,8 +688,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: android
-            artifacts: android-*
           - group: linux
             artifacts: linux-*
           - group: windows
@@ -819,10 +730,10 @@ jobs:
       # manifest section, so it runs here -- once per variant against the
       # merged release dir -- not in the build legs, whose partial manifests
       # would each carry a single variant. record-packages then names and
-      # records the group's package artifacts (android: the mpv-android AAR;
-      # nothing for a group without one). Both name and record each artifact's
-      # debug-symbols zips (linux, windows: one per arch; android: the AAR's,
-      # one per ABI) and fail when a recorded asset arrived without them.
+      # records the group's package artifacts (nothing for a group without
+      # one). Both name and record each artifact's debug-symbols zips (linux,
+      # windows: one per arch) and fail when a recorded asset arrived without
+      # them.
       - name: Record variants in the manifest
         if: steps.stale.outputs.stale == 'true'
         run: |
@@ -900,7 +811,7 @@ jobs:
           import sys
           from pathlib import Path
 
-          # ",apple,android," -> ["apple", "android"]
+          # ",apple,linux," -> ["apple", "linux"]
           stale = [g for g in os.environ['STALE_GROUPS'].strip(',').split(',') if g]
           present = {p.name[len('manifest-'):] for p in Path('dist/manifests').glob('manifest-*')}
           missing = [group for group in stale if group not in present]

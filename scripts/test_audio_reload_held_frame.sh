@@ -11,9 +11,10 @@ workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 if [[ -z "$source_dir" ]]; then
     source_dir="$workdir/source"
-    # 0034 sits in series.common, so any group carries it; android is the
-    # group whose AO always has a converter in front of it.
-    (cd "$root" && python3 scripts/patches.py fetch-pinned mpv android "$source_dir")
+    # 0034 sits in series.common, so any group carries it. The linux tree:
+    # the apple one splices a speed change into ao_process (0362), which
+    # this harness does not stub; the android one is no longer tested.
+    (cd "$root" && python3 scripts/patches.py fetch-pinned mpv linux "$source_dir")
 fi
 E="$root/scripts/extract.py"
 audio="$source_dir/player/audio.c"

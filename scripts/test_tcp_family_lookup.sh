@@ -3,7 +3,7 @@
 # (patch 0029) against a scripted resolver and race on a virtual clock, under
 # ASan and UBSan.
 # Pass an already patched FFmpeg tree for offline use, otherwise fetch the
-# pinned Android source.
+# pinned Apple-group source.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,9 +15,9 @@ if [[ -z "$source_dir" ]]; then
     source_dir="$workdir/source"
     # The pin contract lives in scripts/patches.py: it resolves the
     # override-aware pin, clones the ref, proves HEAD is the pinned commit
-    # and applies the resolved ffmpeg/android series (series.common first,
+    # and applies the resolved ffmpeg/apple series (series.common first,
     # which is where the lookup patch lives).
-    (cd "$root" && python3 scripts/patches.py fetch-pinned ffmpeg android "$source_dir")
+    (cd "$root" && python3 scripts/patches.py fetch-pinned ffmpeg apple "$source_dir")
 fi
 
 # Everything between the block's own #if and #endif: the lookup threads, the

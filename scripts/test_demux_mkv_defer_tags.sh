@@ -13,7 +13,7 @@ trap 'rm -rf "$workdir"' EXIT
 if [[ -z "$source_dir" ]]; then
     source_dir="$workdir/source"
     # 0240 sits in series.common, so any group carries it.
-    (cd "$root" && python3 scripts/patches.py fetch-pinned mpv android "$source_dir")
+    (cd "$root" && python3 scripts/patches.py fetch-pinned mpv apple "$source_dir")
 fi
 E="$root/scripts/extract.py"
 mkv="$source_dir/demux/demux_mkv.c"

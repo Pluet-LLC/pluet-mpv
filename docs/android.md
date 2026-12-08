@@ -172,9 +172,10 @@ To try an unpublished AAR, copy it to a directory as
 
 `.github/workflows/android.yml` builds the four tarballs when their key is
 stale, then the AAR from that run's tarballs or the published ones
-`artifacts.json` pins. `publish.yml` calls it on main and records the AAR with
-`keys.py record-packages`; `ci.yml` calls it on pull requests and also builds
-the device-test APK. The `.so` files compile against the tarballs' `include/`,
+`artifacts.json` pins. `publish.yml` called it on main and recorded the AAR
+with `keys.py record-packages`, and `ci.yml` called it on pull requests with the
+device-test APK, until 2026-12-08 (see "mpv 0.42" below); neither calls it
+now. The `.so` files compile against the tarballs' `include/`,
 which carries mpv's and the patched FFmpeg's headers; no header is vendored.
 
 Locally it needs JDK 17+, `python3`, `zip`, `unzip` and an Android SDK
@@ -212,7 +213,14 @@ AGP 9 runs a library's unit tests against its debug build type only, hence
 `series.android` is the patch set of the Android player this fork was made
 from (`vo_mediacodec` with a GL subtitle plane, its own JNI, an asynchronous
 MediaCodec wrapper). It is not maintained on mpv 0.42: from `0105` on it no
-longer applies there, and the Pluet app never played through it.
+longer applies there, and the Pluet app never played through it. Since
+2026-12-08 the android group is out of `ci.yml` and `publish.yml`: its series
+(mpv, FFmpeg, libplacebo, libdovi) are neither applied nor tested there, its
+build (`android.yml`) is not run, and its committed `artifacts.json` section
+stays as it is. The patches, the driver under `platforms/android` and the
+Android-only harnesses stay in the tree for reference (this page and the
+README's test table name them); the harnesses that test `series.common`
+patches now run on the apple trees.
 
 The app's Android engine is built from `android/engine` in
 [Pluet-LLC/Pluet](https://github.com/Pluet-LLC/Pluet) (libmpv-android's JNI,

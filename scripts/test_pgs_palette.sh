@@ -2,7 +2,7 @@
 # Compile pgssubdec's palette cache -- find_palette, flush_cache and the
 # palette segment parser -- and drive an epoch boundary across it. Pass an
 # already patched FFmpeg tree for offline use, otherwise fetch the pinned
-# Android source.
+# Apple-group source.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,9 +14,9 @@ if [[ -z "$source_dir" ]]; then
     source_dir="$workdir/source"
     # The pin contract lives in scripts/patches.py: it resolves the
     # override-aware pin, clones the ref, proves HEAD is the pinned commit
-    # and applies the resolved ffmpeg/android series (series.common first,
+    # and applies the resolved ffmpeg/apple series (series.common first,
     # which is where the palette patch lives).
-    (cd "$root" && python3 scripts/patches.py fetch-pinned ffmpeg android "$source_dir")
+    (cd "$root" && python3 scripts/patches.py fetch-pinned ffmpeg apple "$source_dir")
 fi
 
 inc="$workdir/pgs_palette.inc"

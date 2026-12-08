@@ -7,7 +7,7 @@
 # or stall, and the unchanged wire behaviour without the new options (which
 # is also what patch 0023 relies on).
 # Pass an already patched FFmpeg tree for offline use, otherwise fetch the
-# pinned Android source.
+# pinned Apple-group source.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,7 +18,7 @@ trap 'rm -rf "$workdir"' EXIT
 if [[ -z "$source_dir" ]]; then
     source_dir="$workdir/source"
     # 0080 sits in series.common, so any group carries it.
-    (cd "$root" && python3 scripts/patches.py fetch-pinned ffmpeg android "$source_dir")
+    (cd "$root" && python3 scripts/patches.py fetch-pinned ffmpeg apple "$source_dir")
 fi
 source_dir="$(cd "$source_dir" && pwd)"
 

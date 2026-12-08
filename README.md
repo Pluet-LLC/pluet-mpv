@@ -193,7 +193,11 @@ Run any of them with `bash scripts/<script>`. A harness that tests patched code
 fetches the pinned source and applies the series with `patches.py
 fetch-pinned`; pass an already-patched source tree as the first argument to run
 offline (two trees, mpv then FFmpeg, where both are compiled). Each script's
-header says what it covers. "PR" is `ci.yml`, "main" is `publish.yml`.
+header says what it covers. "PR" is `ci.yml`, "main" is `publish.yml`. The
+android group's series (the Android player this fork was made from) is left
+out of both: it no longer applies on mpv 0.42, and the Pluet app's Android
+engine is built elsewhere ([docs/android.md](docs/android.md)). Its harnesses
+stay for reference and run only by hand.
 
 | Script | Guards | CI |
 | --- | --- | --- |
@@ -228,8 +232,8 @@ header says what it covers. "PR" is `ci.yml`, "main" is `publish.yml`.
 | `test_avf_timebase_servo.sh` | the timebase servo and rate decisions | main |
 | `test_audio_passthrough_fallback.sh` | the player's AO failure handling and PCM fallback (patch 0040), and its per-codec back-off until the route changes (0303) | PR |
 | `test_audio_reload_held_frame.sh` | an AO reload with a held frame still opens the next AO (patch 0034) | PR, main |
-| `test_audiotrack_timing.sh` | AudioTrack clock, writes, passthrough, recreate retry, stream silence, pause, the passthrough resume and the core's resume clock (patch 0144), and a track whose core has no audio waiting instead of writing nothing (0150) | PR, main |
-| `test_audiotrack_truehd.sh [media]` | raw TrueHD reassembly from IEC 61937 MAT bursts (needs host ffmpeg) | PR |
+| `test_audiotrack_timing.sh` | AudioTrack clock, writes, passthrough, recreate retry, stream silence, pause, the passthrough resume and the core's resume clock (patch 0144), and a track whose core has no audio waiting instead of writing nothing (0150) | manual (android series, out of CI) |
+| `test_audiotrack_truehd.sh [media]` | raw TrueHD reassembly from IEC 61937 MAT bursts (needs host ffmpeg) | manual (android series, out of CI) |
 | `test_speed_refeed.sh` | a speed or pitch change with more than 0.25 s of sound queued makes that sound again at the new speed (0353's refeed), and not with passthrough, while paused or starting, with little queued, or for other options (patch 0361) | PR |
 | `test_audio_gap.sh` | holes in decoded sound and timestamp jumps (patch 0341), and the end of the stream at a hardware decoder's fallback (0338) | PR |
 | `test_ass_pixel_ids.sh` | the ids mp_ass_packer gives libass bitmaps: one id means one unchanged bitmap of a list that stayed held (patch 0234) | PR, main |
@@ -251,38 +255,38 @@ header says what it covers. "PR" is `ci.yml`, "main" is `publish.yml`.
 | `test_hwdec_recovery.sh` | the hwdec mid-stream error recovery (0025) and `--hwdec-recover-keyframes`/`--hwdec-recover-max-frames`, defaults unchanged (patch 0306) | PR |
 | `test_exact_seek.sh` | the keyframe an exact seek starts at: in the cache (patch 0339), in TS, PS and MP4 files over a model of one (0340), and the pictures VideoToolbox isn't given after it (0343) | PR |
 | `test_hevc_hwaccel_tables.sh` | a frame started under a hwaccel is never decoded in software (FFmpeg 0302), and every `tab_mvf` reader is reviewed; structural | PR |
-| `test_lavc_busy_policy.sh` | decoders that wake the filter themselves are not spun | PR, main |
+| `test_lavc_busy_policy.sh` | decoders that wake the filter themselves are not spun | manual (android series, out of CI) |
 | `test_libass_series.sh` | the libass series: change detection, renderer handoff, shape cache, a frame's events however the track changed (event blocks), cache keys whatever their padding holds, layers a clip hides | main |
 | `test_libass_rounding.c` | ARMv7 VFP rounding; cross-compile and run on an ARMv7 device (header) | manual |
 | `test_libass_key_padding.c` | the cache key harness of `test_libass_series.sh` on the one ABI that pads those keys; cross-compile and run on an ARMv7 device (header) | manual |
-| `test_mediacodec_crop.sh` | MediaCodec output crop parsing | PR, main |
-| `test_mediacodec_dv_filter.sh` | the Dolby Vision access-unit filter (patch 0101) | main |
-| `test_mediacodec_eos.sh` | end of stream through the async decoder after a flush | PR, main |
-| `test_mediacodec_error.sh` | codec errors stay the decoder's answer across seeks | PR, main |
-| `test_mediacodec_flush.sh` | when a flush reaches the codec | PR, main |
-| `test_mediacodec_geometry.sh` | vo_mediacodec geometry (patch 0100) | main |
-| `test_mediacodec_input.sh` | an access unit too large for its input buffer is dropped whole | PR, main |
-| `test_mediacodec_letterbox.sh` | the OSD plane's letterbox fill | PR, main |
-| `test_mediacodec_osd.sh` | the shared subtitle render-ahead pipeline (patch 0031), and a delayed plane repeating an unchanged frame (0214) | main |
-| `test_mediacodec_paused.sh` | a paused decoder is not polled and never holds the decode thread | PR, main |
-| `test_mediacodec_rate.sh` | the `media3_rate` operating-rate option | PR, main |
-| `test_mediacodec_rebind.sh` | OSD surface retirement without rebuilding the decoder; a letterbox-fill change repaints (patch 0143) | PR, main |
-| `test_mediacodec_rendered.sh` | the rendered-frame feedback ring | PR, main |
-| `test_mediacodec_reorder.sh` | presentation-order recovery (patch 0026) | PR, main |
-| `test_mediacodec_shed.sh` | pre-decode frame shedding for H.264, HEVC, VP9 and AV1 | PR, main |
-| `test_mediacodec_timing.sh` | vo_mediacodec cadence, vsync snapping, release timing, present stats | PR, main |
-| `test_mediacodec_vsync.sh` | the Choreographer vsync sampler against Android 11's behaviour | PR, main |
+| `test_mediacodec_crop.sh` | MediaCodec output crop parsing | manual (android series, out of CI) |
+| `test_mediacodec_dv_filter.sh` | the Dolby Vision access-unit filter (patch 0101) | manual (android series, out of CI) |
+| `test_mediacodec_eos.sh` | end of stream through the async decoder after a flush | manual (android series, out of CI) |
+| `test_mediacodec_error.sh` | codec errors stay the decoder's answer across seeks | manual (android series, out of CI) |
+| `test_mediacodec_flush.sh` | when a flush reaches the codec | manual (android series, out of CI) |
+| `test_mediacodec_geometry.sh` | vo_mediacodec geometry (patch 0100) | manual (android series, out of CI) |
+| `test_mediacodec_input.sh` | an access unit too large for its input buffer is dropped whole | manual (android series, out of CI) |
+| `test_mediacodec_letterbox.sh` | the OSD plane's letterbox fill | manual (android series, out of CI) |
+| `test_mediacodec_osd.sh` | the shared subtitle render-ahead pipeline (patch 0031), and a delayed plane repeating an unchanged frame (0214) | manual (android series, out of CI) |
+| `test_mediacodec_paused.sh` | a paused decoder is not polled and never holds the decode thread | manual (android series, out of CI) |
+| `test_mediacodec_rate.sh` | the `media3_rate` operating-rate option | manual (android series, out of CI) |
+| `test_mediacodec_rebind.sh` | OSD surface retirement without rebuilding the decoder; a letterbox-fill change repaints (patch 0143) | manual (android series, out of CI) |
+| `test_mediacodec_rendered.sh` | the rendered-frame feedback ring | manual (android series, out of CI) |
+| `test_mediacodec_reorder.sh` | presentation-order recovery (patch 0026) | manual (android series, out of CI) |
+| `test_mediacodec_shed.sh` | pre-decode frame shedding for H.264, HEVC, VP9 and AV1 | manual (android series, out of CI) |
+| `test_mediacodec_timing.sh` | vo_mediacodec cadence, vsync snapping, release timing, present stats | manual (android series, out of CI) |
+| `test_mediacodec_vsync.sh` | the Choreographer vsync sampler against Android 11's behaviour | manual (android series, out of CI) |
 | `test_osd_sub_schedule_lock.sh` | the OSD's subtitle schedule query keeps osd->lock free while a dec_sub renders, and pins the dec_subs against a swap; a stress run (patch 0304) | PR |
 | `test_sub_ass_render_threads.sh` | `--sub-ass-render-threads` reaches `ass_set_threads()`, auto by default (patch 0305) | PR |
 | `test_pgs_palette.sh` | PGS palettes start transparent after an epoch boundary | PR, main |
-| `test_player_queue_frames.sh` | frame queueing and durations under vo_mediacodec | PR, main |
-| `test_player_release_held_frame.sh` | ending a file frees the decoder before the next opens (patch 0139) | PR, main |
+| `test_player_queue_frames.sh` | frame queueing and durations under vo_mediacodec | manual (android series, out of CI) |
+| `test_player_release_held_frame.sh` | ending a file frees the decoder before the next opens (patch 0139) | manual (android series, out of CI) |
 | `test_player_video_restart.sh` | restored video syncs to already-running audio (patch 0210) | PR |
 | `test_spdif_truehd_branch.sh` | TrueHD units keep their IEC 61937 carrier offsets across seamless-branch timing jumps (patch 0039) | PR, main |
 | `test_dovi_rpu_check.sh` | VideoToolbox hands libdovi only RPUs whose size, prefix, final byte and CRC32 it would accept; libdovi's own test RPUs pass, damaged ones do not (FFmpeg patch 0301; clones dovi_tool, needs network) | PR |
 | `test_vt_dovi_conversion_mode.sh` | VideoToolbox's Dolby Vision profile 7 mode: the HEVC decoder's `dv_conversion_mode` AVOption, else the environment, read once, looked up only for HEVC and never on a priv_data without an AVClass (FFmpeg patch 0300; builds a minimal host libavcodec, ~1 min) | PR |
 | `test_tcp_family_lookup.sh` | per-family hostname lookup and connection race (patch 0029) | PR, main |
-| `test_android_glue.sh` | the mpv-android JNI glue; see [docs/android.md](docs/android.md#tests) | PR, main |
+| `test_android_glue.sh` | the mpv-android JNI glue; see [docs/android.md](docs/android.md#tests) | manual (android series, out of CI) |
 
 ## Debug symbols
 

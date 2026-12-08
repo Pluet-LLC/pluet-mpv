@@ -6,7 +6,7 @@
 # each sample and mp_codec_info_from_av names their profile. A minimal host
 # configure of the FFmpeg tree builds just those two decoders (no asm, no
 # programs). Pass an already-patched mpv tree and an FFmpeg tree for offline
-# use; otherwise fetch the pinned Android sources in a temporary directory.
+# use; otherwise fetch the pinned Apple-group sources in a temporary directory.
 #
 # --regenerate rewrites test_demux_codec_profile_samples.h from fresh
 # one-frame x264 and x265 encodes muxed into Matroska and MP4 (needs a host
@@ -110,14 +110,14 @@ fi
 
 # The pin contract lives in scripts/patches.py: it resolves the
 # override-aware pin, clones the ref, proves HEAD is the pinned commit and
-# applies the resolved android series (0204 is in series.common).
+# applies the resolved apple series (0204 is in series.common).
 if [[ -z "$mpv_dir" ]]; then
     mpv_dir="$workdir/mpv"
-    (cd "$root" && python3 scripts/patches.py fetch-pinned mpv android "$mpv_dir")
+    (cd "$root" && python3 scripts/patches.py fetch-pinned mpv apple "$mpv_dir")
 fi
 if [[ -z "$ffmpeg_dir" ]]; then
     ffmpeg_dir="$workdir/ffmpeg"
-    (cd "$root" && python3 scripts/patches.py fetch-pinned ffmpeg android "$ffmpeg_dir")
+    (cd "$root" && python3 scripts/patches.py fetch-pinned ffmpeg apple "$ffmpeg_dir")
 fi
 ffmpeg_dir="$(cd "$ffmpeg_dir" && pwd)"
 
