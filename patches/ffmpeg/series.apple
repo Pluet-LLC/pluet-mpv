@@ -40,6 +40,10 @@
 # 0390; SecTrust's own matching of IP entries is checked by hand, see the
 # patch).
 0392-tls-openssl-apple-the-system-trust-check-takes-the-address-too.patch
+# A chain the system trust check refuses for a missing intermediate is
+# checked once more with the fetch allowed (off the main thread, not once the
+# open was broken off).
+0396-tls-openssl-apple-fetch-a-missing-intermediate.patch
 # Dolby Vision profile 10 (AV1): the RPU exported in HEVC's layout, and
 # attached to VideoToolbox frames as a Dolby Vision HEVC session's output
 # carries it (test test_dovi_rpu_layers.sh).

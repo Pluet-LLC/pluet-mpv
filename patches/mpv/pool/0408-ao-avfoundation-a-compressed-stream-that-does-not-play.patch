@@ -1,0 +1,287 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:00:00 +0000
+Subject: [PATCH] ao_avfoundation: a compressed stream that does not play opens
+ the output again
+
+A playhead that did not move got a new player item (0302, 0372), and when
+that did not move either, another, every 2 seconds for as long as the file
+was open: the picture stood, and nothing but verbose lines said why.
+
+Now three items are made. If the third does not play either, the output is
+opened again, still for the compressed stream: a new player, loader and
+session set-up, which is what a route that changed under the player needs.
+That is said as a warning ("the compressed stream does not play ... opening
+the output again, still for the compressed stream; the picture waits for the
+sound"). Outputs opened again in a row give the player twice as long each
+time to start (2, 4, 8, 16, then 32 seconds), so a receiver that needs time
+gets it and one that never answers is not asked 30 times a minute. A
+playhead that moves ends the count ("the compressed stream plays again").
+
+It never falls to PCM for this: only a player or an item that reports an
+error does (feed_avp(), as before), so a Dolby Atmos stream is not given up
+for a slow start. An output opened for another stream, or later than 10
+seconds after, starts anew.
+
+test_ao_avfoundation_stall.sh, test_ao_avfoundation_fallback.sh.
+---
+ audio/out/ao_avfoundation.m | 139 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 122 insertions(+), 17 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 5d41439..d1e6603 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -148,6 +148,56 @@ static enum avp_stall_action avp_stall_check(struct avp_stall *s, int64_t now,
+     s->last_move_ns = now; // the next window
+     return s->restarts++ ? AVP_STALL_FALLBACK : AVP_STALL_RESTART;
+ }
++
++// What follows a stall that a restart did not end, and an item made for that
++// which did not start. A new item was made for the stream every time, for as
++// long as the core had it playing: with a player that would not play at all
++// that was one every few seconds for good, on the same player, the picture
++// standing all the while with nothing but a warning per item. Now, with
++// AVP_RETRY_ITEMS items made in a row and the playhead never moved, the
++// whole output is opened again by the core, still for the compressed stream
++// (a new player, the session set up again), and the count of those goes to
++// the output opened (avp_retry_carry): its items are given longer to start
++// with every output opened in a row, twice as long each time up to
++// AVP_RETRY_DOUBLINGS times, so a route that is gone for long is asked ever
++// less often, and it never gives the stream up for PCM for want of a start
++// (only a player or an item that fails does that: feed_avp()). A playhead
++// that moves ends all of it.
++#define AVP_RETRY_ITEMS 3
++#define AVP_RETRY_DOUBLINGS 4
++
++struct avp_retry {
++    int items;      // made in a row by this output with the playhead standing
++    int reopens;    // outputs opened in a row for that
++};
++
++enum avp_retry_action {
++    AVP_RETRY_ITEM,
++    AVP_RETRY_REOPEN,
++};
++
++static enum avp_retry_action avp_retry_next(struct avp_retry *r)
++{
++    if (r->items >= AVP_RETRY_ITEMS)
++        return AVP_RETRY_REOPEN;
++    r->items++;
++    return AVP_RETRY_ITEM;
++}
++
++// The playhead moved. Returns whether anything was being retried.
++static bool avp_retry_moved(struct avp_retry *r)
++{
++    bool was = r->items || r->reopens;
++    r->items = r->reopens = 0;
++    return was;
++}
++
++// How long an item is given at each step of its start.
++static int64_t avp_retry_grace_ns(const struct avp_retry *r, int64_t base_ns)
++{
++    int n = r->reopens < AVP_RETRY_DOUBLINGS ? r->reopens : AVP_RETRY_DOUBLINGS;
++    return base_ns << n;
++}
+ // --- end avp stall watchdog
+ 
+ #if TARGET_OS_IPHONE
+@@ -289,6 +339,8 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     int avp_heartbeat;           // verbose position log divider
+     int64_t avp_lead_ns;         // steady-state ES feed lead (from option)
+     struct avp_stall avp_stall;  // mid-stream watchdog; p->queue only
++    struct avp_retry avp_retry;  // items and outputs made for a stream that
++                                 // does not play; p->queue only
+     bool avp_rebuilt;            // the item was made by avp_rebuild_item()
+     int avp_rebuilds;            // how many of them since the core's start
+     bool avp_interrupted;        // an audio session interruption is ongoing
+@@ -379,8 +431,13 @@ - (void)handleRouteChange:(NSNotification *)notification;
+ #define AVP_START_LEAD_NS(p) (2 * (p)->avp_lead_ns)
+ // Minimum priming before the transport is started.
+ #define AVP_START_MIN_NS    MP_TIME_S_TO_NS(1)
+-// Deadline for the playhead to move once the rate is applied.
++// Deadline for the playhead to move once the rate is applied; longer for an
++// output opened again for a stream that would not play (avp_retry).
+ #define AVP_START_GRACE_NS  MP_TIME_S_TO_NS(2)
++#define AVP_GRACE_NS(p)     avp_retry_grace_ns(&(p)->avp_retry, AVP_START_GRACE_NS)
++// How long after an output was opened again for such a stream an output that
++// opens takes its count over.
++#define AVP_RETRY_CARRY_NS  MP_TIME_S_TO_NS(10)
+ // Stream that must be buffered ahead of the playhead for the stall watchdog
+ // to expect it to move: less, and the source is starving it, not AVPlayer.
+ #define AVP_STALL_MIN_AHEAD_NS MP_TIME_S_TO_NS(1)
+@@ -929,7 +986,7 @@ static bool avp_schedule_start(struct ao *ao, int64_t now)
+     if (p->opt_compressed_start == AVP_START_PLAYER || p->avp_start_plain)
+         return false;
+     if (!p->avp_start_deadline)
+-        p->avp_start_deadline = now + AVP_START_GRACE_NS;
++        p->avp_start_deadline = now + AVP_GRACE_NS(p);
+     int64_t at = now + AVP_SCHEDULE_NS;
+     int64_t item = p->opt_compressed_start == AVP_START_JOIN ? at - p->avp_clock0 : 0;
+     if (p->avp_eof && item >= p->es_pts) {
+@@ -955,7 +1012,7 @@ static bool avp_schedule_start(struct ao *ao, int64_t now)
+     p->avp_sched_at = at;
+     p->avp_sched_item = item;
+     p->avp_rate_applied = true;
+-    p->avp_start_deadline = now + AVP_START_GRACE_NS;
++    p->avp_start_deadline = now + AVP_GRACE_NS(p);
+     return true;
+ }
+ 
+@@ -989,7 +1046,7 @@ static void avp_update_transport(struct ao *ao)
+         bool primed = p->es_pts >= AVP_START_MIN_NS || p->avp_eof;
+         if (!primed) {
+             // the startup clock starts once the stream is primed
+-            p->avp_start_deadline = now + AVP_START_GRACE_NS;
++            p->avp_start_deadline = now + AVP_GRACE_NS(p);
+             return;
+         }
+         if (avp_schedule_start(ao, now))
+@@ -1000,7 +1057,7 @@ static void avp_update_transport(struct ao *ao)
+         // workaround below breaks any residual park.
+         [p->player setRate:1];
+         p->avp_rate_applied = true;
+-        p->avp_start_deadline = now + AVP_START_GRACE_NS;
++        p->avp_start_deadline = now + AVP_GRACE_NS(p);
+         return;
+     }
+     if (p->avp_fast && now >= p->avp_sched_at + AVP_SCHEDULE_NS) {
+@@ -1012,6 +1069,8 @@ static void avp_update_transport(struct ao *ao)
+         return;
+     if (avp_current_time_ns(ao) > 0) {
+         p->avp_start_deadline = -1; // playing; nothing left to supervise
++        if (avp_retry_moved(&p->avp_retry))
++            MP_WARN(ao, "the compressed stream plays again\n");
+         return;
+     }
+     // A source that cannot outpace realtime (a realtime-pinned or
+@@ -1024,7 +1083,7 @@ static void avp_update_transport(struct ao *ao)
+     // resumes its work.
+     if (p->es_pts > p->avp_primed_pts && p->es_pts < AVP_START_LEAD_NS(p)) {
+         p->avp_primed_pts = p->es_pts;
+-        p->avp_start_deadline = now + AVP_START_GRACE_NS;
++        p->avp_start_deadline = now + AVP_GRACE_NS(p);
+         return;
+     }
+     if (now < p->avp_start_deadline)
+@@ -1033,7 +1092,7 @@ static void avp_update_transport(struct ao *ao)
+         MP_WARN(ao, "playback did not engage; seeking to the stream start\n");
+         avp_report_unasked_loader(ao, MSGL_WARN);
+         p->avp_start_seeked = true;
+-        p->avp_start_deadline = now + AVP_START_GRACE_NS;
++        p->avp_start_deadline = now + AVP_GRACE_NS(p);
+         [p->item seekToTime:kCMTimeZero completionHandler:nil];
+         [p->player setRate:1];
+         return;
+@@ -1043,10 +1102,11 @@ static void avp_update_transport(struct ao *ao)
+         // for as long as the core has it playing, and never given up for PCM.
+         // (An interruption that has not ended only moves the deadline.)
+         if (p->avp_interrupted) {
+-            p->avp_start_deadline = now + AVP_START_GRACE_NS;
++            p->avp_start_deadline = now + AVP_GRACE_NS(p);
+             return;
+         }
+-        MP_WARN(ao, "the new item did not start; making another\n");
++        MP_WARN(ao, "the new item did not start in %.0f s; the picture waits "
++                "for the sound\n", 2 * AVP_GRACE_NS(p) / 1e9);
+         avp_report_unasked_loader(ao, MSGL_WARN);
+         avp_recover(ao);
+         return;
+@@ -1264,7 +1324,9 @@ static void avp_create_item(struct ao *ao)
+     p->pulled_samples = 0;
+     p->es_dropped_ns = 0;
+     p->avp_eof = false;
+-    p->avp_rebuilt = false;
++    // (An output opened again for a stream that would not play goes on as
++    // the one before it did: no PCM for want of a start.)
++    p->avp_rebuilt = p->avp_retry.reopens > 0;
+     p->avp_rebuilds = 0;
+ }
+ 
+@@ -1337,8 +1399,35 @@ static bool avp_rebuild_item(struct ao *ao)
+     return true;
+ }
+ 
+-// avp_rebuild_item(), or the whole output opened again by the core (still
+-// passthrough) where the window cannot give the stream from the playhead on.
++// The count of outputs opened again in a row for a stream that does not play
++// (avp_retry), from the output that asks for the next to that one's init():
++// which player's (ao->global), and when it was asked for.
++static pthread_mutex_t avp_retry_carry_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct {
++    void *owner;
++    int reopens;
++    int64_t at_ns;
++} avp_retry_carry;
++
++// For init(): the count an output opened now goes on from.
++static int avp_retry_take(void *owner, int64_t now)
++{
++    int reopens = 0;
++    pthread_mutex_lock(&avp_retry_carry_lock);
++    if (avp_retry_carry.reopens && avp_retry_carry.owner == owner) {
++        if (now - avp_retry_carry.at_ns < AVP_RETRY_CARRY_NS)
++            reopens = avp_retry_carry.reopens;
++        avp_retry_carry.reopens = 0;
++    }
++    pthread_mutex_unlock(&avp_retry_carry_lock);
++    return reopens;
++}
++
++// A new item for the stream from where the playhead stands
++// (avp_rebuild_item()); or the whole output opened again by the core, still
++// for the compressed stream, where the window cannot give the stream from
++// there on, and after AVP_RETRY_ITEMS items in a row that did not move the
++// playhead (avp_retry).
+ static void avp_recover(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+@@ -1346,10 +1435,20 @@ static void avp_recover(struct ao *ao)
+ #if TARGET_OS_IPHONE
+     avp_activate_session(ao, "new item");
+ #endif
+-    if (avp_rebuild_item(ao))
+-        return;
+-    MP_WARN(ao, "the stream from the playhead on is no longer held; "
+-            "opening the output again\n");
++    if (avp_retry_next(&p->avp_retry) == AVP_RETRY_ITEM) {
++        if (avp_rebuild_item(ao))
++            return;
++        MP_WARN(ao, "the stream from the playhead on is no longer held\n");
++    }
++    pthread_mutex_lock(&avp_retry_carry_lock);
++    avp_retry_carry.owner = ao->global;
++    avp_retry_carry.reopens = p->avp_retry.reopens + 1;
++    avp_retry_carry.at_ns = mp_time_ns();
++    pthread_mutex_unlock(&avp_retry_carry_lock);
++    MP_WARN(ao, "the compressed stream does not play (%d new items made, the "
++            "output opened %d times before): opening the output again, still "
++            "for the compressed stream; the picture waits for the sound\n",
++            p->avp_retry.items, p->avp_retry.reopens);
+     p->spdif_reload_requested = true;
+     [p->player setRate:0];
+     avp_timer_idle(p);
+@@ -2116,7 +2215,7 @@ static bool set_pause(struct ao *ao, bool paused)
+                     p->avp_clock0 = 0;
+                     avp_resume(ao);
+                     if (p->avp_start_deadline >= 0)
+-                        p->avp_start_deadline = mp_time_ns() + AVP_START_GRACE_NS;
++                        p->avp_start_deadline = mp_time_ns() + AVP_GRACE_NS(p);
+                 }
+                 avp_timer_arm(p);
+                 feed_avp(ao);
+@@ -2667,6 +2766,12 @@ static int init(struct ao *ao)
+         p->avp_lead_ns = (int64_t)(p->opt_compressed_lead * 1e9);
+         p->avp_stall.timeout_ns = (int64_t)(p->opt_compressed_stall_timeout * 1e9);
+         avp_stall_reset(&p->avp_stall);
++        p->avp_retry = (struct avp_retry){.reopens = avp_retry_take(ao->global, mp_time_ns())};
++        if (p->avp_retry.reopens) {
++            MP_WARN(ao, "opened again for a compressed stream that did not play "
++                    "(%d in a row): its items are given %.0f s to start\n",
++                    p->avp_retry.reopens, 2 * AVP_GRACE_NS(p) / 1e9);
++        }
+ #if TARGET_OS_IPHONE
+         p->session_observer = [[AVPSessionObserver alloc] init];
+         p->session_observer->ao = ao;

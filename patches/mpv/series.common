@@ -152,3 +152,7 @@
 # failed for good ends the file as failed (end-file, reason error) instead of
 # as over, or never (test_stream_failed.sh, test_player_stream_failed.sh).
 0383-stream-player-a-network-stream-that-gave-up.patch
+# A seek back to where the stream stands ends 0383's failed seek: a seek the
+# demuxer can do without (Matroska's Cues) does not end the file
+# (test_stream_failed.sh, test_demux_mkv_defer_tags.sh).
+0410-stream-a-seek-back-ends-a-failed-seek.patch

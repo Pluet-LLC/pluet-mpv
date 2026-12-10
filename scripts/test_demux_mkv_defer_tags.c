@@ -165,6 +165,9 @@ static int num_reads, num_seeks, metadata_changes;
 static int failing_seeks;
 
 static int64_t stream_get_size(stream_t *s) { return FILE_SIZE; }
+// (read_deferred_element() goes back to where the stream was after a seek
+// that failed, mpv 0410.)
+static int64_t stream_tell(stream_t *s) { return s->pos; }
 
 static bool stream_seek(stream_t *s, int64_t pos)
 {

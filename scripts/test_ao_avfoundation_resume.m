@@ -89,6 +89,8 @@ static struct { int lev; char text[200]; } lines[256];
 static int line_count;
 static pthread_mutex_t lines_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// (0412: the notes on the sink are made, as with a verbose log.)
+int mp_msg_level(struct mp_log *log) { return MSGL_V; }
 void mp_msg(struct mp_log *log, int lev, const char *format, ...)
 {
     if (lev > MSGL_WARN)
@@ -233,6 +235,14 @@ int main(void)
         int64_t ahead = p->opt_start_ahead * 1e9;
         CHECK(ahead == MS(100), "the clock starts 0.1 s ahead by default");
 
+        // (The first start of a process can take longer than the clock is
+        // started ahead, on a machine that has played nothing yet: the
+        // checks below read the sink inside that time.)
+        audio_out_avfoundation.start(ao);
+        sleep_ms(300);
+        audio_out_avfoundation.reset(ao);
+        reads = anchors = 0;
+
         // A start: the clock is started for a time ahead and stands until
         // then; the first sound is stamped at the time it stands at, and the
         // core is told it ends that far ahead plus its length.
@@ -302,6 +312,16 @@ int main(void)
         s = look(ao);
         CHECK(!s.p.pcm_running && !s.p.pcm_sched_at && s.time == paused.time && s.clock == s.time,
               "a pause before the clock started leaves it where it stood");
+        // The start it was set for comes and goes: the pause took it back,
+        // and the clock does not start by itself (nothing is played).
+        sleep_ms(250);
+        struct seen later = look(ao);
+        CHECK(later.rate == 0 && later.time == paused.time && !later.p.pcm_running,
+              "the time the start was set for passes and the clock stands (rate %.1f, moved %.1f ms)",
+              later.rate, (later.time - paused.time) / 1e6);
+        CHECK(later.count == s.count && later.first == s.first,
+              "and what the renderer holds is all still to be played (%d of %d buffers)",
+              later.count, s.count);
 
         // An underrun, then a pause and a resume: the core does not resume
         // the driver, it starts it, with no stop before. What the renderer

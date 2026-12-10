@@ -121,6 +121,29 @@ int main(void)
     avp_stall_check(&s, t0, S(10), true, false);
     CHECK(avp_stall_check(&s, t0 + S(1000), S(10), true, false) == AVP_STALL_NONE, "off");
 
+    // What follows a stall that did not end (0408): three new items in a
+    // row, then the output opened again; an output opened for that gives its
+    // items twice as long each time, up to 32 s; a playhead that moves ends it.
+    struct avp_retry r = {0};
+    CHECK(avp_retry_grace_ns(&r, S(2)) == S(2), "the usual time to start");
+    CHECK(avp_retry_next(&r) == AVP_RETRY_ITEM && avp_retry_next(&r) == AVP_RETRY_ITEM &&
+          avp_retry_next(&r) == AVP_RETRY_ITEM && r.items == 3, "three new items");
+    CHECK(avp_retry_next(&r) == AVP_RETRY_REOPEN && avp_retry_next(&r) == AVP_RETRY_REOPEN &&
+          r.items == 3, "then the output is opened again, and no item made");
+    CHECK(avp_retry_moved(&r) && r.items == 0 && !avp_retry_moved(&r), "a move ends it");
+    CHECK(avp_retry_next(&r) == AVP_RETRY_ITEM && r.items == 1, "and a later stall starts over");
+    int64_t prev = 0;
+    bool grows = true;
+    for (int n = 0; n < 40; n++) {
+        r = (struct avp_retry){ .reopens = n };
+        int64_t g = avp_retry_grace_ns(&r, S(2));
+        grows &= g >= prev && g <= S(32) && (n > 4 || g == S(2) << n);
+        prev = g;
+    }
+    CHECK(grows && prev == S(32), "outputs opened in a row wait twice as long each, up to 32 s");
+    r = (struct avp_retry){ .reopens = 7 };
+    CHECK(avp_retry_moved(&r) && avp_retry_grace_ns(&r, S(2)) == S(2), "a move ends that too");
+
     printf(failures ? "%d FAILED\n" : "avp stall watchdog: all checks passed\n", failures);
     return failures ? 1 : 0;
 }

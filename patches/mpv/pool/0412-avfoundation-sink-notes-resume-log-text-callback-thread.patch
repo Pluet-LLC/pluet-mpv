@@ -1,0 +1,135 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:40:00 +0000
+Subject: [PATCH] avfoundation: sink notes only when read; the text callback's
+ thread
+
+sink_note() read the audio session's route and the player's or renderer's
+state for a verbose line at every start, pause and resume, also when nobody
+reads verbose lines. It returns first now when they are not.
+
+After a resume of a compressed stream the verbose log says how long the
+player took to go on ("sound resumed: the playhead went on N ms after the
+resume"): what the picture is ahead by after a resume unless
+--ao-avfoundation-compressed-resume-ahead is set.
+
+The comment and the manual say which thread --sub-picture-text-callback is
+called on (the one that draws the subtitles: the video output's, or the one
+drawing ahead of it; never the application's main thread), and that the
+time it takes is taken from drawing a frame.
+---
+ DOCS/man/options.rst        |  8 ++++++--
+ audio/out/ao_avfoundation.m | 26 ++++++++++++++++++++++++++
+ sub/sd_lavc.c               |  9 +++++++--
+ 3 files changed, 39 insertions(+), 4 deletions(-)
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index 18eb561..a8a780b 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -3115,8 +3115,12 @@ Subtitles
+     subtitle, with every option a text subtitle file takes. A picture without
+     text is drawn as the picture, and one drawn as a picture stays one until
+     it ends. The function's signature is ``sub_picture_text_fn`` in
+-    ``sub/sd_lavc.c``. It is called on the thread that draws subtitles, with
+-    no player lock held, and must not wait for the player. Once either option
++    ``sub/sd_lavc.c``. It is called on the thread that draws the subtitles
++    (the video output's drawing thread, or the one that draws them ahead of
++    it), never on the application's main thread or the player's own, with no
++    player lock held. The time it takes is taken from drawing a frame: it
++    should copy the picture and return, give the text later with the command,
++    and must not wait for the player or call into it. Once either option
+     is changed, the old function and context are not called again. Default: 0
+     (pictures stay pictures).
+ 
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 79f874d..a4cf7c4 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -369,6 +369,10 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     // it was.
+     int64_t avp_resume_check;
+     int64_t avp_resume_item;
++    // For the log: the mp_time_ns() of the last resume (0 once the playhead
++    // was seen to move after it) and where the playhead stood.
++    int64_t avp_resumed_at;
++    int64_t avp_resumed_pos;
+     bool avp_eof;
+     bool avp_ended;              // the player was told of the end
+     // After EOF: where the playhead last moved to, and when (mp_time_ns()).
+@@ -1260,6 +1264,20 @@ static void feed_avp(struct ao *ao)
+     avp_apply_volume(ao);
+ #endif
+     sink_notes_due(ao);
++    // How long the player took to go on after a resume: the picture's clock
++    // (vo_avfoundation's host clock) starts by what the core was told of
++    // that, which is only known ahead for a resume set for a time
++    // (--ao-avfoundation-compressed-resume-ahead).
++    if (p->avp_resumed_at) {
++        int64_t moved = avp_current_time_ns(ao) - p->avp_resumed_pos;
++        if (moved > 0) {
++            MP_VERBOSE(ao, "sound resumed: the playhead went on %lld ms after the "
++                       "resume%s\n",
++                       (long long)((mp_time_ns() - p->avp_resumed_at - moved) / 1000000),
++                       p->avp_sched_at || p->avp_resume_check ? " (set for a time)" : "");
++            p->avp_resumed_at = 0;
++        }
++    }
+ 
+     // surface player/item state transitions while diagnosing startup
+     int item_status = (int)[p->item status];
+@@ -1345,6 +1363,7 @@ static void avp_new_item(struct ao *ao)
+     p->avp_start_plain = false;
+     p->avp_sched_at = 0;
+     p->avp_resume_check = 0;
++    p->avp_resumed_at = 0;
+     p->avp_clock0 = 0;
+     p->avp_fast = p->opt_compressed_start != AVP_START_PLAYER;
+     p->avp_primed_pts = 0;
+@@ -1705,6 +1724,10 @@ static void sink_note(struct ao *ao, const char *what)
+ {
+     struct priv *p = ao->priv;
+     char route[96] = "";
++    // (Nothing is asked of the session, the player or the renderer for a
++    // line nobody reads.)
++    if (!mp_msg_test(ao->log, MSGL_V))
++        return;
+ #if TARGET_OS_IPHONE
+     AVAudioSession *session = AVAudioSession.sharedInstance;
+     snprintf(route, sizeof(route), ", route %ldch of %ld at %.0f Hz, %.0f ms out",
+@@ -2254,6 +2277,7 @@ static bool set_pause(struct ao *ao, bool paused)
+                 avp_timer_idle(p);
+                 [p->player setRate:0];
+                 p->avp_resume_check = 0;
++                p->avp_resumed_at = 0;
+             } else {
+                 // A resume ends an interruption the session never reported
+                 // the end of.
+@@ -2261,6 +2285,8 @@ static bool set_pause(struct ao *ao, bool paused)
+                 if (p->avp_rate_applied) {
+                     p->avp_sched_at = 0;
+                     p->avp_clock0 = 0;
++                    p->avp_resumed_pos = avp_current_time_ns(ao);
++                    p->avp_resumed_at = mp_time_ns();
+                     avp_resume(ao);
+                     if (p->avp_start_deadline >= 0)
+                         p->avp_start_deadline = mp_time_ns() + AVP_GRACE_NS(p);
+diff --git a/sub/sd_lavc.c b/sub/sd_lavc.c
+index 3317c09..dbe9b30 100644
+--- a/sub/sd_lavc.c
++++ b/sub/sd_lavc.c
+@@ -59,8 +59,13 @@
+ // screen for a picture in the canvas's top half). A picture without text is
+ // drawn as the picture, and one drawn as a picture once stays one until it
+ // ends: a line never changes its look while it is on screen. The function is
+-// called from get_bitmaps (read_pictures), on the thread that draws, with
+-// dec_sub's lock released; it must not wait for the player.
++// called from get_bitmaps (read_pictures), which is on the thread that draws
++// the subtitles: the video output's own thread, or the one that draws them
++// ahead of it (osd_ahead), never the playloop, and never the application's
++// main thread. dec_sub's lock is released around it. The time it takes is
++// taken from drawing a frame, so it copies the picture and returns (the text
++// can follow with the command); it must not wait for the player, and it must
++// not call into the player from there.
+ typedef int (*sub_picture_text_fn)(void *ctx, double pts, uint64_t hash,
+                                    const char *lang, const char *codec,
+                                    int canvas_w, int canvas_h,

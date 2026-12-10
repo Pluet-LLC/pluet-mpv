@@ -5,7 +5,9 @@
 // and of the clock anchor it keeps while the playhead is parked
 // (patches/mpv/pool/0042-avfoundation-anchor-the-passthrough-clock-to-the-playhead.patch),
 // and of the mid-stream stall watchdog
-// (patches/mpv/pool/0302-avfoundation-supervise-the-passthrough-sink-mid-stream.patch).
+// (patches/mpv/pool/0302-avfoundation-supervise-the-passthrough-sink-mid-stream.patch),
+// and of what follows a stream that will not play again (0408: three new
+// items, then the output opened again, still compressed, with longer waits).
 // It drives the driver the way mpv does, against a real AVPlayer, in a process
 // whose main thread never services the main dispatch queue. AVPlayer attaches
 // an item there, so it never asks the resource loader for the stream and the
@@ -69,6 +71,8 @@ static struct { int lev; char text[200]; } lines[1024];
 static int line_count;
 static pthread_mutex_t lines_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// (0412: the notes on the sink are made, as with a verbose log.)
+int mp_msg_level(struct mp_log *log) { return MSGL_V; }
 void mp_msg(struct mp_log *log, int lev, const char *format, ...)
 {
     if (lev > MSGL_INFO)
@@ -219,6 +223,24 @@ static struct priv prime(struct ao *ao)
     for (int n = 0; n < 20 && s.es_pts < AVP_START_LEAD_NS(&s); n++)
         s = tick(ao);
     return s;
+}
+
+// An item that was made for a stream that played (or by an output opened
+// again for one) and does not start: its rate is set, its first deadline
+// seeks to the start, its second gives it up (avp_recover()). Returns whether
+// it went that way.
+static bool retry_step(struct ao *ao, int64_t *t, int64_t grace)
+{
+    int warned = logged(MSGL_WARN, "the new item did not start");
+    set_clock(*t);
+    struct priv s = tick(ao);
+    bool ok = s.avp_rate_applied && s.avp_rebuilt && s.avp_start_deadline == *t + grace;
+    set_clock(*t += grace);
+    s = tick(ao);
+    ok &= s.avp_start_seeked && s.avp_start_deadline == *t + grace;
+    set_clock(*t += grace);
+    tick(ao);
+    return ok && logged(MSGL_WARN, "the new item did not start") == warned + 1;
 }
 
 static void *run(void *unused)
@@ -447,8 +469,68 @@ static void *run(void *unused)
             set_clock(t3 + 20 * GRACE);
             s = on_queue(stall, false);
             CHECK(s.avp_rebuilds == 2 && fallbacks == 2, "nothing while paused");
+
+            // 0408: it goes on not starting. A third item is made, and then
+            // no fourth: the core is asked to open the output again, still
+            // for the compressed stream (a reload, not the PCM fallback).
+            int64_t t4 = t3 + 20 * GRACE;
+            audio_out_avfoundation.set_pause(stall, false);     // feeds once
+            CHECK(retry_step(stall, &t4, GRACE) && (s = on_queue(stall, false)).avp_rebuilds == 3 &&
+                  s.avp_retry.items == 3 && reloads == 0 && fallbacks == 2,
+                  "a third item is made for a stream that does not start (%d)", s.avp_rebuilds);
+            int reopened = logged(MSGL_WARN, "opening the output again, still for the compressed stream");
+            CHECK(retry_step(stall, &t4, GRACE), "the third does not start either");
+            s = on_queue(stall, false);
+            CHECK(reloads == 1 && fallbacks == 2 && s.spdif_reload_requested && s.avp_rebuilds == 3,
+                  "after three items the output is opened again, not a fourth made, and no PCM "
+                  "(%d reloads, %d fallbacks)", reloads, fallbacks);
+            CHECK(logged(MSGL_WARN, "opening the output again, still for the compressed stream") ==
+                      reopened + 1 && logged(MSGL_WARN, "the picture waits for the sound") >= 2,
+                  "and the log says so, and that the picture waits");
             audio_out_avfoundation.uninit(stall);
             free_ao(stall);
+
+            // The output the core opens for it goes on from there: its items
+            // are given twice as long, a start that does not come makes a
+            // new item (no PCM for want of a start), and after three the
+            // output is opened once more.
+            set_clock(t4 += MP_TIME_S_TO_NS(1));
+            struct ao *second = open_ao(AF_FORMAT_S_EAC3);
+            CHECK(second, "the output opens again for the compressed stream");
+            if (second) {
+                q = second->priv;
+                CHECK(q->avp_retry.reopens == 1 && AVP_GRACE_NS(q) == 2 * GRACE,
+                      "it knows it was opened for a stream that did not play (%d)", q->avp_retry.reopens);
+                audio_out_avfoundation.start(second);
+                s = prime(second);
+                CHECK(s.avp_rebuilt && s.avp_start_deadline == t4 + 2 * GRACE,
+                      "its first item is given twice as long to start");
+                bool made = true;
+                for (int n = 1; n <= 3; n++) {
+                    made &= retry_step(second, &t4, 2 * GRACE);
+                    s = on_queue(second, false);
+                    made &= s.avp_rebuilds == n && !s.spdif_reload_requested;
+                }
+                CHECK(made && fallbacks == 2 && reloads == 1,
+                      "it makes its three items, and never falls back to PCM (%d fallbacks)", fallbacks);
+                CHECK(retry_step(second, &t4, 2 * GRACE) && reloads == 2 && fallbacks == 2,
+                      "and is opened again in its turn (%d reloads)", reloads);
+                audio_out_avfoundation.uninit(second);
+                free_ao(second);
+            }
+            set_clock(t4 += MP_TIME_S_TO_NS(1));
+            struct ao *third = open_ao(AF_FORMAT_S_EAC3);
+            if (third) {
+                q = third->priv;
+                CHECK(q->avp_retry.reopens == 2 && AVP_GRACE_NS(q) == 4 * GRACE,
+                      "the next is given twice as long again (%d)", q->avp_retry.reopens);
+                // A playhead that moves ends it (here: as the driver takes it).
+                dispatch_sync(q->queue, ^{ avp_retry_moved(&q->avp_retry); });
+                CHECK(AVP_GRACE_NS(q) == GRACE, "a stream that plays again is watched as before");
+                audio_out_avfoundation.uninit(third);
+                free_ao(third);
+            }
+            t2 = t4;
         }
 
         // With the watchdog off, a stalled player is left alone, as before.
@@ -469,6 +551,32 @@ static void *run(void *unused)
                   "--ao-avfoundation-compressed-stall-timeout=0 disables it");
             audio_out_avfoundation.uninit(off);
             free_ao(off);
+        }
+        int64_t tl = t2 + 30 * GRACE + MP_TIME_S_TO_NS(600);
+        int fallbacks_then = fallbacks, reloads_then = reloads;
+        // An output opened long after (another file) is none of it: its
+        // stream is new, and one that never starts is still played as PCM.
+        pthread_mutex_lock(&avp_retry_carry_lock);
+        avp_retry_carry.reopens = 5;
+        avp_retry_carry.at_ns = tl;
+        avp_retry_carry.owner = NULL;
+        pthread_mutex_unlock(&avp_retry_carry_lock);
+        set_clock(tl += AVP_RETRY_CARRY_NS);
+        struct ao *later = open_ao(AF_FORMAT_S_EAC3);
+        if (later) {
+            struct priv *q = later->priv;
+            CHECK(q->avp_retry.reopens == 0, "an output opened later starts anew");
+            audio_out_avfoundation.start(later);
+            struct priv s = prime(later);
+            CHECK(!s.avp_rebuilt, "(its item is a first one)");
+            set_clock(tl += GRACE);
+            tick(later);
+            set_clock(tl += GRACE);
+            tick(later);
+            CHECK(fallbacks == fallbacks_then + 1 && reloads == reloads_then,
+                  "a stream that never started is still given up for PCM");
+            audio_out_avfoundation.uninit(later);
+            free_ao(later);
         }
         CHECK(logged(MSGL_FATAL, NULL) == 0, "no output was refused");
     }

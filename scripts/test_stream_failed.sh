@@ -7,7 +7,9 @@
 # the data instead of what is at the old place until a seek works, that a
 # read that gives nothing short of the size marks it too and a later read
 # clears it, and that the end of the data, a cancelled request and a stream
-# that is not a network one are as before. Pass an already-patched mpv tree
+# that is not a network one are as before. And that a seek back to where the
+# stream stands after one that failed (0410: the caller can do without the
+# place it asked for) ends the failure, and reading goes on. Pass an already-patched mpv tree
 # for offline use; otherwise fetch and patch the pinned source.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,7 +22,8 @@ if [[ -z "$source_dir" ]]; then
     (cd "$root" && python3 scripts/patches.py fetch-pinned mpv linux "$source_dir")
 fi
 : > "$workdir/stream_failed.inc"
-for f in stream_gave_up:bool stream_read_unbuffered:int stream_seek_unbuffered:bool; do
+for f in stream_gave_up:bool stream_seek_stands:void stream_read_unbuffered:int stream_seek_unbuffered:bool \
+    stream_seek:bool; do
     python3 "$root/scripts/extract.py" symbol "$source_dir/stream/stream.c" "$workdir/stream_failed.inc" \
         --append --fn "${f%%:*}" --return "${f##*:}"
 done

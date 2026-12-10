@@ -12,6 +12,8 @@
 #define AVP_ES_HISTORY_BYTES 4096
 #define AVP_SCHEDULE_NS 50000000LL
 #define AVP_START_GRACE_NS 2000000000LL
+// (0408: the wait is longer for an output opened again; not here.)
+#define AVP_GRACE_NS(p) AVP_START_GRACE_NS
 #define AVP_START_MIN_NS 1000000000LL
 enum { AVP_START_PLAYER, AVP_START_CLOCK, AVP_START_JOIN };
 

@@ -89,12 +89,16 @@ void ca_fill_asbd(struct ao *ao, AudioStreamBasicDescription *asbd)
 void ca_get_device_list(struct ao *ao, struct ao_device_list *list) { abort(); }
 CFStringRef cfstr_from_cstr(const char *str) { abort(); }
 char *cfstr_get_cstr(const CFStringRef cfstr) { return strdup("notification"); }
-static _Atomic int handovers;
+static _Atomic int handovers, stuck_ends;
+// (0412: the notes on the sink are made, as with a verbose log.)
+int mp_msg_level(struct mp_log *log) { return MSGL_V; }
 void mp_msg(struct mp_log *log, int lev, const char *format, ...)
 {
     // (Either line of pcm_restart(): the clock had started, or had not.)
     if (strstr(format, "queued buffers handed over"))
         handovers++;
+    if (lev == MSGL_WARN && strstr(format, "taken as played"))
+        stuck_ends++;
 }
 
 static int failures;
@@ -498,6 +502,55 @@ static void test_end(void)
     audio_out_avfoundation.reset(ao);
     sleep_ms((int)((tail.end - tail.clock) / 1000000) + 300);
     CHECK(finishes == finishes_then, "a stop before the end tells none");
+    CHECK(stuck_ends == 0, "no end so far was one of a clock that stood");
+
+    // The clock stops under the driver after EOF (the system stopped the
+    // synchronizer; the driver still has it started): the end is told once
+    // it has stood for PCM_END_STUCK_NS, not never, and with a warning.
+    finishes_then = finishes;
+    tail = play_to_eof(ao);
+    struct priv *p = ao->priv;
+    __block int64_t stood_at = 0;
+    dispatch_sync(p->queue, ^{
+        [p->synchronizer setRate:0];
+        stood_at = mp_time_ns();
+    });
+    s = look(ao);
+    CHECK(s.p.pcm_running && s.rate == 0 && s.p.end_time_av - s.clock > MS(500) &&
+          finishes == finishes_then,
+          "the clock stands short of the end (%.0f ms)", (s.p.end_time_av - s.clock) / 1e6);
+    sleep_ms((int)(PCM_END_STUCK_NS / 1000000) - 300);
+    CHECK(finishes == finishes_then, "a clock that stands is given time");
+    for (int n = 0; n < 1200 && finishes == finishes_then; n++)
+        sleep_ms(5);
+    CHECK(finishes == finishes_then + 1 && stuck_ends == 1,
+          "a clock that stands for good is the end all the same (%d ends, %d warnings)",
+          finishes - finishes_then, stuck_ends);
+    CHECK(finish_at - stood_at >= PCM_END_STUCK_NS - MS(300) &&
+          finish_at - stood_at < PCM_END_STUCK_NS + MS(3500),
+          "told %.1f s after it stopped", (finish_at - stood_at) / 1e9);
+    sleep_ms(300);
+    CHECK(finishes == finishes_then + 1, "once");
+    audio_out_avfoundation.reset(ao);
+
+    // A clock that stood for a while and goes on is not: the end is told
+    // when it was played.
+    finishes_then = finishes;
+    tail = play_to_eof(ao);
+    dispatch_sync(p->queue, ^{ [p->synchronizer setRate:0]; });
+    sleep_ms(1200);
+    dispatch_sync(p->queue, ^{ [p->synchronizer setRate:1]; });
+    s = look(ao);
+    CHECK(finishes == finishes_then && s.p.end_time_av > s.clock, "a clock that stood for a moment is not the end");
+    due = s.mp + (s.p.end_time_av - s.clock);
+    for (int n = 0; n < 1200 && finishes == finishes_then; n++)
+        sleep_ms(5);
+    // (Set going again behind the driver, the clock is not where it was
+    // read at once: the time is only near.)
+    CHECK(finishes == finishes_then + 1 && stuck_ends == 1 && finish_at >= due - MS(150) &&
+          finish_at < due + MS(1100),
+          "and the end is told when the rest was played (%.1f ms after)", (finish_at - due) / 1e6);
+    audio_out_avfoundation.reset(ao);
     CHECK(reloads == 0, "nothing asked for a reload");
     close_ao(ao);
 }

@@ -1,0 +1,526 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:40:00 +0000
+Subject: [PATCH] avfoundation: host mode's picture goes on with the sound
+ after a pause
+
+In host mode a resume started the picture's clock at once (0391), with the
+frames that were queued at the pause. The sound goes on later than that: the
+PCM sink starts its clock 100 ms ahead (0366), a compressed stream when
+AVPlayer gets there. The core plans the next frame by the sound's clock, so
+the queued frames were shown that much ahead of the sound, and when they had
+run out the picture stood for as long, until the first frame planned after
+the resume was due: about 100 ms of picture before its sound and then a
+frame held for 100 ms, at every resume.
+
+The clock now stays stopped at a resume while frames are queued, until it is
+known when the sound goes on, and is started so that the last queued frame
+ends where the next one begins: the queued frames and the sound go on as
+one, and no frame is held or left out.
+
+When that is, the core knows as soon as the audio output has resumed: it is
+the time it plans the next frame for. It has that plan long before it hands
+the frame over (the frame comes one queue length before its time, which is
+after the sound went on), so the plan is what the driver is told:
+vo_is_ready_for_frame() notes the time of the frame it is asked about, and
+tells a driver that asked for it (vo_ask_frame_plan(), VOCTRL_FRAME_PLAN).
+The first frame handed over after the resume gives the same time, and is
+used where no plan came. The start is whole refresh periods after the stop
+when the period is known, by a timer of the queue the display's rate is set
+on, and never before now.
+
+A plan from before the resume is not one (it is earlier than the sound can
+go on; the frames in the queue then start at once, as before). A pause, a
+seek or a reset before the start take it back. With nothing queued, or no
+plan and no frame within a second, the clock starts at once.
+
+test_avf_host_clock.sh.
+---
+ video/out/vo.c              |  47 +++++++
+ video/out/vo.h              |   4 +
+ video/out/vo_avfoundation.m | 246 +++++++++++++++++++++++++++++++++++-
+ 3 files changed, 292 insertions(+), 5 deletions(-)
+
+diff --git a/video/out/vo.c b/video/out/vo.c
+index 71e9506..67b57f1 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -175,6 +175,12 @@ struct vo_internal {
+     struct vo_frame *current_frame; // last frame queued to the VO
+ 
+     int64_t wakeup_pts;             // time at which to pull frame from decoder
++    // The time the core last planned the next frame for since the last pause
++    // or resume (vo_is_ready_for_frame(); 0: none yet), and whether the
++    // driver is told of it (vo_ask_frame_plan(), VOCTRL_FRAME_PLAN).
++    int64_t plan_pts;
++    bool plan_wanted;
++    bool send_plan;
+ 
+     bool rendering;                 // true if an image is being rendered
+     struct vo_frame *frame_queued;  // should be drawn next
+@@ -852,6 +858,20 @@ bool vo_is_ready_for_frame(struct vo *vo, int64_t next_pts)
+     mp_mutex_lock(&in->lock);
+     bool r = vo->config_ok && !in->frame_queued &&
+              (!in->current_frame || in->current_frame->num_vsyncs < 1);
++    // The plan for the frame after the ones the VO has (one still queued here
++    // is not counted by the driver yet).
++    if (next_pts >= 0 && vo->config_ok && !in->frame_queued) {
++        // (The audio clock moves it by microseconds on most core wakeups.)
++        int64_t moved = next_pts - in->plan_pts;
++        bool tell = in->plan_wanted &&
++            (!in->plan_pts || moved > MP_TIME_MS_TO_NS(1) || moved < -MP_TIME_MS_TO_NS(1));
++        if (tell) {
++            in->send_plan = true;
++            wakeup_locked(vo);
++        }
++        if (tell || !in->plan_wanted)
++            in->plan_pts = next_pts;
++    }
+     if (r && next_pts >= 0) {
+         // Don't show the frame too early - it would basically freeze the
+         // display by disallowing OSD redrawing or VO interaction.
+@@ -1207,12 +1227,18 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+         bool send_pause = in->paused != in->driver_paused;
+         in->driver_paused = in->paused;
+         bool vo_paused = in->driver_paused;
++        // (Not across a pause or a resume the driver has not heard of.)
++        bool send_plan = in->send_plan && in->plan_wanted && !send_pause;
++        int64_t plan_pts = in->plan_pts;
++        in->send_plan = false;
+         mp_mutex_unlock(&in->lock);
+ 
+         if (send_reset)
+             vo->driver->control(vo, VOCTRL_RESET, NULL);
+         if (send_pause)
+             vo->driver->control(vo, vo_paused ? VOCTRL_PAUSE : VOCTRL_RESUME, NULL);
++        if (send_plan)
++            vo->driver->control(vo, VOCTRL_FRAME_PLAN, &plan_pts);
+         if (wait_until > now && redraw) {
+             // Allow manual redraws at most at display fps.
+             int64_t max_interval = in->vsync_interval > 1 ? in->vsync_interval : 0;
+@@ -1260,6 +1286,9 @@ void vo_set_paused(struct vo *vo, bool paused)
+     mp_mutex_lock(&in->lock);
+     if (in->paused != paused) {
+         in->paused = paused;
++        // A plan is of after the last pause or resume.
++        in->plan_pts = 0;
++        in->send_plan = false;
+         if (in->paused && in->dropped_frame) {
+             in->request_redraw = true;
+             wakeup_core(vo);
+@@ -1270,6 +1299,24 @@ void vo_set_paused(struct vo *vo, bool paused)
+     mp_mutex_unlock(&in->lock);
+ }
+ 
++// For the driver, on the VO thread: have it told the time the core plans the
++// next frame for, the frame after those it was given to draw (the exact time
++// it is to be shown, as vo_frame.pts will have it), with VOCTRL_FRAME_PLAN:
++// whenever the core has a new one, which is long before the frame is handed
++// over (that is at most the queue offset before its time). Returns the plan
++// there is already, 0 if the core has made none since the last pause or
++// resume. A driver that has what it wanted asks no more (wanted = false).
++int64_t vo_ask_frame_plan(struct vo *vo, bool wanted)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    in->plan_wanted = wanted;
++    in->send_plan = false;
++    int64_t plan = wanted && !in->frame_queued ? in->plan_pts : 0;
++    mp_mutex_unlock(&in->lock);
++    return plan;
++}
++
+ int64_t vo_get_drop_count(struct vo *vo)
+ {
+     mp_mutex_lock(&vo->in->lock);
+diff --git a/video/out/vo.h b/video/out/vo.h
+index 7a99c11..e137e58 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -63,6 +63,9 @@ enum mp_voctrl {
+     VOCTRL_PAUSE,
+     /* start/resume playback */
+     VOCTRL_RESUME,
++    /* The time the core plans the next frame for (int64_t*, as vo_frame.pts);
++     * only to a driver that asked (vo_ask_frame_plan()) */
++    VOCTRL_FRAME_PLAN,
+     /* signal a redraw occurred */
+     VOCTRL_REDRAW,
+ 
+@@ -563,6 +566,7 @@ void vo_set_queue_params(struct vo *vo, int64_t offset_ns, int num_req_frames,
+ // the timer alone for target moves under 1 ms (or the slack, if less), which
+ // the audio clock makes on most core wakeups. 0 disables.
+ void vo_set_queue_slack(struct vo *vo, int64_t slack_ns);
++int64_t vo_ask_frame_plan(struct vo *vo, bool wanted);
+ void vo_set_audio_speed_hint(struct vo *vo, double speed);
+ double vo_get_audio_speed_hint(struct vo *vo);
+ void vo_set_audio_speed_applied(struct vo *vo, bool applied);
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index c6aff33..0ed07a6 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -2358,6 +2358,7 @@ static bool avf_rate_step_pending(int64_t at_host_ns, int64_t now_ns)
+     int64_t stopped_ns;     // where it stands (timebase time)
+     int64_t last_stamp_ns;  // the latest stamp handed over (timebase time; 0: none)
+     bool fresh;             // no timed frame handed over since the start or a reset
++    bool resume_wait;       // resumed, and standing until the sound is known to start
+ };
+ 
+ // How a frame is stamped.
+@@ -2410,9 +2411,64 @@ static void avf_host_clock_start(struct avf_host_clock *c, int64_t host_now_ns)
+     if (!c->stopped)
+         return;
+     c->stopped = false;
++    c->resume_wait = false;
+     c->shift_ns = c->stopped_ns - host_now_ns;
+ }
+ 
++// A resume with frames queued. The sound does not go on at the moment of a
++// resume: the PCM sink starts its clock a tenth of a second ahead
++// (--ao-avfoundation-start-ahead), a passthrough resume set for a time starts
++// then, and the core plans the next frame by what the sink tells it. The clock
++// ran from the resume at once before, so the frames queued were shown ahead of
++// their sound by that long, and the last of them then stood that long until
++// the first new frame was due. The clock now stands until the first timed
++// frame planned after the resume has come, and starts so that the end of the
++// queue (queue_end_ns, timebase time) is reached at the time that frame is
++// planned for (frame_host_ns, mp_time_ns()): every queued frame is shown as
++// far before it as it was stamped, which is when its sound plays.
++//
++// Whether a resume waits: only with frames queued ahead of where it stands.
++static bool avf_host_clock_resume_waits(const struct avf_host_clock *c,
++                                        int64_t queue_end_ns)
++{
++    return c->stopped && !c->fresh && queue_end_ns > c->stopped_ns;
++}
++
++// The mp_time_ns() the clock starts at for that frame, never before now_ns;
++// 0 for a frame that was on its way when the pause came (planned as if there
++// had been none, so by it the clock would have started when it stopped, not
++// after the resume at resume_host_ns): that one is queued behind the others,
++// and the wait goes on. With the refresh known (period_ns > 0) the clock
++// starts a whole number of refreshes from where it stopped, so the queued
++// frames keep their places inside their refreshes ("avf vsync snap").
++static int64_t avf_host_clock_resume_start(const struct avf_host_clock *c,
++                                           int64_t queue_end_ns, int64_t frame_host_ns,
++                                           int64_t resume_host_ns, int64_t now_ns,
++                                           int64_t period_ns)
++{
++    // When the clock stopped, in mp_time_ns().
++    int64_t stop_host_ns = c->stopped_ns - c->shift_ns;
++    int64_t queued = queue_end_ns > c->stopped_ns ? queue_end_ns - c->stopped_ns : 0;
++    int64_t start = frame_host_ns - queued;
++    if (start < stop_host_ns + (resume_host_ns - stop_host_ns) / 2)
++        return 0;
++    if (period_ns > 0) {
++        int64_t n = (start - stop_host_ns + period_ns / 2) / period_ns;
++        start = stop_host_ns + n * period_ns;
++        if (start < now_ns)
++            start += (now_ns - start + period_ns - 1) / period_ns * period_ns;
++    }
++    return start > now_ns ? start : now_ns;
++}
++
++// The start is set for start_host_ns (mp_time_ns()): the clock stands until
++// then, and the frames handed over meanwhile are stamped as it will run.
++static void avf_host_clock_plan(struct avf_host_clock *c, int64_t start_host_ns)
++{
++    c->resume_wait = false;
++    c->shift_ns = c->stopped_ns - start_host_ns;
++}
++
+ // A reset (now_ns: timebase time): the clock goes past the last stamp handed
+ // over, if it is not there yet. Returns where it was moved to, 0: nowhere.
+ static int64_t avf_host_clock_reset(struct avf_host_clock *c, int64_t now_ns)
+@@ -2851,6 +2907,16 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     // Where the frames handed over end (the last stamp plus its duration),
+     // and that at the last resume, for the log.
+     int64_t host_queue_end_ns, host_resume_end_ns;
++    // A resume that waits ("avf host clock"): the mp_time_ns() of the resume
++    // and the one the clock starts at (0: none is set), which a timer on
++    // rate_queue does (anchoring where the clock stands to that time, so it
++    // may run late) and tells of in host_start_fired. The VO thread takes the
++    // start from the timer before it reads or changes the clock
++    // (host_start_hold()) and gives it back after (host_start_arm()).
++    int64_t host_resume_ns, host_start_ns;
++    bool host_plan_asked;       // vo_ask_frame_plan()
++    dispatch_source_t host_start_timer;
++    atomic_bool host_start_fired;
+     // Host mode: frames stamped inside their refresh ("avf vsync snap"). The
+     // refresh clock is an MPVDisplayRefreshClock (iOS/tvOS), made on the
+     // first frame that wants it.
+@@ -3736,6 +3802,9 @@ static void reset_media_timing(struct priv *p)
+ // it back. Both run on mach_absolute_time, so an untouched timebase stays
+ // within microseconds; only CoreMedia clamping or stopping it crosses this.
+ #define AVF_HOST_TIMEBASE_TOLERANCE_NS MP_TIME_MS_TO_NS(5)
++// How long a resume with frames queued waits for the first frame planned
++// after it before the clock starts without one (no video left to come).
++#define AVF_HOST_RESUME_WAIT_NS MP_TIME_MS_TO_NS(1000)
+ 
+ // --- avf host timebase drift (host-testable; keep freestanding) ---
+ // Whether a host-mode timebase has left mp_time_ns(). before_ns and after_ns
+@@ -3843,10 +3912,106 @@ static void host_ring_push(struct priv *p, struct mp_image *img, int64_t stamp_n
+     }
+ }
+ 
++static bool vsync_snap_grid(struct priv *p, int64_t now, int64_t *vsync,
++                            int64_t *period, int64_t *nominal);
++
++// Take the start set for a time from its timer: once this returns the timer
++// is gone, and the clock is as the model has it (running, if the timer has
++// started it). host_start_ns stays for host_start_arm().
++static void host_start_hold(struct priv *p)
++{
++    struct avf_host_clock *c = &p->host_clock;
++    if (p->host_start_timer) {
++        dispatch_source_cancel(p->host_start_timer);
++        dispatch_sync(p->rate_queue, ^{});
++        dispatch_release(p->host_start_timer);
++        p->host_start_timer = NULL;
++    }
++    if (atomic_exchange(&p->host_start_fired, false) && p->host_start_ns) {
++        avf_host_clock_start(c, p->host_start_ns);
++        p->host_start_ns = 0;
++        p->vsync_tb_checked_ns = 0;
++    }
++}
++
++// The core's plans for the next frame are asked for while a resume waits.
++static void host_plan_ask(struct vo *vo, bool wanted)
++{
++    struct priv *p = vo->priv;
++    if (p->host_plan_asked != wanted)
++        vo_ask_frame_plan(vo, wanted);
++    p->host_plan_asked = wanted;
++}
++
++// Start the standing clock now.
++static void host_start_now(struct vo *vo, const char *why)
++{
++    struct priv *p = vo->priv;
++    struct avf_host_clock *c = &p->host_clock;
++    p->host_start_ns = 0;
++    host_plan_ask(vo, false);
++    if (!c->stopped)
++        return;
++    avf_host_clock_start(c, mp_time_ns());
++    host_clock_apply(p);
++    MP_VERBOSE(vo, "host clock: running%s, shift %.1f ms\n", why, c->shift_ns / 1e6);
++}
++
++// Have the clock start at host_start_ns: by the timer, or now if that is due.
++// Only after host_start_hold().
++static void host_start_arm(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct avf_host_clock *c = &p->host_clock;
++    if (!p->host_start_ns || !c->stopped || !p->timebase)
++        return;
++    int64_t now = mp_time_ns();
++    dispatch_source_t timer = NULL;
++    if (p->host_start_ns - now >= MP_TIME_MS_TO_NS(1) && p->rate_queue) {
++        timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0,
++                                       DISPATCH_TIMER_STRICT, p->rate_queue);
++    }
++    if (!timer) {
++        // (Anchored to the time it was set for, like the timer's.)
++        avf_host_clock_start(c, MPMIN(p->host_start_ns, now));
++        p->host_start_ns = 0;
++        host_clock_apply(p);
++        return;
++    }
++    CMTimebaseRef timebase = p->timebase;
++    CMTime from = cm_time_from_ns(c->stopped_ns);
++    CMTime source = source_time_for_mp_time(p, p->host_start_ns);
++    atomic_bool *fired = &p->host_start_fired;
++    CFRetain(timebase);
++    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, p->host_start_ns - now),
++                              DISPATCH_TIME_FOREVER, 0);
++    dispatch_source_set_event_handler(timer, ^{
++        if (!atomic_exchange(fired, true))
++            CMTimebaseSetRateAndAnchorTime(timebase, 1.0, from, source);
++    });
++    dispatch_source_set_cancel_handler(timer, ^{
++        CFRelease(timebase);
++    });
++    p->host_start_timer = timer;
++    dispatch_resume(timer);
++}
++
++// Drop a start that is still to come: the clock stays where it stands.
++static void host_start_drop(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    host_start_hold(p);
++    p->host_start_ns = 0;
++    p->host_clock.resume_wait = false;
++    host_plan_ask(vo, false);
++}
++
+ static void host_clock_pause(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+     struct avf_host_clock *c = &p->host_clock;
++    // A pause before a resume's start: the clock has not moved.
++    host_start_drop(vo);
+     if (c->stopped || !p->timebase)
+         return;
+     int64_t now = mp_time_ns() + c->shift_ns;
+@@ -3858,16 +4023,61 @@ static void host_clock_pause(struct vo *vo)
+     p->host_step_pending = false;
+ }
+ 
++// The first timed frame after a resume that waits is planned for host_ns: set
++// the clock's start by it (avf_host_clock_resume_start()). After
++// host_start_hold(); the caller arms the start again.
++static void host_clock_resume_frame(struct vo *vo, int64_t host_ns)
++{
++    struct priv *p = vo->priv;
++    struct avf_host_clock *c = &p->host_clock;
++    if (!c->stopped || !c->resume_wait) {
++        host_plan_ask(vo, false);
++        return;
++    }
++    int64_t now = mp_time_ns(), vsync, period = 0, nominal;
++    if (!vsync_snap_grid(p, now, &vsync, &period, &nominal))
++        period = 0;
++    int64_t start = avf_host_clock_resume_start(c, p->host_queue_end_ns, host_ns,
++                                                p->host_resume_ns, now, period);
++    if (!start)
++        return;
++    MP_VERBOSE(vo, "host clock: starts in %.1f ms, %.1f ms after the resume, for the "
++               "frame due in %.1f ms\n", (start - now) / 1e6,
++               (start - p->host_resume_ns) / 1e6, (host_ns - now) / 1e6);
++    avf_host_clock_plan(c, start);
++    p->host_start_ns = start;
++    host_plan_ask(vo, false);
++}
++
+ static void host_clock_resume(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+     struct avf_host_clock *c = &p->host_clock;
++    host_start_hold(p);
++    if (p->host_start_ns) {
++        host_start_arm(vo);     // it waits already
++        return;
++    }
+     if (!c->stopped || !p->timebase)
+         return;
+-    avf_host_clock_start(c, mp_time_ns());
+-    host_clock_apply(p);
+     p->host_resume_end_ns = c->fresh ? 0 : p->host_queue_end_ns;
+-    MP_VERBOSE(vo, "host clock: running, shift %.1f ms\n", c->shift_ns / 1e6);
++    if (!avf_host_clock_resume_waits(c, p->host_queue_end_ns)) {
++        host_start_now(vo, "");
++        return;
++    }
++    // With frames queued it starts with the sound: by the time the core
++    // plans the next frame for (VOCTRL_FRAME_PLAN, or that frame itself in
++    // draw_frame()), or after AVF_HOST_RESUME_WAIT_NS without one.
++    c->resume_wait = true;
++    p->host_resume_ns = mp_time_ns();
++    p->host_start_ns = p->host_resume_ns + AVF_HOST_RESUME_WAIT_NS;
++    MP_VERBOSE(vo, "host clock: resumed with %.1f ms of frames queued; it starts "
++               "with the sound\n", (p->host_queue_end_ns - c->stopped_ns) / 1e6);
++    p->host_plan_asked = true;
++    int64_t plan = vo_ask_frame_plan(vo, true);
++    if (plan)
++        host_clock_resume_frame(vo, plan);
++    host_start_arm(vo);
+ }
+ 
+ static void host_clock_reset(struct vo *vo)
+@@ -3877,6 +4087,11 @@ static void host_clock_reset(struct vo *vo)
+     host_ring_clear(p);
+     p->host_step_pending = false;
+     p->unsent_frame_id = 0;
++    // A resume that still waited has nothing left to wait for: what was
++    // queued is dropped.
++    host_start_hold(p);
++    if (p->host_start_ns)
++        host_start_now(vo, " (reset)");
+     p->host_queue_end_ns = p->host_resume_end_ns = 0;
+     if (!p->timebase)
+         return;
+@@ -4657,7 +4872,7 @@ static int64_t vsync_snap_frame(struct vo *vo, int64_t target_ns)
+     // refresh at which its timebase (mp_time_ns() plus the offset) has
+     // reached the stamp, so a refresh at V is a boundary at V + offset.
+     // (Media mode passes host times it worked out from the timebase itself.)
+-    if (p->presentation_host && p->timebase &&
++    if (p->presentation_host && p->timebase && !p->host_start_ns &&
+         (!p->vsync_tb_checked_ns ||
+          now - p->vsync_tb_checked_ns >= MP_TIME_MS_TO_NS(1000)))
+     {
+@@ -10644,6 +10859,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     struct vo_frame host_frame = *frame;
+     enum avf_host_frame host_kind = AVF_HOST_TIMED;
+     if (p->presentation_host) {
++        // A resume's start that is still to come is this thread's until the
++        // frame is stamped (host_start_arm() below).
++        host_start_hold(p);
+         // The frame a skip left out is not drawn again: the last one sent is.
+         bool left_out = frame->frame_id && frame->frame_id == p->unsent_frame_id;
+         if (left_out && p->host_ring_n) {
+@@ -10667,8 +10885,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     }
+ 
+     p->next_image = mp_image_new_ref(frame->current);
+-    if (!p->next_image)
++    if (!p->next_image) {
++        if (p->presentation_host)
++            host_start_arm(vo);
+         return false;
++    }
+ 
+     double pts = p->next_image->pts;
+     if (pts == MP_NOPTS_VALUE)
+@@ -10728,6 +10949,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+         }
+         struct avf_host_clock *c = &p->host_clock;
+         bool timed = frame->pts > 0 && !frame->redraw && !frame->still;
++        // The first frame planned after a resume sets the clock's start.
++        if (timed && host_kind == AVF_HOST_TIMED && !p->vsync_frame_unsent)
++            host_clock_resume_frame(vo, p->next_present_host_ns);
+         if (c->stopped && host_kind != AVF_HOST_TIMED) {
+             // Shown now, or (a late subtitle for a frame still queued) right
+             // after the newest frame.
+@@ -10736,6 +10960,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+             } else {
+                 p->next_host_stamp_ns = avf_host_clock_show(c, host_kind);
+                 host_clock_apply(p);
++                // (A start already set goes from where the clock stands now.)
++                if (p->host_start_ns && !c->resume_wait)
++                    avf_host_clock_plan(c, p->host_start_ns);
+             }
+             p->next_host_stamp_valid = true;
+         } else if (!p->vsync_frame_unsent) {
+@@ -10762,6 +10989,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+             }
+         }
+         p->host_step_pending = !c->stopped && frame->still && !frame->redraw;
++        host_start_arm(vo);
+     }
+     p->next_untimed = !(frame->pts > 0) || frame->redraw || frame->still ||
+                       p->next_host_stamp_valid || p->vsync_paused;
+@@ -10963,6 +11191,7 @@ static void uninit(struct vo *vo)
+         p->ready_queue = NULL;
+     }
+     rate_switch_cancel(p);
++    host_start_drop(vo);
+     if (p->rate_queue) {
+         dispatch_release(p->rate_queue);
+         p->rate_queue = NULL;
+@@ -11099,6 +11328,13 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         }
+         ahead_set_paused(p, false);
+         return VO_TRUE;
++    case VOCTRL_FRAME_PLAN:
++        if (p->presentation_host) {
++            host_start_hold(p);
++            host_clock_resume_frame(vo, *(int64_t *)data);
++            host_start_arm(vo);
++        }
++        return VO_TRUE;
+     case VOCTRL_UPDATE_RENDER_OPTS:
+         update_shader_options(vo);
+         return VO_TRUE;

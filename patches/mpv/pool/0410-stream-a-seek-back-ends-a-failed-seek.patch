@@ -1,0 +1,108 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:20:00 +0000
+Subject: [PATCH] stream: a seek back to where the stream stands ends a failed
+ seek
+
+0383 marks a network stream failed when a seek fails for good, and gives the
+end of the data from then on, so the player ends the file as failed. That
+also held for a seek the demuxer can do without: Matroska's Cues at the end
+of the file, read at the first seek. When that request failed the demuxer
+went back to where it was and would have played on without an index, as it
+always had; the seek back was no seek for the stream (it stood there, or had
+the place buffered), the mark stayed, and the file ended as failed.
+
+A seek to a place the stream gives without moving (where it stands, or what
+it has buffered before that) ends the mark of a failed seek: the caller asks
+for what is there, and reads on. A caller that does not go back finds the
+end and the failure as 0383 has it, and a read that failed is not touched.
+
+read_deferred_element() goes back to where the stream was when its seek
+fails, so every caller of it goes on from a stream that is not failed.
+
+test_stream_failed.sh, test_demux_mkv_defer_tags.sh.
+---
+ demux/demux_mkv.c |  6 ++++++
+ stream/stream.c   | 20 ++++++++++++++++++++
+ stream/stream.h   |  3 ++-
+ 3 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
+index b922ffc..620fb27 100644
+--- a/demux/demux_mkv.c
++++ b/demux/demux_mkv.c
+@@ -1546,10 +1546,16 @@ static int read_deferred_element(struct demuxer *demuxer,
+     // Over the network a seek is a request, and one refused or dropped
+     // connection must not cost the file its index: without it a seek reads the
+     // file from its start to build one. Ask once more.
++    int64_t stood = stream_tell(s);
+     if (!stream_seek(s, elem->pos) &&
+         !(demuxer->is_network && stream_seek(s, elem->pos)))
+     {
+         MP_WARN(demuxer, "Failed to seek when reading header element.\n");
++        // The element is one the file plays without. Back to where the
++        // stream was, which it gives without moving: a stream that gave up
++        // on this seek is not one that failed (stream_seek_stands()), and
++        // the file plays on, as it did before streams said so.
++        stream_seek(s, stood);
+         return 0;
+     }
+     if (ebml_read_id(s) != elem->id) {
+diff --git a/stream/stream.c b/stream/stream.c
+index f9b7034..4c6fa9d 100644
+--- a/stream/stream.c
++++ b/stream/stream.c
+@@ -528,6 +528,23 @@ static bool stream_gave_up(stream_t *s, int64_t pos)
+     return pos >= 0 && pos < size;
+ }
+ 
++// A seek that asks for a place the stream can give without moving: where it
++// stands, or what it still has buffered before that. After a seek that failed
++// (seek_failed) this is the caller going back to where it was, because the
++// place it had asked for was one it can do without (an index at the end of
++// the file, say): what is read from here is what it asks for now, so the
++// stream is not failed any more, and reading goes on as it did before the
++// seek. (A caller that does not go back still finds the end.)
++static void stream_seek_stands(stream_t *s)
++{
++    if (s->seek_failed) {
++        MP_VERBOSE(s, "Going on from %lld after the seek that failed.\n",
++                   (long long)s->pos);
++        s->seek_failed = false;
++        atomic_store(&s->io_failed, false);
++    }
++}
++
+ static int stream_read_unbuffered(stream_t *s, void *buf, int len)
+ {
+     mp_assert(len >= 0);
+@@ -794,6 +811,8 @@ static bool stream_seek_unbuffered(stream_t *s, int64_t newpos)
+             s->seek_failed = false;
+             atomic_store(&s->io_failed, false);
+         }
++    } else {
++        stream_seek_stands(s);
+     }
+     return true;
+ }
+@@ -816,6 +835,7 @@ bool stream_seek(stream_t *s, int64_t pos)
+             s->buf_cur = x;
+             mp_assert(s->buf_cur >= s->buf_start);
+             mp_assert(s->buf_cur <= s->buf_end);
++            stream_seek_stands(s);
+             return true;
+         }
+     }
+diff --git a/stream/stream.h b/stream/stream.h
+index 695acde..675f78a 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -344,7 +344,8 @@ typedef struct stream {
+     // asks (demux_stream_failed()) and ends the file as failed. Any thread.
+     atomic_bool io_failed;
+     // A seek failed for good: nothing is read from where the stream was
+-    // left, until a seek works.
++    // left, until a seek works, or the caller seeks back to where the
++    // stream stands (it can do without the place it had asked for).
+     bool seek_failed;
+ 
+     // Read statistic for fill_buffer calls. All bytes read by fill_buffer() are

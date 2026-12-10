@@ -1,0 +1,137 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:30:00 +0000
+Subject: [PATCH] vd_lavc: Apple's hwdec recovery defaults; 64 MiB kept for the
+ next decoder
+
+0373 made the defaults one keyframe, or 2 seconds of the stream, before the
+software decoder takes over from a hardware decoder that had worked. On
+Apple the hardware decoder is VideoToolbox, which as a rule is whole again
+at the next keyframe, and the software decoder that takes over for the rest
+of the file cannot keep up with 4K HEVC, or show Dolby Vision, on an Apple
+TV: a picture that stands until the second keyframe is the smaller loss. On
+Apple the defaults are 0025's again: --hwdec-recover-keyframes=2 and
+--hwdec-recover-max-time=0 (no limit; --hwdec-recover-max-frames holds).
+Elsewhere they stay 1 and 2. The decoder that takes over still starts at
+the last keyframe, everywhere.
+
+The packets kept for that (0373) were up to 192 MiB, beside the demuxer's
+own limit, which on an Apple TV is no more than that for the whole cache.
+64 MiB now (6 seconds of a UHD disc's highest bit rate); with more than
+that since the keyframe the next decoder waits for a keyframe, as before
+0373.
+
+--hwdec-recover-max-time gets its entry in the manual.
+
+test_hwdec_recovery.sh.
+---
+ DOCS/man/options.rst   | 11 +++++++++--
+ video/decode/vd_lavc.c | 37 +++++++++++++++++++++++++++++++------
+ 2 files changed, 40 insertions(+), 8 deletions(-)
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index 1182d40..18eb561 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -1957,8 +1957,10 @@ Video
+ ``--hwdec-recover-keyframes=<0-64>``
+     Once a hardware decoder has delivered frames, how many keyframes a burst
+     of decode errors may run through before the software fallback (default:
+-    2). A frame the hardware refuses poisons every frame that references it,
+-    so such a burst usually ends at the next keyframe. ``0`` falls back as
++    2 on Apple platforms, 1 elsewhere). A frame the hardware refuses poisons
++    every frame that references it, so such a burst usually ends at the next
++    keyframe. The software decoder starts at the last keyframe. ``0`` falls
++    back as
+     soon as ``--hwdec-software-fallback`` errors are reached, as upstream mpv
+     does. While the decoder is first being probed, the fallback is never
+     held back.
+@@ -1968,6 +1970,11 @@ Video
+     whatever the keyframe count (default: 240), for streams without regular
+     keyframes.
+ 
++``--hwdec-recover-max-time=<0-600>``
++    The longest such burst, in seconds of the stream, before the software
++    fallback whatever the keyframe count (default: 0, no limit, on Apple
++    platforms; 2 elsewhere).
++
+ ``--vd-lavc-check-hw-profile=<yes|no>``
+     Check hardware decoder profile (default: yes). If ``no`` is set, the
+     highest profile of the hardware decoder is unconditionally selected, and
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+index e7d7f9d..ebfef5d 100644
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -161,6 +161,26 @@ struct hwdec_opts {
+     int hwdec_threads;
+ };
+ 
++// --- hwdec recovery defaults
++// How long a hardware decoder that had delivered pictures is given before the
++// software decoder takes over (handle_err()). On Apple it is what 0025 had:
++// two keyframes, however long they take (and --hwdec-recover-max-frames).
++// There the hardware decoder is VideoToolbox, which as a rule is whole again
++// at the next keyframe, and the software decoder that would take over for the
++// rest of the file cannot keep up with 4K HEVC or show Dolby Vision on an
++// Apple TV: a picture that stands until the second keyframe is the smaller
++// loss. If it does take over, it still starts at the last keyframe
++// (hwdec_gop_requeue()). Elsewhere the software decoder keeps up, and it is
++// one keyframe, or 2 seconds of the stream.
++#ifdef __APPLE__
++#define HWDEC_RECOVER_KEYFRAMES 2
++#define HWDEC_RECOVER_MAX_TIME 0.0
++#else
++#define HWDEC_RECOVER_KEYFRAMES 1
++#define HWDEC_RECOVER_MAX_TIME 2.0
++#endif
++// --- end hwdec recovery defaults
++
+ const struct m_sub_options hwdec_conf = {
+     .opts = (const m_option_t[]){
+         {"hwdec", OPT_STRINGLIST(hwdec_api),
+@@ -186,9 +206,9 @@ const struct m_sub_options hwdec_conf = {
+     .size = sizeof(struct hwdec_opts),
+     .defaults = &(const struct hwdec_opts){
+         .software_fallback = 3,
+-        .recover_keyframes = 1,
++        .recover_keyframes = HWDEC_RECOVER_KEYFRAMES,
+         .recover_max_frames = 240,
+-        .recover_max_time = 2.0,
++        .recover_max_time = HWDEC_RECOVER_MAX_TIME,
+         .hwdec_api = (char *[]){"no", NULL,},
+         .hwdec_codecs = "h264,vc1,hevc,vp8,vp9,av1,prores,prores_raw,ffv1,dpx,apv",
+         .hwdec_extra_frames = -1,
+@@ -1021,9 +1041,13 @@ static void reset_avctx(struct mp_filter *vd)
+ // once: without them it had nothing to show before the next keyframe, and
+ // the keyframe the hardware failed on was lost to it as well, so that the
+ // picture stood still for another whole interval. The packets are
+-// references to the demuxer's data, not copies of it.
++// references to the demuxer's data, not copies of it, but data the demuxer
++// has let go of stays in memory for as long as it is kept here, beside the
++// demuxer's own limit: no more than 64 MiB of it (6 seconds of a UHD disc's
++// highest bit rate; it was 192 MiB, as much again as the whole cache of an
++// Apple TV).
+ #define HWDEC_GOP_MAX_PACKETS 4096
+-#define HWDEC_GOP_MAX_BYTES (192u << 20)
++#define HWDEC_GOP_MAX_BYTES (64u << 20)
+ 
+ static void hwdec_gop_drop(vd_ffmpeg_ctx *ctx)
+ {
+@@ -1425,7 +1449,7 @@ static void prepare_decoding(struct mp_filter *vd)
+ }
+ 
+ // Give a previously working hwdec --hwdec-recover-keyframes keyframes (default
+-// 1) to shake off a decode-error burst before falling back to software. One
++// 1, on Apple 2: "hwdec recovery defaults") to shake off a decode-error burst before falling back to software. One
+ // frame the hardware refuses to decode poisons every frame that references
+ // it, so the burst normally runs exactly until the next keyframe and then
+ // heals (observed with VideoToolbox rejecting a single conformant HEVC frame,
+@@ -1434,7 +1458,8 @@ static void prepare_decoding(struct mp_filter *vd)
+ // --hwdec-recover-max-frames (default 240) is the absolute burst ceiling, so
+ // a stream without regular keyframes (e.g. intra refresh) still reaches the
+ // software fallback instead of freezing forever, and
+-// --hwdec-recover-max-time (default 2 seconds of the stream, 0: no limit) is
++// --hwdec-recover-max-time (default 2 seconds of the stream, on Apple and
++// with 0 no limit) is
+ // the same for a stream whose next keyframe is far. The decoder that takes
+ // over is sent the packets since the last keyframe again
+ // (hwdec_gop_requeue()), so it has a picture at once, not at the next

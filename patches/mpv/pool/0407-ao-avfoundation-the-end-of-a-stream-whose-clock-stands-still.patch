@@ -1,0 +1,104 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:50:00 +0000
+Subject: [PATCH] ao_avfoundation: the end of a stream whose clock stands still
+
+After EOF the PCM sink waits for its clock to reach the end of what the
+renderer holds, and says so then (0367). A clock that was started and does
+not move (a synchronizer the system stopped, a route that went away without a
+notification) never gets there: the file did not end, and the next one did
+not start.
+
+pcm_check_end() notes where the clock was and when it last moved. When it
+has stood for 3 seconds short of the end, with the driver's clock started,
+the stream is taken as played, with a warning that says where the clock
+stood. A clock that moves, however slowly, a paused sink and a start that is
+still scheduled are waited for as before.
+
+test_ao_avfoundation_pcm.sh.
+---
+ audio/out/ao_avfoundation.m | 42 +++++++++++++++++++++++++++++++------
+ 1 file changed, 36 insertions(+), 6 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 47bb543..5d41439 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -211,6 +211,10 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     int64_t pcm_sched_time;
+     // The renderer was given sound since it was last emptied. p->queue only.
+     bool pcm_held;
++    // After EOF (pcm_check_end()): where the running clock last moved to,
++    // and when (mp_time_ns(); 0: not looked at since it was started).
++    int64_t pcm_end_pos;
++    int64_t pcm_end_moved;
+ 
+     // Compressed AC3/EAC3 sink. The raw elementary stream is served to an
+     // AVPlayer through an AVAssetResourceLoader; the system's own Dolby
+@@ -414,6 +418,9 @@ - (void)handleRouteChange:(NSNotification *)notification;
+ // had nothing to give it is asked again.
+ #define PCM_FEED_MAX        64
+ #define PCM_WAIT_NS         MP_TIME_MS_TO_NS(10)
++// After EOF: how long the running clock may stand still short of the end of
++// what the renderer holds before the stream counts as played.
++#define PCM_END_STUCK_NS    MP_TIME_S_TO_NS(3)
+ 
+ static char avfoundation_queue_key;
+ 
+@@ -1510,6 +1517,7 @@ static void pcm_run(struct ao *ao)
+     if (!scheduled)
+         [p->synchronizer setRate:1];
+     p->pcm_running = true;
++    p->pcm_end_moved = 0;
+     // (Counting down, the clock can be below 0, where nothing held is -1.)
+     int64_t now = pcm_clock_ns(p);
+     if (p->pcm_held && p->end_time_av > now)
+@@ -1614,21 +1622,43 @@ static void sink_notes_after_resume(struct priv *p, bool resumed)
+ // a song, or with no gapless playback, or before the output was closed). The
+ // timer comes back here when that is due; a pause stops it with the clock,
+ // and whoever starts the clock again calls this. p->queue only.
++// A clock that was started and does not move (a synchronizer the system
++// stopped: a route that went away, a renderer that failed) never reaches that
++// end, and the file never ended: the timer came back here for good. Standing
++// still for PCM_END_STUCK_NS with the clock started, what is left counts as
++// played (as AVP_END_STUCK_NS has it for the compressed sink).
+ static void pcm_check_end(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+ 
+     if (!p->pcm_eof || p->pcm_ended || !p->pcm_running)
+         return;
+-    int64_t left = p->pcm_held ? p->end_time_av - pcm_clock_ns(p) : 0;
++    int64_t pos = pcm_clock_ns(p);
++    int64_t left = p->pcm_held ? p->end_time_av - pos : 0;
+     if (left > 0) {
+-        dispatch_source_set_timer(p->pcm_timer,
+-                                  dispatch_time(DISPATCH_TIME_NOW, left),
+-                                  DISPATCH_TIME_FOREVER, NSEC_PER_MSEC);
+-        return;
++        int64_t now = mp_time_ns();
++        bool moved = !p->pcm_end_moved || pos > p->pcm_end_pos;
++        if (moved) {
++            p->pcm_end_pos = pos;
++            p->pcm_end_moved = now;
++        }
++        if (now - p->pcm_end_moved < PCM_END_STUCK_NS) {
++            // (A clock that stands is looked at again no sooner than the
++            // core is asked again after it had nothing.)
++            int64_t wait = MPMIN(moved ? left : MPMAX(left, PCM_WAIT_NS),
++                                 PCM_END_STUCK_NS);
++            dispatch_source_set_timer(p->pcm_timer,
++                                      dispatch_time(DISPATCH_TIME_NOW, wait),
++                                      DISPATCH_TIME_FOREVER, NSEC_PER_MSEC);
++            return;
++        }
++        MP_WARN(ao, "end of the stream: the clock stands at %.3f s, %.3f s short "
++                "of the end (renderer %s, rate %.2f); taken as played\n", pos / 1e9,
++                left / 1e9, sink_renderer_status(p), p->synchronizer.rate);
++    } else {
++        MP_VERBOSE(ao, "end of the stream: all of it was played\n");
+     }
+     p->pcm_ended = true;
+-    MP_VERBOSE(ao, "end of the stream: all of it was played\n");
+     ao_finish_streaming(ao);
+ }
+ 

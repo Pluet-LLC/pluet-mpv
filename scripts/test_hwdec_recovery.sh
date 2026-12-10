@@ -5,7 +5,11 @@
 # the same file. With the defaults a hwdec that has delivered frames gets one
 # keyframe (0373; two before), or 240 errored frames, before the software fallback; while
 # probing it falls back at --hwdec-software-fallback; --hwdec-recover-keyframes=0
-# is upstream mpv's behaviour. Pass an already-patched mpv tree for offline
+# is upstream mpv's behaviour. The defaults differ by platform (0411: two
+# keyframes and no limit of time on Apple, one keyframe or 2 seconds
+# elsewhere); both sets are built here, the Apple one with -DHWDEC_TEST_APPLE
+# (the "hwdec recovery defaults" region with that name for __APPLE__), and the
+# checks written for 0373's defaults run on the other. Pass an already-patched mpv tree for offline
 # use; otherwise fetch and patch the pinned source.
 set -euo pipefail
 
@@ -29,9 +33,17 @@ python3 "$E" range "$vd" "$workdir/defaults.inc" \
 python3 "$E" range "$vd" "$workdir/defaults.inc" --append \
     --first '        .software_fallback = 3,' --last '        .software_fallback = 3,' --last-inclusive
 
-cc -O1 -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -I"$workdir" \
-    -o "$workdir/test" "$root/scripts/test_hwdec_recovery.c"
-"$workdir/test"
+python3 "$E" region "$vd" "$workdir/recover_defaults.raw" --start "hwdec recovery defaults" \
+    --require "HWDEC_RECOVER_KEYFRAMES"
+grep -q '^#ifdef __APPLE__$' "$workdir/recover_defaults.raw"
+sed 's/^#ifdef __APPLE__$/#ifdef HWDEC_TEST_APPLE/' "$workdir/recover_defaults.raw" \
+    > "$workdir/recover_defaults.inc"
+
+for which in "" -DHWDEC_TEST_APPLE; do
+    cc -O1 -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter $which -I"$workdir" \
+        -o "$workdir/test" "$root/scripts/test_hwdec_recovery.c"
+    "$workdir/test"
+done
 
 # The decoder that takes over (patch 0373): see test_hwdec_takeover.c.
 python3 "$E" symbol "$vd" "$workdir/hwdec_takeover.inc" --fn hwdec_gop_drop --return void
@@ -42,6 +54,8 @@ done
 python3 "$E" define "$vd" "$workdir/hwdec_takeover_defs.inc" --name HWDEC_GOP_MAX_PACKETS --name HWDEC_GOP_MAX_BYTES
 python3 "$E" range "$vd" "$workdir/defaults.inc" --append \
     --first '        .recover_max_time = ' --last '        .recover_max_time = ' --last-inclusive
-cc -O1 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -I"$workdir" \
-    -o "$workdir/test_takeover" "$root/scripts/test_hwdec_takeover.c" -lm
-"$workdir/test_takeover"
+for which in "" -DHWDEC_TEST_APPLE; do
+    cc -O1 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function $which \
+        -I"$workdir" -o "$workdir/test_takeover" "$root/scripts/test_hwdec_takeover.c" -lm
+    "$workdir/test_takeover"
+done

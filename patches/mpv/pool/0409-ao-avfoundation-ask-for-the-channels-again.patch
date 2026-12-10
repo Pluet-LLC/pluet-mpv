@@ -1,0 +1,199 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:10:00 +0000
+Subject: [PATCH] ao_avfoundation: ask for the channels again when the route
+ offers more
+
+tvOS and iOS. The session's number of output channels is asked for when an
+output opens, after one short wait for a route that offers too few (0369).
+An HDMI route that offered more only after that (a receiver still coming
+up, a television switching inputs) was never asked again: the output stayed
+at the 2 channels it had, a 5.1 stream mixed down or Dolby Digital Plus
+decoded for 2, until another output was opened.
+
+At a change of the route, and of the renderer's output configuration, the
+number is asked for again, if the route now offers more channels than are in
+use and fewer than the output wanted are in use: its own number for PCM, all
+the route offers for a stream the system decodes. Only the session's
+preference is set. Nothing is opened again, flushed or waited for (the
+renderer and the player follow the session themselves), and an output that
+has its channels is left alone. The same answer is not asked for twice
+within 5 seconds, so a route that does not take the number is not asked at
+every notification. What was asked is one line in the log.
+
+test_avf_route_channels.sh.
+---
+ audio/out/ao_avfoundation.m | 102 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 101 insertions(+), 1 deletion(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index d1e6603..79f874d 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -57,10 +57,11 @@ @interface AVObserver : NSObject {
+ @public
+     struct ao *ao;              // p->queue only; NULL once the AO is closed
+     dispatch_queue_t queue;     // retained
+-    id tokens[2];               // the notification observers, retained
++    id tokens[3];               // the notification observers, retained
+ }
+ - (instancetype)initWithAO:(struct ao*)_ao;
+ - (void)handleRestartNotification:(NSNotification*)notification;
++- (void)handleRouteChange;
+ @end
+ 
+ @interface AVPLoader : NSObject <AVAssetResourceLoaderDelegate> {
+@@ -200,6 +201,48 @@ static int64_t avp_retry_grace_ns(const struct avp_retry *r, int64_t base_ns)
+ }
+ // --- end avp stall watchdog
+ 
++#if TARGET_OS_IPHONE
++// --- avf route channels (host-testable; keep freestanding)
++// The session's number of output channels is asked for when an output opens:
++// what the route offers then, after one short wait for a route that offers
++// too few (an HDMI route says 2 right after the session was activated, or
++// while the receiver is still coming up). A route that offered more only
++// after that was never asked again, and the output stayed at the few it had
++// (5.1 mixed down to 2, Dolby Digital Plus decoded for 2) until another was
++// opened. At a change of the route or its configuration the number is asked
++// for again, only if the route now offers more than are in use and fewer
++// than the output wanted are in use: `all` (a stream the system decodes)
++// asks for all the route offers, PCM for its own number at most. Nothing is
++// opened again and nothing waited for: the renderer and the player follow
++// the session by themselves, and sound that has its channels is left alone.
++// The same answer is not asked for twice within AVF_ROUTE_AGAIN_NS, so a
++// route that does not take the number is not asked at every notification the
++// asking itself may cause.
++#define AVF_ROUTE_AGAIN_NS INT64_C(5000000000)
++
++struct avf_route_again {
++    int offered, asked;     // at the last time it was asked again
++    int64_t at_ns;          // when (0: never)
++};
++
++// The number to ask the session for now, 0: leave it.
++static int avf_route_ask_again(struct avf_route_again *r, int in_use, int offered,
++                               int want, bool all, int64_t now_ns)
++{
++    int target = all || offered < want ? offered : want;
++    if (in_use <= 0 || in_use >= want || target <= in_use)
++        return 0;
++    if (r->at_ns && r->offered == offered && r->asked == target &&
++        now_ns - r->at_ns < AVF_ROUTE_AGAIN_NS)
++        return 0;
++    r->offered = offered;
++    r->asked = target;
++    r->at_ns = now_ns;
++    return target;
++}
++// --- end avf route channels
++#endif
++
+ #if TARGET_OS_IPHONE
+ // AVAudioSession interruption and route-change notifications for the
+ // compressed sink. They are posted on arbitrary threads; the handler only
+@@ -346,6 +389,11 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     bool avp_interrupted;        // an audio session interruption is ongoing
+ #if TARGET_OS_IPHONE
+     AVPSessionObserver *session_observer;
++    // The output channels this output wanted of the route when it opened
++    // (0: none asked), and the asking again at a change of the route
++    // (route_changed()). p->queue only.
++    int route_want;
++    struct avf_route_again route_again;
+ #endif
+     // Seconds the playhead may stand still mid-stream with stream ahead of
+     // it before the player is restarted, and as long again before the PCM
+@@ -2338,6 +2386,34 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
+ // after the other: the second finds the clock not started yet, and
+ // nothing has been played in between, so the two are one break. (So is
+ // one that comes right after a resume, before the clock started.)
++#if TARGET_OS_IPHONE
++// The route or its configuration changed: ask the session again for the
++// channels this output wanted, if the route offers more of them now
++// ("avf route channels"). p->queue only.
++static void route_changed(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (!p->route_want)
++        return;
++    @autoreleasepool {
++        AVAudioSession *session = AVAudioSession.sharedInstance;
++        int in_use = (int)session.outputNumberOfChannels;
++        int offered = (int)session.maximumOutputNumberOfChannels;
++        int ask = avf_route_ask_again(&p->route_again, in_use, offered, p->route_want,
++                                      p->spdif, mp_time_ns());
++        if (!ask)
++            return;
++        NSError *err = nil;
++        bool asked = [session setPreferredOutputNumberOfChannels:ask error:&err];
++        MP_INFO(ao, "audio route: it offers %d output channels now, with %d in "
++                "use and %d wanted; asked for %d%s%s\n", offered, in_use,
++                p->route_want, ask, asked ? "" : ", refused: ",
++                asked ? "" : err ? err.localizedDescription.UTF8String : "unknown error");
++    }
++}
++#endif
++
+ static void pcm_restart(struct ao *ao, NSString *notification)
+ {
+     struct priv *p = ao->priv;
+@@ -2345,6 +2421,10 @@ static void pcm_restart(struct ao *ao, NSString *notification)
+     MP_VERBOSE(ao, "notification name: %s\n", name);
+     talloc_free(name);
+ 
++#if TARGET_OS_IPHONE
++    // (The renderer's output changed: so may what the route offers have.)
++    route_changed(ao);
++#endif
+     if (!p->pcm_started && !p->pcm_eof)
+         return;
+     bool again = p->pcm_running && p->pcm_sched_at &&
+@@ -2399,6 +2479,14 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+         [name release];
+     });
+ }
++- (void)handleRouteChange {
++#if TARGET_OS_IPHONE
++    dispatch_async(queue, ^{
++        if (self->ao)
++            route_changed(self->ao);
++    });
++#endif
++}
+ - (void)dealloc {
+     dispatch_release(queue);
+     [super dealloc];
+@@ -2440,6 +2528,7 @@ static void avp_session_event(struct ao *ao, NSString *name, NSDictionary *info)
+                    "output channels\n", (unsigned long)reason,
+                    port ? port.portType.UTF8String : "none",
+                    (long)AVAudioSession.sharedInstance.maximumOutputNumberOfChannels);
++        route_changed(ao);
+     }
+     avp_stall_hold(&p->avp_stall);
+     if (p->item && p->avp_playing && p->avp_rate_applied && p->player.rate == 0) {
+@@ -2694,6 +2783,9 @@ static int init(struct ao *ao)
+     int max_channels = ao_avfoundation_max_output_channels(ao, want_channels);
+     ao_avfoundation_set_output_channels(ao, spdif ? max_channels
+                                                   : MPMIN(max_channels, want_channels));
++    // For a route that offers more later (route_changed()).
++    p->route_want = want_channels;
++    p->route_again = (struct avf_route_again){0};
+ #endif
+ 
+     if ((p->queue = dispatch_queue_create(
+@@ -2923,6 +3015,14 @@ static int init(struct ao *ao)
+     observer->tokens[1] = [[center
+         addObserverForName:AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification
+                     object:p->renderer queue:nil usingBlock:restart] retain];
++#if TARGET_OS_IPHONE
++    observer->tokens[2] = [[center
++        addObserverForName:AVAudioSessionRouteChangeNotification
++                    object:AVAudioSession.sharedInstance queue:nil
++                usingBlock:^(NSNotification *notification) {
++            [observer handleRouteChange];
++        }] retain];
++#endif
+ 
+     return CONTROL_OK;
+ 

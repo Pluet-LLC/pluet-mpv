@@ -270,3 +270,24 @@
 0399-moltenvk-keep-the-layer-while-the-context-lives.patch
 # 0316's enhancement layer kind is carried on for every frame.
 0400-video-dolby-vision-el-kind-follows-the-frames.patch
+# Host mode: after a pause the picture's clock starts when the sound goes on
+# (the core's plan for the next frame, VOCTRL_FRAME_PLAN), so the queued
+# frames are not shown ahead of it (test_avf_host_clock.sh).
+0406-avfoundation-host-mode-picture-goes-on-with-the-sound.patch
+# The PCM sink's end of the stream when its clock stands still for 3 s
+# (test_ao_avfoundation_pcm.sh).
+0407-ao-avfoundation-the-end-of-a-stream-whose-clock-stands-still.patch
+# A compressed stream that does not play: three items, then the output opened
+# again for the compressed stream with longer waits; PCM only on an error
+# (test_ao_avfoundation_stall.sh, test_ao_avfoundation_fallback.sh).
+0408-ao-avfoundation-a-compressed-stream-that-does-not-play.patch
+# The session's output channels asked for again when the route offers more
+# later (test_avf_route_channels.sh).
+0409-ao-avfoundation-ask-for-the-channels-again.patch
+# Apple keeps 0025's two keyframes and no limit of time for a failing hwdec;
+# 64 MiB of packets kept for the decoder that takes over
+# (test_hwdec_recovery.sh).
+0411-vd-lavc-apple-hwdec-recovery-defaults-and-64-mib-kept.patch
+# sink_note() reads nothing when verbose lines are not read; the player's
+# resume latency in the log; the thread of --sub-picture-text-callback.
+0412-avfoundation-sink-notes-resume-log-text-callback-thread.patch

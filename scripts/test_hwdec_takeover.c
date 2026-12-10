@@ -239,6 +239,7 @@ static void mp_image_unrefp(struct mp_image_ **i) {}
 
 #include "hwdec_takeover_defs.inc"
 #include "hwdec_takeover.inc"
+#include "recover_defaults.inc"
 
 static const struct hwdec_opts defaults = {
 #include "defaults.inc"
@@ -360,8 +361,67 @@ static bool clean(const struct result *r)
     return r->garbage == 0 && r->repeats == 0 && r->backwards == 0;
 }
 
+// 0411: with Apple's defaults (test_hwdec_recovery.sh builds them with
+// -DHWDEC_TEST_APPLE) the hardware is given two keyframes, however far they
+// are; the decoder that takes over still starts at a keyframe.
+static int apple_main(void)
+{
+    CHECK(defaults.software_fallback == 3 && defaults.recover_keyframes == 2 &&
+          defaults.recover_max_frames == 240 && defaults.recover_max_time == 0,
+          "Apple's defaults are 3 errors, 2 keyframes, 240 frames, no limit of time");
+    struct stream film = { .frames = 480, .gop = 48, .packet_len = 100000 };
+    struct result r;
+
+    // One picture the hardware refuses: over at the next keyframe.
+    fail_from = 100, heal_at = 101;
+    r = play(film, defaults);
+    CHECK(r.fallbacks == 0 && r.hw_at_end && clean(&r) && missing(&r, 0, 480) == 44,
+          "Apple: one refused picture is no fallback (%d missing)", missing(&r, 0, 480));
+    // A keyframe that fails once and a hardware decoder that is whole again
+    // at the next: it stays (one keyframe gave it up for the rest of the file).
+    fail_from = 100, heal_at = 150;
+    r = play(film, defaults);
+    CHECK(r.fallbacks == 0 && r.hw_at_end && clean(&r) && missing(&r, 0, 480) == 192 - 100,
+          "Apple: a failed keyframe is not the end of the hardware decoder (%d fallbacks, %d missing)",
+          r.fallbacks, missing(&r, 0, 480));
+    // It fails for good: given up at the second keyframe, where the software
+    // decoder starts, with that keyframe.
+    fail_from = 100, heal_at = INT_MAX;
+    r = play(film, defaults);
+    CHECK(r.fallbacks == 1 && !r.hw_at_end && clean(&r) && r.first_sw == 192 && r.hw_errors == 93 &&
+          missing(&r, 192, 480) == 0,
+          "Apple: given up at the second keyframe, which the software decoder shows (first %d, %d errors)",
+          r.first_sw, r.hw_errors);
+    // A keyframe every 10 seconds: it is waited for (no 2 seconds), and one
+    // refused picture is no fallback there either.
+    struct stream sparse = { .frames = 720, .gop = 240, .packet_len = 100000 };
+    fail_from = 300, heal_at = 301;
+    r = play(sparse, defaults);
+    CHECK(r.fallbacks == 0 && r.hw_at_end && missing(&r, 0, 720) == 180,
+          "Apple: a far keyframe is waited for (%d fallbacks, %d missing)", r.fallbacks, missing(&r, 0, 720));
+    // With no keyframe in reach, --hwdec-recover-max-frames; the software
+    // decoder then starts at the keyframe before, and nothing is missing.
+    struct stream sparser = { .frames = 960, .gop = 480, .packet_len = 100000 };
+    fail_from = 100, heal_at = INT_MAX;
+    r = play(sparser, defaults);
+    CHECK(r.fallbacks == 1 && r.hw_errors == 240 && r.count == 960 && clean(&r),
+          "Apple: then --hwdec-recover-max-frames (%d errors, %d shown)", r.hw_errors, r.count);
+    // No more than 64 MiB is kept for the decoder that takes over.
+    struct stream huge = { .frames = 720, .gop = 240, .packet_len = 2u << 20 };
+    fail_from = heal_at = INT_MAX;
+    r = play(huge, defaults);
+    CHECK(HWDEC_GOP_MAX_BYTES == 64u << 20 && r.most_kept == 32 && r.count == 720,
+          "at most 64 MiB of packets are kept (%d packets of 2 MiB)", r.most_kept);
+
+    printf(failures ? "%d FAILED\n" : "hwdec takeover (Apple's defaults): all checks passed\n", failures);
+    return failures ? 1 : 0;
+}
+
 int main(void)
 {
+#ifdef HWDEC_TEST_APPLE
+    return apple_main();
+#endif
     CHECK(defaults.software_fallback == 3 && defaults.recover_keyframes == 1 &&
           defaults.recover_max_frames == 240 && defaults.recover_max_time == 2.0,
           "the defaults are 3 errors, 1 keyframe, 240 frames, 2 seconds");
@@ -470,12 +530,13 @@ int main(void)
     CHECK(r.fallbacks == 1 && r.hw_errors == 3 && r.count == 480 && clean(&r) && r.first_sw == 0,
           "a decoder that fails from the start (%d shown)", r.count);
 
-    // More since the keyframe than is kept (192 MiB, 4096 packets): the
-    // next decoder waits for a keyframe, as it did before.
+    // More since the keyframe than is kept (64 MiB since 0411, 192 MiB
+    // before; 4096 packets): the next decoder waits for a keyframe, as it
+    // did before.
     struct stream huge = { .frames = 720, .gop = 240, .packet_len = 2u << 20 };
     fail_from = 300, heal_at = INT_MAX;
     r = play(huge, defaults);
-    CHECK(r.fallbacks == 1 && r.garbage > 0 && r.most_kept == 96 && !r.shown[300] && r.shown[480],
+    CHECK(r.fallbacks == 1 && r.garbage > 0 && r.most_kept == 32 && !r.shown[300] && r.shown[480],
           "too much to keep (%d packets kept at most)", r.most_kept);
     struct stream endless = { .frames = 5000 < MAX_FRAMES ? 5000 : MAX_FRAMES, .gop = 100000, .packet_len = 100 };
     fail_from = heal_at = INT_MAX;

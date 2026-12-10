@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Behavioral test for the PCM sink of ao_avfoundation, against a real
 # AVSampleBufferAudioRenderer and its synchronizer, which are given silence
-# (patches 0366 to 0368 and 0371): test_ao_avfoundation_pcm.m includes the patched
+# (patches 0366 to 0368, 0371 and 0407): test_ao_avfoundation_pcm.m includes the patched
 # audio/out/ao_avfoundation.m and drives it the way mpv's core does.
 # - The renderer is asked for data only while the core has the sink playing:
 #   nothing is read through a pause or (but every 10 ms) an underrun, where
@@ -10,7 +10,8 @@
 #   due as far ahead as the clock is started at a start (0366).
 # - The end of the stream is told the core when the clock has reached it, not
 #   when EOF was read, also across a pause; not at all when more sound came
-#   first, or a stop (0367).
+#   first, or a stop (0367). A clock that stands still short of the end for
+#   3 s with the driver's clock started is the end too, with a warning (0407).
 # - Every layout is given the renderer under a standard tag, whose channels
 #   are where mpv has them and are none of the "surround direct" ones;
 #   5.1(side) as it is, 7.1 and 6.1 reordered, others reduced (0368).

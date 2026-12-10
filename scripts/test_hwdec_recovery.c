@@ -25,6 +25,8 @@ static void hwdec_gop_requeue(struct mp_filter *vd) {}
 
 #include "handle_err.inc"
 
+#include "recover_defaults.inc"
+
 static const struct hwdec_opts defaults = {
 #include "defaults.inc"
 };
@@ -54,6 +56,19 @@ static int frames_to_fallback(struct hwdec_opts opts, bool notified, int gop, in
 
 int main(void)
 {
+#ifdef HWDEC_TEST_APPLE
+    // 0411: Apple's defaults are 0025's. Two keyframes, no limit of time.
+    CHECK(defaults.software_fallback == 3 && defaults.recover_keyframes == 2 &&
+          defaults.recover_max_frames == 240 && defaults.recover_max_time == 0,
+          "Apple's defaults %d/%d/%d/%g are not 3/2/240/0", defaults.software_fallback,
+          defaults.recover_keyframes, defaults.recover_max_frames, defaults.recover_max_time);
+    CHECK(frames_to_fallback(defaults, false, 0, 1000) == 3, "Apple: probing");
+    CHECK(frames_to_fallback(defaults, true, 24, 1000) == 48,
+          "Apple: two keyframes: %d", frames_to_fallback(defaults, true, 24, 1000));
+    CHECK(frames_to_fallback(defaults, true, 0, 1000) == 240, "Apple: ceiling");
+    printf(failures ? "%d FAILED\n" : "hwdec recovery (Apple's defaults): all checks passed\n", failures);
+    return failures ? 1 : 0;
+#endif
     // (0373 made it one keyframe: the decoder that takes over starts at it.)
     CHECK(defaults.software_fallback == 3 && defaults.recover_keyframes == 1 &&
           defaults.recover_max_frames == 240,

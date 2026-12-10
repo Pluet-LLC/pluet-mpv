@@ -1,0 +1,72 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:50:00 +0000
+Subject: [PATCH] tls_openssl: Apple's trust check may fetch a missing
+ intermediate
+
+The system trust check (0303, 0392) ran without network access, so that it
+could not block. A server that leaves an intermediate certificate out of
+its chain (browsers and the system's own loader fetch it by the leaf's AIA
+address) was refused: the stream did not open, where Safari and AVPlayer
+play it.
+
+When the check without the network refuses a chain, and not for the host
+name or the certificate's dates, it is run once more with the fetch
+allowed. That is on the thread that opens the connection, never the main
+thread, and the interrupt callback is asked before it, so a stream that was
+closed is not waited for. What is trusted is unchanged: the system's roots
+for the host name or address.
+---
+ libavformat/tls_openssl.c | 32 ++++++++++++++++++++++++++++----
+ 1 file changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
+index d8e794a..628cd82 100644
+--- a/libavformat/tls_openssl.c
++++ b/libavformat/tls_openssl.c
+@@ -926,11 +926,23 @@ fail:
+  * put there. Accepted only if SecTrust accepts it for this host; an expired
+  * certificate, a wrong host or an unknown root still fails both checks. A CA
+  * file, when one is given, is the whole of what is trusted: the system is not
+- * asked then. The evaluation fetches nothing over the network (missing
+- * intermediates, revocation), so it never waits on a server; it runs on the
+- * thread opening the stream, never the main thread, and not at all once the
+- * caller has broken the open off.
++ * asked then. The first evaluation fetches nothing over the network, so a
++ * chain the device can check by itself never waits on a server. A server that
++ * leaves out an intermediate certificate (the system's own clients fetch it
++ * from the address the certificate names, which is how the app's own requests
++ * reach such a server) was refused by that: a chain refused for anything but
++ * its name or its dates is evaluated once more with fetching allowed. It
++ * runs on the thread opening the stream, never the main thread, and neither
++ * evaluation is started once the caller has broken the open off.
+  */
++static int sectrust_refusal_is_final(CFErrorRef err)
++{
++    CFIndex code = err ? CFErrorGetCode(err) : 0;
++    // No certificate fetched changes these.
++    return code == errSecHostNameMismatch || code == errSecCertificateExpired ||
++           code == errSecCertificateNotValidYet;
++}
++
+ static int sectrust_accepts(URLContext *h, X509_STORE_CTX *store_ctx, const char *host)
+ {
+     X509 *leaf = X509_STORE_CTX_get0_cert(store_ctx);
+@@ -979,6 +991,18 @@ static int sectrust_accepts(URLContext *h, X509_STORE_CTX *store_ctx, const char
+         ff_check_interrupt(&h->interrupt_callback))
+         goto done;
+     ok = SecTrustEvaluateWithError(trust, &err);
++    if (!ok && !sectrust_refusal_is_final(err) &&
++        SecTrustSetNetworkFetchAllowed(trust, true) == errSecSuccess &&
++        !ff_check_interrupt(&h->interrupt_callback))
++    {
++        av_log(h, AV_LOG_VERBOSE, "TLS: the system trust check refused %s with what "
++               "the server sent; once more, fetching what is missing\n",
++               host ? host : "the server");
++        if (err)
++            CFRelease(err);
++        err = NULL;
++        ok = SecTrustEvaluateWithError(trust, &err);
++    }
+     if (!ok && err) {
+         CFStringRef desc = CFErrorCopyDescription(err);
+         char buf[256] = "";

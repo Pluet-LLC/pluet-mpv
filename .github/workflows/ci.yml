@@ -141,6 +141,8 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_audio_passthrough_fallback.sh', str(dest)], check=True)
                 # The passthrough sink's stall watchdog on a fake clock.
                 subprocess.run(['bash', 'scripts/test_ao_avfoundation_stall.sh', str(dest)], check=True)
+                # 0409: the session's channels asked for again at a route change.
+                subprocess.run(['bash', 'scripts/test_avf_route_channels.sh', str(dest)], check=True)
                 # 0362: a speed change cut in without a break.
                 subprocess.run(['bash', 'scripts/test_speed_splice.sh', str(dest)], check=True)
                 # The OSD's subtitle schedule query outside osd->lock (series.common).
@@ -154,7 +156,7 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_hwdec_recovery.sh', str(dest)], check=True)
                 # vo_avfoundation's vsync snap on synthetic clocks (0307).
                 subprocess.run(['bash', 'scripts/test_avf_vsync_snap.sh', str(dest)], check=True)
-                # 0391/0392: host mode's clock over a pause, a resume and a seek.
+                # 0391/0392/0406: host mode's clock over a pause, a resume and a seek.
                 subprocess.run(['bash', 'scripts/test_avf_host_clock.sh', str(dest)], check=True)
                 # 0394: the buffer format of a full range software frame.
                 subprocess.run(['bash', 'scripts/test_avf_upload_format.sh', str(dest)], check=True)
