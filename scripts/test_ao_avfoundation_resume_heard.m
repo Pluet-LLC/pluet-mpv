@@ -147,7 +147,14 @@ static void *run(void *arg)
                    "time off by %+.3f ms\n", n, (at - resumed) / 1e6, looks,
                    (pos - pos0) / 1e6, worst, (reached - plan) / 1e6);
         }
+        // A pause while it is waited for takes the wait back, as the driver's.
         [player setRate:0];
+        usleep(300000);
+        struct avp_sound_wait w = {0};
+        avp_sound_wait_begin(&w, host_ns(), playhead_ns(item), 4000 * MS);
+        avp_sound_wait_end(&w);
+        CHECK(avp_sound_wait_check(&w, host_ns(), playhead_ns(item), runs(item)) == AVP_SOUND_IDLE,
+              "a wait that was taken back went on");
     }
     printf(failures ? "%d FAILED\n" : "ao_avfoundation resume heard: ok\n", failures);
     exit(failures ? 1 : 0);
