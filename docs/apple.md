@@ -145,8 +145,9 @@ it ahead. From the resume until the playhead is seen to go on (the item's
 timebase, looked at every 5 ms) the sink tells the core that its sound waits:
 `vo_avfoundation` in host mode holds the frame of the pause, takes no new
 frame, and then starts its clock by the time the core works out from the
-playhead that plays, as far on as the sound already is. No setting holds a
-time for it. The wait is bounded by the watchdog's own time (the stall
+playhead that plays, as far on as the sound already is, though never past the
+next queued frame, so none is left out. A frame step does not wait for it. No
+setting holds a time for it. The wait is bounded by the watchdog's own time (the stall
 timeout, or the 2 s of an item that is still starting): after it the picture
 starts as it did before, and the restart, the new item and the output opened
 again follow as described above. A pause, a seek or a stop in between takes

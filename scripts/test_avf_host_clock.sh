@@ -9,7 +9,9 @@
 # a seek keep their spacing; a seek, a frame step and a redraw while paused
 # show at once, the redraw without skipping what is queued. A compressed
 # stream's resume (0413): the clock stands until the sound is heard to go on,
-# however long the player takes, and goes on where the sound is. Pass an
+# however long the player takes, and goes on where the sound is, no further
+# than the next queued frame (none is left out), also when the core's first
+# frame after the wait comes before the VO is told that it is over. Pass an
 # already-patched mpv tree for offline use; otherwise fetch and patch the
 # pinned source.
 set -euo pipefail

@@ -56,6 +56,16 @@ static void reset_vsync_timings(struct vo *vo) { (void)vo; }
 
 #include "vo_plan_held.inc"
 
+// --- The player's side, with player/core.h's names.
+struct MPContext {
+    struct ao *ao;
+    struct vo *video_out;
+    bool display_sync_active;
+    int step_frames;
+};
+
+#include "update_vo_sound_wait.inc"
+
 // The VO thread's turn (vo_thread()): what it tells the driver.
 struct told { bool held_sent, held, plan_sent; int64_t plan; };
 static struct told vo_thread_turn(struct vo *vo)
@@ -298,6 +308,59 @@ int main(void)
         CHECK(told.plan_sent && told.plan == t0 + 60 * MS, "with the first plan after it told");
         pthread_mutex_destroy(&in.lock);
     }
+
+    // The driver says whether it waits for the sound under the lock.
+    {
+        struct vo_internal in = {.timing_offset = 128 * MS};
+        pthread_mutex_init(&in.lock, NULL);
+        struct vo vo = {.in = &in, .config_ok = true};
+        now_ns = t0;
+        vo_set_frame_plan_held(&vo, true);
+        CHECK(vo_is_ready_for_frame(&vo, t0 + 50 * MS),
+              "a driver that has not said it waits for the sound takes its frames");
+        vo_set_waits_for_sound(&vo, true);
+        CHECK(vo.waits_for_sound && !vo_is_ready_for_frame(&vo, t0 + 50 * MS),
+              "once it says so it takes no timed frame while the plans are held");
+        CHECK(!pthread_mutex_trylock(&in.lock), "(the lock is given back)");
+        pthread_mutex_unlock(&in.lock);
+        pthread_mutex_destroy(&in.lock);
+    }
+
+    // The player: the plans are held while the sound waits, not for frames
+    // timed by the display, and not for a frame step.
+    {
+        struct buffer_state bs = {0};
+        struct ao ao = {.buffer_state = &bs, .wakeup_cb = wake_core};
+        struct vo_internal in = {.timing_offset = 128 * MS};
+        pthread_mutex_init(&in.lock, NULL);
+        struct vo vo = {.in = &in, .config_ok = true, .waits_for_sound = true};
+        struct MPContext mpctx = {.ao = &ao, .video_out = &vo};
+        ao_set_sound_waits(&ao, true);
+        update_vo_sound_wait(&mpctx);
+        CHECK(vo_frame_plan_held(&vo), "the sound waits: the plans are held");
+        mpctx.step_frames = 1;
+        update_vo_sound_wait(&mpctx);
+        CHECK(!vo_frame_plan_held(&vo) && vo_is_ready_for_frame(&vo, t0 + 50 * MS),
+              "a frame step does not wait for the sound: its frame is taken");
+        mpctx.step_frames = 0;
+        update_vo_sound_wait(&mpctx);
+        CHECK(vo_frame_plan_held(&vo), "(after the step the wait holds again)");
+        mpctx.display_sync_active = true;
+        update_vo_sound_wait(&mpctx);
+        CHECK(!vo_frame_plan_held(&vo), "frames timed by the display are not held");
+        mpctx.display_sync_active = false;
+        ao_set_sound_waits(&ao, false);
+        update_vo_sound_wait(&mpctx);
+        CHECK(!vo_frame_plan_held(&vo), "the end of the wait ends the hold");
+        mpctx.video_out = NULL;
+        update_vo_sound_wait(&mpctx);
+        pthread_mutex_destroy(&in.lock);
+    }
+
+    // The picture's own limit is past the longest the output waits.
+    CHECK(VO_SOUND_WAIT_MS > AO_LONGEST_WAIT_MS,
+          "the picture waits %d ms at most, the output up to %d ms",
+          VO_SOUND_WAIT_MS, AO_LONGEST_WAIT_MS);
 
     printf(failures ? "%d FAILED\n" : "avp sound wait: all checks passed\n", failures);
     return failures ? 1 : 0;
