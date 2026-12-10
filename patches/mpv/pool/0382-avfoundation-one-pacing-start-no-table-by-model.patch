@@ -1,0 +1,489 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:20:00 +0000
+Subject: [PATCH] vo_avfoundation: one start point for the enqueue pacing, no
+ table by model
+
+The point of the refresh a frame is handed over at (0307) had a table by
+model: "AppleTV6,2" (the 1st generation Apple TV 4K) started at 0.05, 0.25
+or 0.42 of a refresh by display mode, its saved points were refused outside
+ranges per mode, and every other device took the 2nd generation's 0.42
+(0351, 0352, 0356, 0358). The numbers stood for something that is not
+understood: why a hand-over in one part of the refresh costs a frame. The
+layer's internals are not documented, the two models' bands nearly
+complement each other, and nothing in this code says which a third device
+has. That cannot be settled without a device, so:
+
+- The table is gone. A display mode starts at one point on every device
+  (avf_vsync_pace_first()): 0.30 of a refresh of 30 ms or more (12.5 ms at
+  23.976 Hz, between the two measured bands), 0.42 of a shorter one (8.4 ms
+  at 50 Hz, measured clean on the 1st generation; 7.0 ms at 59.94, where the
+  2nd generation is clean and the 1st was only measured up to 4.2 ms, clean
+  there). From there the search that was already there moves it on the
+  layer's own dropped count, and what it holds is saved per display mode.
+- A point is held as clean only on windows at one frame per refresh. A
+  frame that comes a refresh early at two refreshes a frame is no drop, so
+  29.97 fps on 59.94 Hz called points clean that then dropped 2% at 59.94
+  fps: what 0358's ranges were for. Drops still count at any cadence.
+- The pace file's lines are "pace3": "pace2" lines hold points taken as
+  clean that way, and the table's starts; they are neither read nor kept.
+
+The recorder logs what could say why, to be read on the device where it
+happens. With every 5 s window and with every dump on a rise of the layer's
+dropped count, "vsync-snap layer: ...":
+- delay: the rise of AVVideoPerformanceMetrics.totalAccumulatedFrameDelay.
+  A frame dropped for coming too late for its refresh has the one before it
+  shown late; one lost otherwise does not.
+- optimized: frames shown without the compositor
+  (numberOfFramesDisplayedUsingOptimizedCompositing), and corrupted ones.
+- link: how late after the refresh instant the display link's callback ran
+  on the main thread, mean and worst.
+- call: what -enqueueSampleBuffer: took, mean and worst; per frame too
+  ("enq 17.52+85": 85 us).
+- promise: whether --avfoundation-expect-monotonic was in force.
+
+scripts/test_avf_vsync_snap.sh: the two models from the common start at
+23.976, 59.94 and 50 Hz; windows at two refreshes a frame; the pace3 file;
+the new lines' lengths. Its cases of the per-model starts and ranges are
+gone with them.
+---
+ video/out/vo_avfoundation.m | 243 +++++++++++++++++++++++++++++++------------
+ 1 file changed, 176 insertions(+), 67 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index c8f8dd4..7157183 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -1423,6 +1423,7 @@ static bool avf_osd_slot_ahead(int64_t now_ns, int64_t point_ns, int64_t period_
+     int slot;               // refreshes since the last enqueue (-1: unknown)
+     int step;               // refreshes from the last frame's stamp
+     float osd_ms;           // its OSD sample's enqueue time, 0: none
++    int32_t call_us;        // what the video sample's enqueue call took
+     int flags;
+ };
+ 
+@@ -1480,7 +1481,7 @@ static int avf_rec_format(const struct avf_rec_frame *f, int drop_no, char *buf,
+         flags[nf] = '\0';
+     return snprintf(buf, size,
+         "vsync-snap drop #%d f %u pos %.3f %c %dx%d gap %.1f start %.1f luma %d "
+-        "make %d wait %.1f+%.2f enq %.2f lead %.1f rdy %.1f slot %d step %d osd %.1f %s",
++        "make %d wait %.1f+%.2f enq %.2f+%d lead %.1f rdy %.1f slot %d step %d osd %.1f %s",
+         (int)avf_rec_clamp(drop_no, 0, 99999), (unsigned)(f->serial % 10000000u),
+         avf_rec_clamp(f->pos_ms / 1000.0, -99999, 99999),
+         types[f->type >= 1 && f->type <= 3 ? f->type : 0],
+@@ -1488,7 +1489,8 @@ static int avf_rec_format(const struct avf_rec_frame *f, int drop_no, char *buf,
+         avf_rec_clamp(f->gap_ms, -999, 9999), avf_rec_clamp(f->start_ms, -99, 999),
+         (int)avf_rec_clamp(f->luma_us, 0, 999999), (int)avf_rec_clamp(f->make_us, 0, 999999),
+         avf_rec_clamp(f->wait_ms, -99, 999), avf_rec_clamp(f->over_us / 1000.0, -99, 999),
+-        avf_rec_clamp(f->enq_ms, -99, 999), avf_rec_clamp(f->lead_ms, -999, 9999),
++        avf_rec_clamp(f->enq_ms, -99, 999), (int)avf_rec_clamp(f->call_us, 0, 99999),
++        avf_rec_clamp(f->lead_ms, -999, 9999),
+         avf_rec_clamp(f->ready_ms, -99, 999), (int)avf_rec_clamp(f->slot, -1, 99),
+         (int)avf_rec_clamp(f->step, -99, 99), avf_rec_clamp(f->osd_ms, 0, 999), flags);
+ }
+@@ -1521,6 +1523,44 @@ static int avf_rec_format_header(const struct avf_rec_header *h, char *buf, size
+         h->after_seek ? "(after a seek)" : h->shown < h->kept ? "newest shown" : "all shown");
+ }
+ 
++// What the layer and the display link said besides the dropped count, since
++// the window began: what could tell why a hand-over costs a frame.
++//   - delay: the rise of the layer's total frame delay (frames shown after
++//     their stamps: AVVideoPerformanceMetrics.totalAccumulatedFrameDelay). A
++//     frame dropped because it came too late for its refresh has the frame
++//     before it shown late; one the layer lost otherwise has not;
++//   - optimized: frames the layer showed without the compositor;
++//   - link: how long after a refresh instant the display link's callback ran
++//     on the main thread (what else the app's main thread and the render
++//     server were at);
++//   - call: what the enqueue call took on the VO thread;
++//   - promise: whether the renderer was told the stamps only rise
++//     (--avfoundation-expect-monotonic), which is leave to hand frames on
++//     without holding them back for an earlier one that may still come.
++struct avf_rec_layer {
++    double delay_ms;
++    int64_t shown, optimized, corrupted;
++    double link_avg_ms, link_max_ms;
++    int link_n;
++    double call_avg_us, call_max_us;
++    bool promise;
++};
++
++static int avf_rec_format_layer(const struct avf_rec_layer *l, char *buf, size_t size)
++{
++    return snprintf(buf, size,
++        "vsync-snap layer: delay %+.2f ms, optimized %lld of %lld, corrupted %lld; "
++        "link %.2f avg %.2f max ms late (%d); call %.0f avg %.0f max us; promise %s",
++        avf_rec_clamp(l->delay_ms, -99999, 99999),
++        (long long)avf_rec_clamp((double)l->optimized, -1, 9999999),
++        (long long)avf_rec_clamp((double)l->shown, -1, 9999999),
++        (long long)avf_rec_clamp((double)l->corrupted, -1, 9999999),
++        avf_rec_clamp(l->link_avg_ms, 0, 999), avf_rec_clamp(l->link_max_ms, 0, 999),
++        (int)avf_rec_clamp(l->link_n, 0, 99999),
++        avf_rec_clamp(l->call_avg_us, 0, 99999), avf_rec_clamp(l->call_max_us, 0, 99999),
++        l->promise ? "yes" : "no");
++}
++
+ // Dumps are limited to one per 3 s and 12 a minute; the rest are counted.
+ struct avf_rec_limit {
+     int64_t last_ns;
+@@ -1557,8 +1597,9 @@ static bool avf_rec_allow(struct avf_rec_limit *l, int64_t now_ns)
+ //     8 ms (across the instant), none from 8.6 to 39 (25,182 frames at 21
+ //     to 22 ms).
+ // The two bands nearly complement each other. So the point starts from the
+-// device's own (the VO's table, or the one this search saved for the display
+-// mode) and moves only on the layer's own evidence, one bin of a 24th of a
++// one this search saved for the display mode, else from one that was clean
++// on both (avf_vsync_pace_first()), and moves only on the layer's own
++// evidence, one bin of a 24th of a
+ // refresh at a time (1.7 ms at 23.976 Hz), and never back into a bin it
+ // has measured, but to rest on the best (avf_vsync_pace_move()):
+ //   - bad: 4 drops and 3% in one 5 s window, or 4 drops within 1,200
+@@ -1789,6 +1830,12 @@ static int avf_vsync_pace_feed(struct avf_vsync_pace *s, int64_t shown,
+     int slot_marks;
+     float slot_at_s[AVF_PACE_SLOT_MARKS];
+     double len_s;
++    // Not one frame per refresh. A frame that comes a refresh early at two
++    // refreshes a frame is no drop: 29.97 on 59.94 was held as clean at a
++    // point where 1% of its frames came early, and 59.94 fps then started
++    // there and dropped 2%. Such a window can show a point to be bad, never
++    // clean.
++    bool off_cadence;
+ };
+ 
+ // A drop seen this long around a subtitle enqueue (from 0.5 s before it to
+@@ -1836,7 +1883,9 @@ static double avf_pace_clear_share(double len_s, const float *at_s, int n)
+ //     for 25 s with the point unmoved.);
+ //   - drops beside a subtitle enqueue are set aside (*excused), unless the
+ //     drop marks overflowed: that many is a bad point whatever the
+-//     subtitles do.
++//     subtitles do;
++//   - a window without drops at another cadence than one frame per refresh
++//     says nothing (off_cadence).
+ // Returns as avf_vsync_pace_feed().
+ static int avf_vsync_pace_judge(struct avf_vsync_pace *s,
+                                 const struct avf_pace_window *w, int *excused)
+@@ -1871,49 +1920,38 @@ static int avf_vsync_pace_judge(struct avf_vsync_pace *s,
+     int64_t shown = w->shown + ex;
+     if (w->slot_marks > 0)
+         shown = (int64_t)(shown * clear);
++    if (w->off_cadence && w->dropped - out - ex <= 0)
++        return 0;
+     return avf_vsync_pace_feed(s, shown, w->dropped - out - ex);
+ }
+ 
+-// The point a device starts from when nothing was saved for it and the mode,
+-// and the way the search walks from it first (*dir). The 1st generation Apple
+-// TV 4K (AppleTV6,2) takes hand-overs near the display link's instant. At
+-// 23.976 Hz: 0.05 (2.1 ms past it), its band about 20 to 36 ms, clean from
+-// about 37 ms round to 19, 36 to 41 unmeasured; it walks later first, towards
+-// the 4.8 ms measured clean, not earlier into the unmeasured stretch. At
+-// 59.94 Hz it is not the same share of the refresh, nor the same time
+-// (59.94 fps, 2026-12-01, frames dropped of those handed over there):
+-// 2.3% of 2,400 at 0.8 to 1.4 ms, 1.1% of 1,500 at 2.1, 0.4% of 2,400 at 2.8
+-// and of 900 at 3.5, 1 of 5,100 at 4.2 (0.25). Every other device starts at
+-// 0.42 (17.5 ms on 23.976 Hz; the 2nd generation is clean from 8.6 to 39 ms,
+-// and at 7.0 ms on 59.94 Hz) and walks earlier first.
+-// At 50 Hz (50 fps, the same device, 2026-12-01, by where the hand-overs were):
+-// 12% of 1,012 at 1 to 2 ms, 7% of 504 at 3.4, 2.9% of 1,516 at 4.2, 1.1% of 1,516
+-// at 5.0, 0.3% of 4,035 at 6, none of 504 at 6.6 and of 5,048 at 8.4 (0.42), none
+-// of 1,264 at 14.2, 0.1 to 0.5% at 15.8 and 16.7, 10% of 505 at 19.2; and at 25 fps
+-// 36% of the holds odd at 1 and 2 ms, 4% at 4.2, 2% at 6.0, none at 8.4.
+-static bool avf_vsync_pace_50hz(int64_t period_ns)
+-{
+-    return period_ns > 19500000 && period_ns < 20500000;
+-}
+-
+-static double avf_vsync_pace_first(bool first_gen, int64_t period_ns, int *dir)
+-{
+-    *dir = first_gen ? 1 : -1;
+-    if (!first_gen || avf_vsync_pace_50hz(period_ns))
+-        return 0.42;
+-    return period_ns < 17500000 ? 0.25 : 0.05;
+-}
+-
+-// Whether a saved point is one to start from. A frame that comes a refresh early
+-// at two refreshes a frame is no drop: 29.97 on 59.94 was held at the 1st
+-// generation's old point (1% of its frames early), as clean, and the points next
+-// to it drop as well (see above). What was measured there says nothing there.
+-// At 50 Hz what lies between the points that were clean is.
+-static bool avf_vsync_pace_saved(bool first_gen, int64_t period_ns, double phase)
+-{
+-    if (first_gen && avf_vsync_pace_50hz(period_ns))
+-        return phase > 0.32 && phase < 0.78;
+-    return !first_gen || period_ns >= 17500000 || phase <= 0 || phase >= 0.2;
++// The point a display mode starts from when nothing was saved for it, and the
++// way the search walks from it first (*dir). One for every device. The VO
++// had a table by model before (the 1st generation Apple TV 4K, AppleTV6,2,
++// at 0.05, 0.25 or 0.42 by mode, and its saved points refused by model and
++// range): that put numbers over what is not understood and left every other
++// device with the 2nd generation's point. Why a hand-over in one part of the
++// refresh costs a frame is not known (the layer's internals are not
++// documented; the recorder below logs what could say). What was measured on
++// the two models leaves a stretch that is clean on both in every mode:
++//   - 23.976 Hz: the 1st generation's band is about 20 to 36 ms past the
++//     instant (0.5% of frames at 17.2 ms, 0.06% at 4.8, none at 2.8), the
++//     2nd's 40 ms to 8 (none from 8.6 to 39);
++//   - 59.94 Hz (59.94 fps, 1st generation, 2026-12-01): 2.3% of 2,400 at 0.8 to
++//     1.4 ms, 1.1% of 1,500 at 2.1, 0.4% of 2,400 at 2.8 and of 900 at 3.5, 1 of
++//     5,100 at 4.2; the 2nd generation is clean at 7.0;
++//   - 50 Hz (50 fps, 1st generation, 2026-12-01): 12% of 1,012 at 1 to 2 ms, 7%
++//     of 504 at 3.4, 2.9% of 1,516 at 4.2, 1.1% of 1,516 at 5.0, 0.3% of 4,035 at
++//     6, none of 504 at 6.6 and of 5,048 at 8.4, none of 1,264 at 14.2, 0.1 to
++//     0.5% at 15.8 and 16.7, 10% of 505 at 19.2.
++// So: 0.30 of a refresh of 30 ms or more (12.5 ms at 23.976 Hz, between the
++// two bands), 0.42 of a shorter one (8.4 ms at 50 Hz; 7.0 at 59.94, which the
++// 1st generation was not measured at: clean at 4.2, its band from 16 on).
++// Where it is wrong the search moves it, and the pace file keeps the result.
++static double avf_vsync_pace_first(int64_t period_ns, int *dir)
++{
++    *dir = -1;
++    return period_ns >= 30000000 ? 0.30 : 0.42;
+ }
+ 
+ // The search's state as one line of text (no newline), for the VO to keep
+@@ -1954,11 +1992,12 @@ static bool avf_vsync_pace_parse(struct avf_vsync_pace *s, const char *text)
+ }
+ 
+ // --avfoundation-vsync-snap-pace-file: what auto pacing learned, one line
+-// per display mode, "pace2 <refresh period, us> <state>". Lines of other
++// per display mode, "pace3 <refresh period, us> <state>". Lines of other
+ // versions are neither read nor kept: "pace1" lines were written by a build
+ // that counted subtitle drops against the point, and hold points walked off
+-// clean ones (and clean ones marked bad).
+-#define AVF_PACE_FILE_TAG "pace2 "
++// clean ones (and clean ones marked bad); "pace2" lines hold points taken as
++// clean at two refreshes a frame, where a bad point does not show.
++#define AVF_PACE_FILE_TAG "pace3 "
+ 
+ static bool avf_vsync_pace_file_line(const char *line, long *us, const char **state)
+ {
+@@ -2393,6 +2432,10 @@ static void avf_phase_get(const struct avf_phase_stat *s, double period,
+     double lead_min, lead_max, lead_sum, pace_sum, pace_max, ready_sum, ready_max;
+     // The layer's own counts at the window's start (-1: none read yet).
+     int64_t layer_total0, layer_dropped0;
++    // The layer's other counts at the window's start (see avf_rec_layer), and
++    // what the video enqueue calls took in it.
++    int64_t layer_delay0_ns, layer_optimized0, layer_corrupted0;
++    int64_t call_sum_ns, call_max_ns;
+     // Frames sampled for cuts and stills, and what was found.
+     int sampled, cuts, stills, flats, unreadable;
+     bool frame_one_to_one;
+@@ -3794,6 +3837,13 @@ @interface MPVDisplayRefreshClock : NSObject {
+     // lock: the display layer's own counts (AVVideoPerformanceMetrics, tvOS
+     // and iOS 17.4, macOS 14.4), -1 until one has been read
+     int64_t layer_total, layer_dropped;
++    // lock: its total frame delay (ns) and its counts of frames shown without
++    // the compositor and of corrupted ones
++    int64_t layer_delay_ns, layer_optimized, layer_corrupted;
++    // lock: how late after their refresh instants the callbacks ran, since
++    // the VO last took them
++    int64_t cb_late_sum_ns, cb_late_max_ns;
++    int cb_n;
+     // Main thread only. A CADisplayLink (typed id: macOS has the class only
+     // from 14, and the engine deploys to 12).
+     id link;
+@@ -3834,10 +3884,16 @@ - (void)tick:(CADisplayLink *)sender
+     // runs below its duration's rate never confirms one, and the snap then
+     // stays off rather than snap to refreshes that are not there.
+     int64_t period = avf_refresh_measure(&run, vsync, nominal, TARGET_OS_TV);
++    int64_t late = mp_time_ns() - vsync;
+     os_unfair_lock_lock(&lock);
+     vsync_ns = vsync;
+     period_ns = period;
+     nominal_ns = nominal;
++    if (late >= 0) {
++        cb_late_sum_ns += late;
++        cb_late_max_ns = MPMAX(cb_late_max_ns, late);
++        cb_n++;
++    }
+     os_unfair_lock_unlock(&lock);
+ }
+ @end
+@@ -3982,6 +4038,11 @@ static void vsync_snap_ask_layer(struct priv *p, int64_t now)
+                     os_unfair_lock_lock(&clock->lock);
+                     clock->layer_total = metrics.totalNumberOfFrames;
+                     clock->layer_dropped = metrics.numberOfDroppedFrames;
++                    clock->layer_delay_ns =
++                        (int64_t)llround(metrics.totalAccumulatedFrameDelay * 1e9);
++                    clock->layer_optimized =
++                        metrics.numberOfFramesDisplayedUsingOptimizedCompositing;
++                    clock->layer_corrupted = metrics.numberOfCorruptedFrames;
+                     os_unfair_lock_unlock(&clock->lock);
+                 }
+                 [clock release];
+@@ -4002,6 +4063,43 @@ static void vsync_snap_layer_counts(struct priv *p, int64_t *total,
+     os_unfair_lock_unlock(&clock->lock);
+ }
+ 
++// The layer's other counts since the window began, and the display link's
++// lateness (taken: it starts again when the window ends).
++static void vsync_rec_layer_line(struct vo *vo, bool take)
++{
++    struct priv *p = vo->priv;
++    struct avf_vsync_stats *st = &p->vsync_stats;
++    MPVDisplayRefreshClock *clock = p->refresh_clock;
++    if (!clock || !mp_msg_test(vo->log, MSGL_V))
++        return;
++    os_unfair_lock_lock(&clock->lock);
++    int64_t total = clock->layer_total, delay = clock->layer_delay_ns;
++    int64_t optimized = clock->layer_optimized, corrupted = clock->layer_corrupted;
++    int64_t late_sum = clock->cb_late_sum_ns, late_max = clock->cb_late_max_ns;
++    int cb_n = clock->cb_n;
++    if (take) {
++        clock->cb_late_sum_ns = clock->cb_late_max_ns = 0;
++        clock->cb_n = 0;
++    }
++    os_unfair_lock_unlock(&clock->lock);
++    bool known = total >= 0 && st->layer_total0 >= 0 && total >= st->layer_total0;
++    struct avf_rec_layer l = {
++        .delay_ms = known ? (delay - st->layer_delay0_ns) / 1e6 : 0,
++        .shown = known ? total - st->layer_total0 : -1,
++        .optimized = known ? optimized - st->layer_optimized0 : -1,
++        .corrupted = known ? corrupted - st->layer_corrupted0 : -1,
++        .link_avg_ms = cb_n ? late_sum / (double)cb_n / 1e6 : 0,
++        .link_max_ms = late_max / 1e6,
++        .link_n = cb_n,
++        .call_avg_us = st->enq ? st->call_sum_ns / (double)st->enq / 1e3 : 0,
++        .call_max_us = st->call_max_ns / 1e3,
++        .promise = p->monotonic_told,
++    };
++    char line[256];
++    avf_rec_format_layer(&l, line, sizeof(line));
++    MP_VERBOSE(vo, "%s\n", line);
++}
++
+ static void vsync_pace_save(struct vo *vo);
+ static uint32_t subref_surface(CVPixelBufferRef buf);
+ 
+@@ -4053,6 +4151,7 @@ static void vsync_rec_dump(struct vo *vo, int64_t now, int rise, int64_t since_a
+     char line[256];
+     avf_rec_format_header(&h, line, sizeof(line));
+     MP_VERBOSE(vo, "%s\n", line);
++    vsync_rec_layer_line(vo, false);
+     for (int i = 0; i < h.shown; i++) {
+         avf_rec_format(avf_rec_newest(&p->rec, h.shown, i), p->rec_drops, line, sizeof(line));
+         MP_VERBOSE(vo, "%s\n", line);
+@@ -4069,10 +4168,22 @@ static void vsync_snap_report(struct vo *vo, int64_t now)
+     int64_t total, dropped;
+     vsync_snap_layer_counts(p, &total, &dropped);
+ 
++    int64_t layer_delay = 0, layer_optimized = 0, layer_corrupted = 0;
++    if (p->refresh_clock) {
++        MPVDisplayRefreshClock *clock = p->refresh_clock;
++        os_unfair_lock_lock(&clock->lock);
++        layer_delay = clock->layer_delay_ns;
++        layer_optimized = clock->layer_optimized;
++        layer_corrupted = clock->layer_corrupted;
++        os_unfair_lock_unlock(&clock->lock);
++    }
+     if (!st->window_start_ns) {
+         st->window_start_ns = now;
+         st->layer_total0 = total;
+         st->layer_dropped0 = dropped;
++        st->layer_delay0_ns = layer_delay;
++        st->layer_optimized0 = layer_optimized;
++        st->layer_corrupted0 = layer_corrupted;
+         p->vsync_layer_dropped_seen = dropped;
+         return;
+     }
+@@ -4123,6 +4234,7 @@ static void vsync_snap_report(struct vo *vo, int64_t now)
+             .slot_irregular = st->enq > 1 && st->period_ns > 0 &&
+                               st->lead_max - st->lead_min >= st->period_ns * 3 / 4.0,
+             .drop_marks = st->drop_marks,
++            .off_cadence = !st->frame_one_to_one,
+         };
+         for (int i = 0; i < st->drop_marks; i++) {
+             w.drop_at_s[i] = st->drop_at_s[i];
+@@ -4258,6 +4370,7 @@ static void vsync_snap_report(struct vo *vo, int64_t now)
+                    st->osd_enq_ns / (double)MPMAX(st->osd_enq, 1) / 1e6,
+                    st->osd_enq_max_ns / 1e6, osd_marks, st->slot_two, st->slot_empty,
+                    st->pace_excused, st->pace_irregular ? " (irregular)" : "");
++        vsync_rec_layer_line(vo, true);
+     }
+     // A line a minute, and at once for a window with an odd one in it.
+     if (!p->cadence_start_ns)
+@@ -4300,6 +4413,9 @@ static void vsync_snap_report(struct vo *vo, int64_t now)
+         .prev_shown = st->prev_shown,
+         .layer_total0 = total,
+         .layer_dropped0 = dropped,
++        .layer_delay0_ns = layer_delay,
++        .layer_optimized0 = layer_optimized,
++        .layer_corrupted0 = layer_corrupted,
+         .prev_osd_marks = st->osd_marks,
+         .prev_slot_marks = st->slot_marks,
+     };
+@@ -4667,18 +4783,6 @@ static void vsync_wait_until(int64_t at)
+     }
+ }
+ 
+-static bool vsync_first_gen(void)
+-{
+-#if TARGET_OS_TV
+-    char model[64] = {0};
+-    size_t size = sizeof(model) - 1;
+-    return sysctlbyname("hw.machine", model, &size, NULL, 0) == 0 &&
+-           strcmp(model, "AppleTV6,2") == 0;
+-#else
+-    return false;
+-#endif
+-}
+-
+ // --avfoundation-vsync-snap-pace-file (avf_vsync_pace_file_read()): read
+ // when the display's mode is first known, rewritten when the point moves or
+ // is confirmed, so a device starts each film at the point it found clean.
+@@ -4718,7 +4822,7 @@ static void vsync_pace_save(struct vo *vo)
+ 
+ // The point for this display mode: the option when it is set (again when it
+ // is set while playing, which also starts auto's search afresh there), else
+-// what was saved for the mode, else the device's default.
++// what was saved for the mode, else the mode's start (avf_vsync_pace_first()).
+ static void vsync_pace_setup(struct vo *vo, int64_t period)
+ {
+     struct priv *p = vo->priv;
+@@ -4732,12 +4836,11 @@ static void vsync_pace_setup(struct vo *vo, int64_t period)
+     if (opt >= 0) {
+         avf_vsync_pace_start(&p->vsync_pace, opt, -1);
+         p->vsync_pace_origin = "option";
+-    } else if (vsync_pace_load(vo, period) &&
+-               avf_vsync_pace_saved(vsync_first_gen(), period, p->vsync_pace.phase)) {
++    } else if (vsync_pace_load(vo, period)) {
+         p->vsync_pace_origin = "file";
+     } else {
+         int dir;
+-        double phase = avf_vsync_pace_first(vsync_first_gen(), period, &dir);
++        double phase = avf_vsync_pace_first(period, &dir);
+         avf_vsync_pace_start(&p->vsync_pace, phase, dir);
+         p->vsync_pace_origin = "default";
+     }
+@@ -4950,6 +5053,12 @@ static void vsync_note_enqueue(struct vo *vo, int64_t ready_wait_ns, int64_t now
+     st->pace_max = MPMAX(st->pace_max, p->vsync_pace_wait_ns);
+     st->ready_sum += ready_wait_ns;
+     st->ready_max = MPMAX(st->ready_max, ready_wait_ns);
++    // What the enqueue call itself took (now: taken just before it).
++    int64_t call = MPMAX(p->last_video_enqueue_ns - now, 0);
++    st->call_sum_ns += call;
++    st->call_max_ns = MPMAX(st->call_max_ns, call);
++    if (p->rec_cur)
++        p->rec_cur->call_us = (int32_t)MPMIN(call / 1000, 99999);
+     st->enq++;
+ }
+ 
+@@ -10776,7 +10885,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         {"auto", AVF_VSYNC_PACE_AUTO})},
+     // That point, as a share of a refresh past the display link's instant.
+     // -1 (the default): where auto pacing last held it for this display mode
+-    // (-pace-file), else the device's own default.
++    // (-pace-file), else the mode's start point.
+     {"vsync-snap-pace-phase", OPT_DOUBLE(vsync_snap_pace_phase), M_RANGE(-1.0, 0.99)},
+     // Which refresh's point it is (avf_pace_lead_ns()): the same whole number
+     // of refreshes before every frame's own at cadences of two or more whole
+@@ -10850,8 +10959,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         .vsync_snap_lead = 0.25,
+         // No one enqueue point is clean on every Apple TV (see "avf vsync
+         // snap"): the point is the one auto pacing saved for the display
+-        // mode, else the device's default (avf_vsync_pace_first()),
+-        // and auto moves it when the layer drops frames there.
++        // mode, else the mode's start (avf_vsync_pace_first()), and auto
++        // moves it when the layer drops frames there.
+         .vsync_snap_pace = AVF_VSYNC_PACE_AUTO,
+         .vsync_snap_pace_phase = -1,
+         .vsync_snap_resample_ppm = 500,

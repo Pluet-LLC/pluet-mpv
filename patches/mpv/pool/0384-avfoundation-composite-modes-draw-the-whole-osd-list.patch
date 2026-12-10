@@ -1,0 +1,238 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:40:00 +0000
+Subject: [PATCH] vo_avfoundation: the composite modes draw the whole OSD list
+
+With the picture and its subtitles in one sample (the composite modes)
+the OSD list was drawn item by item, each in place of
+the one before: with subtitles and the player's own OSD on screen, or two
+subtitle tracks, only the last item was shown, and an empty item after a
+full one cleared it. The list is drawn as one overlay, as the inline layer
+has it; the per-item path is gone.
+---
+ video/out/vo_avfoundation.m | 151 +++++++++----------------------------------
+ 1 file changed, 29 insertions(+), 122 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index c194343..353aa69 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -7533,13 +7533,13 @@ static bool draw_subtitle_bitmaps_direct(struct priv *p, uint8_t *base,
+ }
+ 
+ // Render subtitle bitmap to CGImage (used by compositing mode)
+-static CGImageRef render_subtitle_image(struct vo *vo, struct sub_bitmaps *imgs)
++// Every item of a list in one image (the composite modes draw it over the
++// frame). NULL when nothing could be drawn.
++static CGImageRef render_subtitle_list_image(struct vo *vo, struct sub_bitmaps **items,
++                                             int num_items)
+ {
+     struct priv *p = vo->priv;
+ 
+-    if (!imgs || imgs->num_parts == 0)
+-        return NULL;
+-
+     int w = p->osd_w;
+     int h = p->osd_h;
+ 
+@@ -7560,7 +7560,10 @@ static CGImageRef render_subtitle_image(struct vo *vo, struct sub_bitmaps *imgs)
+         return NULL;
+ 
+     CGContextClearRect(context, CGRectMake(0, 0, w, h));
+-    draw_subtitle_bitmaps(context, imgs, h);
++    for (int n = 0; n < num_items; n++) {
++        if (items[n] && items[n]->num_parts)
++            draw_subtitle_bitmaps(context, items[n], h);
++    }
+ 
+     CGImageRef result = CGBitmapContextCreateImage(context);
+     CGContextRelease(context);
+@@ -7839,14 +7842,6 @@ static CVPixelBufferRef create_empty_osd_pixel_buffer(struct vo *vo)
+     return draw_osd_pixel_buffer(vo, NULL, 0);
+ }
+ 
+-static CVPixelBufferRef render_subtitle_pixel_buffer(struct vo *vo,
+-                                                     struct sub_bitmaps *imgs)
+-{
+-    if (!imgs || imgs->num_parts == 0)
+-        return NULL;
+-    return draw_osd_pixel_buffer(vo, &imgs, 1);
+-}
+-
+ // Every item of list in one overlay buffer. NULL when nothing could be drawn.
+ static CVPixelBufferRef render_subtitle_list_pixel_buffer(struct vo *vo,
+                                                           struct sub_bitmap_list *list)
+@@ -8631,96 +8626,6 @@ static void clear_osd_layer(struct vo *vo)
+ }
+ 
+ // Callback for osd_draw - renders subtitle bitmaps
+-static void draw_osd_cb(void *ctx, struct sub_bitmaps *imgs)
+-{
+-    struct vo *vo = ctx;
+-    struct priv *p = vo->priv;
+-
+-    // Mark that callback was invoked this frame
+-    p->osd_callback_invoked = true;
+-
+-    // Clear subtitles when there are none
+-    if (!imgs || imgs->num_parts == 0) {
+-        if (p->has_subtitle || p->cachedSubtitleImage || p->cachedSubtitleBuffer) {
+-            p->perf.empty++;
+-            p->has_subtitle = false;
+-            p->osd_change_id = 0;  // Reset change_id so next subtitle renders
+-            if (p->cachedSubtitleImage) {
+-                CGImageRelease(p->cachedSubtitleImage);
+-                p->cachedSubtitleImage = NULL;
+-            }
+-            if (p->cachedSubtitleBuffer) {
+-                CVPixelBufferRelease(p->cachedSubtitleBuffer);
+-                p->cachedSubtitleBuffer = NULL;
+-            }
+-            if (should_use_inline_osd_layer(p))
+-                p->osd_needs_enqueue = true;
+-        }
+-        return;
+-    }
+-
+-    // Skip redraw if content hasn't changed AND we already have a subtitle cached
+-    // This prevents unnecessary re-rendering but ensures we don't skip first render
+-    bool need_image = should_composite_into_video(p);
+-    bool need_buffer = should_use_inline_osd_layer(p) || should_composite_into_video(p);
+-    bool has_cached_subtitle = (!need_image || p->cachedSubtitleImage) &&
+-        (!need_buffer || p->cachedSubtitleBuffer);
+-    if (imgs->change_id != 0 && imgs->change_id == p->osd_change_id &&
+-        p->has_subtitle && has_cached_subtitle) {
+-        p->perf.skipped++;
+-        return;
+-    }
+-
+-    int64_t t_render = mp_time_ns();
+-    bool rendered = false;
+-    if (need_image) {
+-        CGImageRef subtitleImage = render_subtitle_image(vo, imgs);
+-        if (subtitleImage) {
+-            if (p->cachedSubtitleImage)
+-                CGImageRelease(p->cachedSubtitleImage);
+-            p->cachedSubtitleImage = subtitleImage;
+-            rendered = true;
+-        }
+-    }
+-
+-    if (need_buffer) {
+-        CVPixelBufferRef subtitleBuffer = render_subtitle_pixel_buffer(vo, imgs);
+-        if (!subtitleBuffer && !rendered)
+-            return;
+-
+-        if (subtitleBuffer) {
+-            if (p->cachedSubtitleBuffer)
+-                CVPixelBufferRelease(p->cachedSubtitleBuffer);
+-            p->cachedSubtitleBuffer = subtitleBuffer;
+-            int64_t t_bounds = mp_time_ns();
+-            update_subtitle_bounds_from_parts(p, imgs);
+-            p->perf.bounds_ns += mp_time_ns() - t_bounds;
+-            rendered = true;
+-        }
+-    }
+-
+-    if (!rendered)
+-        return;
+-
+-    int64_t render_ns = mp_time_ns() - t_render;
+-    p->perf.renders++;
+-    p->perf.total_ns += render_ns;
+-    p->perf.max_ns = MPMAX(p->perf.max_ns, render_ns);
+-    if (render_ns > MP_TIME_MS_TO_NS(8) && mp_msg_test(vo->log, MSGL_V)) {
+-        int64_t now = mp_time_ns();
+-        if (now - p->perf.last_spike_ns > MP_TIME_MS_TO_NS(1000)) {
+-            p->perf.last_spike_ns = now;
+-            MP_VERBOSE(vo, "osd-perf spike: render %.2fms (parts=%d osd=%dx%d)\n",
+-                       render_ns / 1e6, imgs->num_parts, p->osd_w, p->osd_h);
+-        }
+-    }
+-
+-    p->osd_change_id = imgs->change_id;
+-    p->has_subtitle = true;
+-    if (should_use_inline_osd_layer(p))
+-        p->osd_needs_enqueue = true;
+-}
+-
+ static const bool osd_formats[SUBBITMAP_COUNT] = {
+     [SUBBITMAP_BGRA] = true,
+     [SUBBITMAP_LIBASS] = true,
+@@ -8805,11 +8710,17 @@ static void drop_displayed_subtitle(struct priv *p)
+         p->osd_needs_enqueue = true;
+ }
+ 
+-// Inline layer: the whole list becomes the overlay buffer the next OSD
++// The whole list becomes the overlay buffer the next OSD
+ // sample carries.
+-static void present_inline_osd_list(struct vo *vo, struct sub_bitmap_list *list)
++static void present_osd_list(struct vo *vo, struct sub_bitmap_list *list)
+ {
+     struct priv *p = vo->priv;
++    // The composite modes (the picture and its subtitles in one sample) draw
++    // the list as an image too. They drew each item of the list by itself
++    // before, each in place of the one before it: with subtitles and the
++    // player's own OSD (or two subtitle tracks) on screen only the last was
++    // shown, and an empty item after a full one cleared it.
++    bool need_image = should_composite_into_video(p);
+ 
+     int parts = 0;
+     for (int n = 0; n < list->num_items; n++)
+@@ -8823,7 +8734,8 @@ static void present_inline_osd_list(struct vo *vo, struct sub_bitmap_list *list)
+     }
+ 
+     if (list->change_id && list->change_id == p->osd_change_id &&
+-        p->has_subtitle && p->cachedSubtitleBuffer)
++        p->has_subtitle && p->cachedSubtitleBuffer &&
++        (!need_image || p->cachedSubtitleImage))
+     {
+         p->perf.skipped++;
+         return;
+@@ -8836,6 +8748,14 @@ static void present_inline_osd_list(struct vo *vo, struct sub_bitmap_list *list)
+     if (p->cachedSubtitleBuffer)
+         CVPixelBufferRelease(p->cachedSubtitleBuffer);
+     p->cachedSubtitleBuffer = subtitleBuffer;
++    if (need_image) {
++        CGImageRef image = render_subtitle_list_image(vo, list->items, list->num_items);
++        if (image) {
++            if (p->cachedSubtitleImage)
++                CGImageRelease(p->cachedSubtitleImage);
++            p->cachedSubtitleImage = image;
++        }
++    }
+ 
+     int64_t t_bounds = mp_time_ns();
+     reset_subtitle_bounds(p);
+@@ -8858,7 +8778,8 @@ static void present_inline_osd_list(struct vo *vo, struct sub_bitmap_list *list)
+ 
+     p->osd_change_id = list->change_id;
+     p->has_subtitle = true;
+-    p->osd_needs_enqueue = true;
++    if (should_use_inline_osd_layer(p))
++        p->osd_needs_enqueue = true;
+ }
+ 
+ // Make list, rendered on canvas, what the next frame shows.
+@@ -8874,21 +8795,7 @@ static void apply_osd_list(struct vo *vo, const struct avf_osd_canvas *canvas,
+     p->osd_w = canvas->w;
+     p->osd_h = canvas->h;
+ 
+-    if (should_use_inline_osd_layer(p)) {
+-        present_inline_osd_list(vo, list);
+-        return;
+-    }
+-
+-    // The composite modes keep per-item images (draw_osd_cb), which the
+-    // video sample composites.
+-    p->osd_callback_invoked = false;
+-    for (int n = 0; n < list->num_items; n++)
+-        draw_osd_cb(vo, list->items[n]);
+-
+-    // If callback wasn't invoked, there are no subtitles for this PTS
+-    // Clear any cached subtitle state
+-    if (!p->osd_callback_invoked && p->has_subtitle)
+-        drop_displayed_subtitle(p);
++    present_osd_list(vo, list);
+ }
+ 
+ // Render OSD/subtitles synchronously so timed clear samples are never

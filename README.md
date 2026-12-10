@@ -226,6 +226,9 @@ stay for reference and run only by hand.
 | `test_vt_dovi_fel.sh` | a profile 7 FEL stream (made with x265) through VideoToolbox's Dolby Vision session: each picture's 8.1 RPU carries the folded layer and is the same after a seek (FFmpeg 0323); skips where VideoToolbox cannot decode HEVC Main 10 | main |
 | `test_avf_dovi_profile5_rpu.sh` | which frames vo_avfoundation uploads with their Dolby Vision RPU | main |
 | `test_avf_host_present.sh` | host-mode frame stamps after a seek, and when a reset re-seeds the timebase | main |
+| `test_avf_host_clock.sh` | host mode's clock (0380, 0381): a pause stops the picture at once and a resume goes on from there with the queued frames; the frames after a seek keep their spacing; paused seeks, frame steps, redraws and late subtitles show at once; a frame the snap left out is not drawn again | PR |
+| `test_avf_upload_format.sh` | a full range software frame's buffer format (0383) | PR |
+| `test_avf_rate_step.sh` | media mode's speed change (0386): every frame on its planned time across changes from 0.5x to 4x, with any queue lead; a frame rate change is not a speed change | PR |
 | `test_avf_vsync_snap.sh` | frame stamps placed inside their refresh with hysteresis and enqueues paced to one point of it: no skip/repeat at any phase, one clean step per drift crossing, cadences (60, 50, 120, 48 Hz) kept, relock on a seek, a rate change or a moved display, 55 min of a 14 ppm drift, the auto pace rule, 3 h of drift with every repeat/skip at a cut, the cut/still classifier (patch 0307) | PR |
 | `test_avf_osd_ahead.sh` | how long flip_page may hold video for its subtitles | main |
 | `test_avf_osd_blend.sh` | the OSD's NEON blends, libass masks and premultiplied BGRA, match their scalar references bit for bit (patch 0043; aarch64 host) | main |

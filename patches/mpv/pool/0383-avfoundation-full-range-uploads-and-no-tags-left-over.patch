@@ -1,0 +1,154 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:30:00 +0000
+Subject: [PATCH] vo_avfoundation: full range software frames in full range
+ buffers, and no tags left over
+
+A software-decoded frame was always uploaded to a video range buffer
+(420v, x420), Dolby Vision profile 5 aside, with its codes copied as they
+are. A full range frame (JPEG-like video, yuvj420p, screen recordings) was
+then expanded a second time by the display: blacks crushed, whites clipped.
+It goes to the full range twin (420f, xf20) now (avf_upload_format()).
+
+A buffer of the upload pool comes back with the attachments of the frame it
+carried last, and the tagging only ever set what the new frame had: an SDR
+frame after an HDR one in the same pool kept the PQ transfer, the BT.2020
+primaries and the colour space made from them, and a frame without an RPU
+kept the one of a Dolby Vision frame before it. What a frame does not say
+is taken off (primaries, transfer, matrix, the colour space, the RPU);
+attachments that are already right are not touched.
+
+scripts/test_avf_upload_format.sh: the marked "avf upload format" region.
+---
+ video/out/vo_avfoundation.m | 93 +++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 70 insertions(+), 23 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 7157183..c194343 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -6225,23 +6225,36 @@ static void avf_tag_chroma_place(CVPixelBufferRef pixbuf, CFStringRef place)
+ static void tag_pixel_buffer_color_metadata(CVPixelBufferRef pixbuf,
+                                             const struct mp_image_params *params)
+ {
+-    CFStringRef primaries = get_cv_color_primaries(params->color.primaries);
+-    CFStringRef transfer = get_cv_transfer_function(params->color.transfer);
+-    CFStringRef matrix = get_cv_ycbcr_matrix(params->repr.sys);
+-
+-    if (primaries) {
+-        CVBufferSetAttachment(pixbuf, kCVImageBufferColorPrimariesKey,
+-                              primaries, kCVAttachmentMode_ShouldPropagate);
+-    }
+-    if (transfer) {
+-        CVBufferSetAttachment(pixbuf, kCVImageBufferTransferFunctionKey,
+-                              transfer, kCVAttachmentMode_ShouldPropagate);
++    // A pool's buffer comes back with the tags of the frame it carried last.
++    // What this frame does not say is taken off, not left: an SDR frame
++    // after an HDR one in the same pool (a playlist, a stream that changes)
++    // kept the PQ transfer and the BT.2020 primaries, and the colour space
++    // made from them. Only what differs is touched (a kernel round trip
++    // each on an IOSurface-backed buffer).
++    const struct { CFStringRef key, value; } tags[] = {
++        {kCVImageBufferColorPrimariesKey, get_cv_color_primaries(params->color.primaries)},
++        {kCVImageBufferTransferFunctionKey, get_cv_transfer_function(params->color.transfer)},
++        {kCVImageBufferYCbCrMatrixKey, get_cv_ycbcr_matrix(params->repr.sys)},
++    };
++    bool changed = false, any = false;
++    for (int i = 0; i < MP_ARRAY_SIZE(tags); i++) {
++        CFTypeRef have = CVBufferGetAttachment(pixbuf, tags[i].key, NULL);
++        any |= tags[i].value != NULL;
++        if (tags[i].value && !(have && CFEqual(have, tags[i].value))) {
++            CVBufferSetAttachment(pixbuf, tags[i].key, tags[i].value,
++                                  kCVAttachmentMode_ShouldPropagate);
++            changed = true;
++        } else if (!tags[i].value && have) {
++            CVBufferRemoveAttachment(pixbuf, tags[i].key);
++            changed = true;
++        }
+     }
+-    if (matrix) {
+-        CVBufferSetAttachment(pixbuf, kCVImageBufferYCbCrMatrixKey,
+-                              matrix, kCVAttachmentMode_ShouldPropagate);
++    bool has_space = CVBufferGetAttachment(pixbuf, kCVImageBufferCGColorSpaceKey, NULL) != NULL;
++    if (changed && has_space) {
++        CVBufferRemoveAttachment(pixbuf, kCVImageBufferCGColorSpaceKey);
++        has_space = false;
+     }
+-    if (primaries || transfer || matrix)
++    if (any && !has_space)
+         set_colorspace_from_attachments(pixbuf);
+ }
+ 
+@@ -6764,6 +6777,38 @@ static OSType get_cv_pixel_format(int imgfmt)
+     return 0;
+ }
+ 
++// --- avf upload format (host-testable; keep freestanding) ---
++// The buffer format a software frame is uploaded to. Its codes are copied
++// as they are, so the buffer has to say what range they are in: a full
++// range frame (JPEG-like video, screen recordings, yuvj420p) in a video
++// range buffer was shown with its blacks crushed and its whites clipped,
++// 16 to 235 stretched over the whole range a second time. Dolby Vision
++// profile 5's codes are full range whatever the stream's flag says.
++#define AVF_UPLOAD_420V 0x34323076u     // '420v', 8 bit video range
++#define AVF_UPLOAD_420F 0x34323066u     // '420f', 8 bit full range
++#define AVF_UPLOAD_X420 0x78343230u     // 'x420', 10 bit video range
++#define AVF_UPLOAD_XF20 0x78663230u     // 'xf20', 10 bit full range
++
++static uint32_t avf_upload_format(uint32_t video_range_format, bool full_levels,
++                                  bool dolby_vision_5)
++{
++    bool full = full_levels || (dolby_vision_5 && video_range_format == AVF_UPLOAD_X420);
++    if (!full)
++        return video_range_format;
++    switch (video_range_format) {
++    case AVF_UPLOAD_420V: return AVF_UPLOAD_420F;
++    case AVF_UPLOAD_X420: return AVF_UPLOAD_XF20;
++    }
++    return video_range_format;
++}
++// --- end avf upload format ---
++
++_Static_assert(AVF_UPLOAD_420V == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
++               AVF_UPLOAD_420F == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
++               AVF_UPLOAD_X420 == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
++               AVF_UPLOAD_XF20 == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
++               "avf_upload_format()'s formats are Core Video's");
++
+ // Create software upload pool
+ static bool create_sw_upload_pool(struct vo *vo, int w, int h, OSType format)
+ {
+@@ -6981,15 +7026,14 @@ static CVPixelBufferRef upload_software_frame(struct vo *vo, struct mp_image *mp
+     }
+ 
+     // Profile 5's codes are full range, which the video-range buffer every
+-    // other 10-bit frame gets would clip. The pool is rebuilt on a format
+-    // change, so only profile 5 frames, each given its own RPU below, ever
+-    // use the full-range one.
++    // other 10-bit frame gets would clip; so are a full range frame's
++    // (avf_upload_format()). The pool is rebuilt on a format change; a buffer
++    // of it may have carried another frame's RPU, which is taken off below.
+     const AVBufferRef *dovi_rpu = NULL;
+-    if (cvFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
++    if (cvFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+         dovi_rpu = find_dolby_vision_profile5_rpu(mpi);
+-        if (dovi_rpu)
+-            cvFormat = kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+-    }
++    cvFormat = avf_upload_format(cvFormat, mpi->params.repr.levels == PL_COLOR_LEVELS_FULL,
++                                 dovi_rpu != NULL);
+ 
+     int w = mpi->w;
+     int h = mpi->h;
+@@ -7073,8 +7117,11 @@ static CVPixelBufferRef upload_software_frame(struct vo *vo, struct mp_image *mp
+     tag_static_hdr_metadata(pixbuf, &params);
+     if (mpi->fmt.chroma_xs == 1 && mpi->fmt.chroma_ys == 1)
+         avf_tag_chroma_place(pixbuf, avf_chroma_place(params.chroma_location));
+-    if (dovi_rpu)
++    if (dovi_rpu) {
+         attach_dolby_vision_rpu(vo, pixbuf, dovi_rpu);
++    } else if (CVBufferGetAttachment(pixbuf, CFSTR("DolbyVisionRPUData"), NULL)) {
++        CVBufferRemoveAttachment(pixbuf, CFSTR("DolbyVisionRPUData"));
++    }
+ 
+     return pixbuf;
+ }

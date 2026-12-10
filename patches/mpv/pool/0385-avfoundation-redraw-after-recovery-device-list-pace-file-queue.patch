@@ -1,0 +1,145 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:50:00 +0000
+Subject: [PATCH] vo_avfoundation: a redraw after a layer recovery, the device
+ list freed, the pace file off the VO thread
+
+- recover_display_layer() flushes the layers, and a layer that came back
+  from a failure or from the background may show nothing. While paused
+  nothing filled it until the viewer did something. It asks for a redraw.
+- uninit() removed its device from vo->hwdec_devs and never freed the list:
+  one left behind by every player opened.
+- The pace file was written (and renamed) on the VO thread, which has a
+  frame to hand over every refresh. It is written on a utility queue, in
+  order, from a copy of the state; the read (once per display mode) goes
+  behind any write still on its way.
+---
+ video/out/vo_avfoundation.m | 82 ++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 64 insertions(+), 18 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 353aa69..92bc891 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -49,7 +49,7 @@
+ #import <Metal/Metal.h>
+ #import <TargetConditionals.h>
+ #include <os/lock.h>
+-#include <sys/sysctl.h>
++#include <dispatch/dispatch.h>
+ #include <unistd.h>
+ #include <pthread/qos.h>
+ #import <IOSurface/IOSurfaceRef.h>
+@@ -4786,17 +4786,39 @@ static void vsync_wait_until(int64_t at)
+ // --avfoundation-vsync-snap-pace-file (avf_vsync_pace_file_read()): read
+ // when the display's mode is first known, rewritten when the point moves or
+ // is confirmed, so a device starts each film at the point it found clean.
++// The pace file is written on this queue, not on the VO thread: a write and
++// a rename can take tens of milliseconds on a busy disk, and the VO thread
++// has a frame to hand over every refresh. One queue for every player, in
++// order, so a later state is never overwritten by an earlier one.
++static dispatch_queue_t vsync_pace_file_queue(void)
++{
++    static dispatch_queue_t queue;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        queue = dispatch_queue_create("avfoundation pace file",
++            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
++                                                    QOS_CLASS_UTILITY, 0));
++    });
++    return queue;
++}
++
++// Read once per display mode, when playback starts in it: behind any write
++// still on its way, so what was just saved is what is read.
+ static bool vsync_pace_load(struct vo *vo, int64_t period)
+ {
+     struct priv *p = vo->priv;
+     const char *path = p->opts->vsync_snap_pace_file;
+     if (!path || !path[0])
+         return false;
+-    FILE *f = fopen(path, "r");
+-    if (!f)
+-        return false;
+-    bool found = avf_vsync_pace_file_read(f, period, &p->vsync_pace);
+-    fclose(f);
++    __block bool found = false;
++    struct avf_vsync_pace *into = &p->vsync_pace;
++    dispatch_sync(vsync_pace_file_queue(), ^{
++        FILE *f = fopen(path, "r");
++        if (!f)
++            return;
++        found = avf_vsync_pace_file_read(f, period, into);
++        fclose(f);
++    });
+     return found;
+ }
+ 
+@@ -4806,18 +4828,34 @@ static void vsync_pace_save(struct vo *vo)
+     const char *path = p->opts->vsync_snap_pace_file;
+     if (!path || !path[0] || !p->vsync_pace_period)
+         return;
+-    char *tmp = talloc_asprintf(NULL, "%s.tmp", path);
+-    FILE *out = fopen(tmp, "w");
+-    if (out) {
+-        FILE *in = fopen(path, "r");
+-        avf_vsync_pace_file_write(in, out, p->vsync_pace_period, &p->vsync_pace);
+-        if (in)
+-            fclose(in);
+-        bool ok = fclose(out) == 0;
+-        if (!ok || rename(tmp, path) != 0)
+-            unlink(tmp);
+-    }
+-    talloc_free(tmp);
++    // The state as it is now, and the path, by value: the VO may be gone
++    // when the write runs.
++    char *file = strdup(path);
++    if (!file)
++        return;
++    int64_t period = p->vsync_pace_period;
++    struct avf_vsync_pace state = p->vsync_pace;
++    dispatch_async(vsync_pace_file_queue(), ^{
++        size_t len = strlen(file) + 5;
++        char *tmp = malloc(len);
++        FILE *out = NULL;
++        if (tmp) {
++            snprintf(tmp, len, "%s.tmp", file);
++            out = fopen(tmp, "w");
++        }
++        if (out) {
++            FILE *in = fopen(file, "r");
++            struct avf_vsync_pace copy = state;
++            avf_vsync_pace_file_write(in, out, period, &copy);
++            if (in)
++                fclose(in);
++            bool ok = fclose(out) == 0;
++            if (!ok || rename(tmp, file) != 0)
++                unlink(tmp);
++        }
++        free(tmp);
++        free(file);
++    });
+ }
+ 
+ // The point for this display mode: the option when it is set (again when it
+@@ -5287,6 +5325,11 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+     p->last_video_enqueue_ns = 0;
+     p->timebase_anchor_valid = false;
+     p->osd_change_id = 0;
++    // The flush took the frames that were queued, and a layer that came back
++    // from a failure (or from the background) may show nothing: while playing
++    // the next frame fills it, while paused nothing would until the viewer
++    // did something. Ask the core for the current frame again.
++    vo->want_redraw = true;
+     // The flush took what the OSD layer had queued. The render thread posts a
+     // list only when the OSD changes, so the next frame carries the subtitle
+     // as it is now (or a clear) again: a change that was queued would
+@@ -10666,6 +10709,9 @@ static void uninit(struct vo *vo)
+ 
+     hwdec_devices_remove(vo->hwdec_devs, &p->hwctx);
+     av_buffer_unref(&p->hwctx.av_device_ref);
++    // The list itself: every player that was opened left one behind.
++    hwdec_devices_destroy(vo->hwdec_devs);
++    vo->hwdec_devs = NULL;
+ }
+ 
+ static int control(struct vo *vo, uint32_t request, void *data)

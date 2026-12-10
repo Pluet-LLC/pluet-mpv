@@ -1,0 +1,358 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:00:00 +0000
+Subject: [PATCH] vo_avfoundation: media mode changes speed at the frame the
+ change starts with
+
+On media time (iOS, macOS) the layer shows a frame when its timebase reaches
+the frame's media time, so the timebase has to run at the speed the core
+plans its frames at. The VO learned a new speed from the frames' durations
+and needed three frames of it before it re-anchored the timebase, at the
+frame it was at by then; for those frames the timebase ran at the old speed.
+From 1x to 2x at 23.976 fps the first frames at the new speed were shown 21
+and 42 ms late and the difference was jumped at the re-anchor: a hitch at
+every speed change (a held frame in the other direction).
+
+The speed changes at a known frame, the first whose speed-adjusted duration
+steps; the frame after it gives the new speed. The timebase is set to that
+speed from that frame's media time at its planned host time
+(avf_rate_step_frame()): by a strict timer when that is still ahead (frames
+are handed over a queue lead early; setting it at once would put what is on
+screen on the new speed too), at once from that point when it is past.
+While the timer is pending the servo and the snap, which read the timebase,
+stand by. A pause, a seek and a layer recovery drop a pending switch; the
+anchor after them has the new speed. A step in the durations at the same
+speed (the stream's frame rate changes) is not taken for one.
+
+Host mode (tvOS) stamps frames with their planned times and has no speed.
+
+scripts/test_avf_rate_step.sh drives the marked "avf rate step" region
+against a model of the layer: every frame on its planned time across
+changes between 0.5x and 4x at 23.976 and 59.94 fps, with 4 to 128 ms of
+queue lead.
+---
+ video/out/vo_avfoundation.m | 240 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 239 insertions(+), 1 deletion(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 92bc891..8a1f64d 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -2206,6 +2206,126 @@ static double avf_av_servo_update(struct avf_av_servo *v, double av_ms,
+ }
+ // --- end avf vsync snap ---
+ 
++// --- avf rate step (host-testable; keep freestanding) ---
++// Media mode: a change of the playback speed, taken at the frame it starts
++// with. The layer shows a frame when its timebase reaches the frame's media
++// time, so the timebase has to run at the speed the core plans its frames
++// at. The estimator above learns a new speed from the frames' durations,
++// and needs three frames of it (the one whose duration stepped, and two
++// that agree) before the VO re-anchors the timebase, at the frame it is at
++// by then: for those frames the timebase ran at the old speed. From 1x to
++// 2x at 23.976 fps that showed the first frames at the new speed 21 and 42
++// ms late and jumped over the difference at the re-anchor (a hitch at every
++// speed change, a held frame in the other direction).
++//
++// The speed changes at a known frame: the first whose (speed-adjusted)
++// duration steps. Its media time and its planned host time are where the
++// timebase has to change speed; the frames up to it are already handed over
++// at the old one. The frame after it gives the new speed (its media time
++// against that duration), which the frames after it refine. The VO sets the
++// timebase's speed at that point: by a timer when the point is still ahead
++// (frames are handed over a queue lead early), at once from that point when
++// it is past. No frame is shown off its planned time and none is jumped.
++//
++// A step in the durations with the same speed (a change of frame rate in
++// the stream) is not one: the media time then moves with the duration.
++#define AVF_RATE_STEP_FRACTION 0.04     // a speed change is more than this
++#define AVF_RATE_STEP_SAMPLES  4        // frames that refine the new speed
++#define AVF_RATE_STEP_MIN      0.05
++#define AVF_RATE_STEP_MAX      8.0
++
++struct avf_rate_step {
++    bool have;                  // the frame before this one
++    int64_t last_pts_ns, last_dur_ns;
++    // The step being followed: the frame it starts with,
++    bool open;
++    int64_t pts_ns, host_ns;
++    // the speed and the frame duration before it,
++    double old_rate;
++    int64_t old_dur_ns;
++    // and the frames since.
++    int64_t media_ns, real_ns;
++    int n;
++};
++
++// A timed frame as the core planned it: its media time, its speed-adjusted
++// duration, the host time it is planned for; rate is the speed the timebase
++// is run at. True when the speed changed: *new_rate from the frame at
++// *at_pts_ns, planned for *at_host_ns (again, refined, for the next frames
++// of the same step).
++static bool avf_rate_step_frame(struct avf_rate_step *s, int64_t pts_ns, int64_t dur_ns,
++                                int64_t host_ns, double rate, double *new_rate,
++                                int64_t *at_pts_ns, int64_t *at_host_ns)
++{
++    if (dur_ns <= 0 || host_ns <= 0) {
++        s->have = s->open = false;
++        return false;
++    }
++    if (!s->have) {
++        s->have = true;
++        s->last_pts_ns = pts_ns;
++        s->last_dur_ns = dur_ns;
++        return false;
++    }
++    int64_t media = pts_ns - s->last_pts_ns, prev_dur = s->last_dur_ns;
++    s->last_pts_ns = pts_ns;
++    s->last_dur_ns = dur_ns;
++    if (media <= 0) {
++        s->open = false;
++        return false;
++    }
++    int64_t gate = prev_dur / 100 > 250000 ? prev_dur / 100 : 250000;
++    int64_t step = dur_ns - prev_dur;
++    if (step > gate || step < -gate) {
++        // This frame starts something: the next says what.
++        s->open = true;
++        s->pts_ns = pts_ns;
++        s->host_ns = host_ns;
++        s->old_rate = rate;
++        s->old_dur_ns = prev_dur;
++        s->media_ns = s->real_ns = 0;
++        s->n = 0;
++        return false;
++    }
++    if (!s->open)
++        return false;
++    s->media_ns += media;
++    s->real_ns += prev_dur;
++    s->n++;
++    double r = (double)s->media_ns / (double)s->real_ns;
++    if (!(r >= AVF_RATE_STEP_MIN && r <= AVF_RATE_STEP_MAX)) {
++        s->open = false;
++        return false;
++    }
++    if (s->n == 1) {
++        // A change of speed: the speed is another, and the duration stepped
++        // by what the speeds say (the frame rate stayed).
++        double d = r - s->old_rate;
++        double expect = s->old_rate * (double)s->old_dur_ns / (double)prev_dur;
++        double off = r - expect;
++        if ((d < 0 ? -d : d) <= AVF_RATE_STEP_FRACTION * s->old_rate ||
++            (off < 0 ? -off : off) > AVF_RATE_STEP_FRACTION * r) {
++            s->open = false;
++            return false;
++        }
++    }
++    *new_rate = r;
++    *at_pts_ns = s->pts_ns;
++    *at_host_ns = s->host_ns;
++    if (s->n >= AVF_RATE_STEP_SAMPLES)
++        s->open = false;
++    return true;
++}
++
++// Whether the timebase is still to change speed at at_host_ns (a switch the
++// VO set a timer for): until then its reading is of the old speed, and
++// neither the servo nor the snap may go by it.
++static bool avf_rate_step_pending(int64_t at_host_ns, int64_t now_ns)
++{
++    return at_host_ns > 0 && now_ns < at_host_ns;
++}
++// --- end avf rate step ---
++
+ // --- avf host clock (host-testable; keep freestanding) ---
+ // Host mode's timebase is mp_time_ns() plus a shift, and it stands still while
+ // playback is paused. It ran on through a pause before: the frames handed over
+@@ -2956,6 +3076,17 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     double servo_integral;
+     int64_t last_servo_eval_ns;
+     struct avf_rate_est rate_est;
++    // A speed change taken at its own frame (avf_rate_step_frame()): what
++    // the frame being drawn said, the timer that sets the timebase's speed
++    // when the frame the change starts with is due (on rate_queue), and that
++    // time while it is still ahead (0: nothing pending).
++    struct avf_rate_step rate_step;
++    bool next_rate_step_valid;
++    double next_rate_step_rate;
++    int64_t next_rate_step_pts_ns, next_rate_step_host_ns;
++    dispatch_queue_t rate_queue;
++    dispatch_source_t rate_timer;
++    int64_t rate_switch_host_ns;
+ 
+     // Periodic presentation-pacing diagnostics (logged every ~5s)
+     int64_t diag_window_start_ns;
+@@ -3553,8 +3684,24 @@ static int64_t sample_presentation_pts_ns(struct priv *p)
+     return current_media_time_ns(p);
+ }
+ 
++// Drop a speed change that is still to be made by its timer. None runs once
++// this returns.
++static void rate_switch_cancel(struct priv *p)
++{
++    p->rate_switch_host_ns = 0;
++    if (!p->rate_timer)
++        return;
++    dispatch_source_cancel(p->rate_timer);
++    dispatch_sync(p->rate_queue, ^{});
++    dispatch_release(p->rate_timer);
++    p->rate_timer = NULL;
++}
++
+ static void reset_media_timing(struct priv *p)
+ {
++    rate_switch_cancel(p);
++    p->rate_step = (struct avf_rate_step){0};
++    p->next_rate_step_valid = false;
+     p->next_present_host_ns = 0;
+     p->next_media_stamp_valid = false;
+     p->next_media_pts_ns = 0;
+@@ -5112,7 +5259,7 @@ static void vsync_snap_media_frame(struct vo *vo)
+     struct priv *p = vo->priv;
+     double rate = p->timebase_applied_rate;
+     if (!p->timebase || !p->timebase_anchor_valid || p->playback_paused ||
+-        !(rate > 0.0))
++        !(rate > 0.0) || avf_rate_step_pending(p->rate_switch_host_ns, mp_time_ns()))
+     {
+         avf_vsync_snap_unlock(&p->vsync_snap);
+         p->vsync_stats.have_prev = false;
+@@ -5131,6 +5278,54 @@ static void vsync_snap_media_frame(struct vo *vo)
+     }
+ }
+ 
++// The speed changed to rate at the frame with media time pts_ns, planned for
++// host_ns (avf_rate_step_frame()): the timebase runs at rate from there. At
++// once when that is past (the anchor is that frame, so the timebase is where
++// the plan has it, whenever this runs); by a timer when it is still ahead,
++// since anchoring now would put what is on screen and what is queued up to
++// that frame on the new speed too.
++static void rate_switch_set(struct vo *vo, double rate, int64_t pts_ns, int64_t host_ns)
++{
++    struct priv *p = vo->priv;
++    rate_switch_cancel(p);
++    int64_t now = mp_time_ns();
++    MP_VERBOSE(vo, "Playback rate %.6f -> %.6f from the frame at %.3f, due in %.1f ms\n",
++               p->timebase_rate, rate, pts_ns / 1e9, (host_ns - now) / 1e6);
++    CMTimebaseRef timebase = p->timebase;
++    CMTime media = cm_time_from_ns(pts_ns);
++    CMTime source = source_time_for_mp_time(p, host_ns);
++    p->timebase_rate = rate;
++    p->timebase_applied_rate = rate;
++    p->last_rate_update_ns = now;
++    p->servo_integral = 0.0;
++    p->last_servo_eval_ns = 0;
++    p->diag_anchor_count++;
++    if (host_ns - now < MP_TIME_MS_TO_NS(1) || !p->rate_queue) {
++        OSStatus err = CMTimebaseSetRateAndAnchorTime(timebase, rate, media, source);
++        if (err != noErr)
++            MP_WARN(vo, "Failed to set the AVFoundation media timebase's rate: %d\n", (int)err);
++        return;
++    }
++    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0,
++                                                     DISPATCH_TIMER_STRICT, p->rate_queue);
++    if (!timer) {
++        CMTimebaseSetRateAndAnchorTime(timebase, rate, media, source);
++        return;
++    }
++    CFRetain(timebase);
++    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, host_ns - now),
++                              DISPATCH_TIME_FOREVER, 0);
++    dispatch_source_set_event_handler(timer, ^{
++        CMTimebaseSetRateAndAnchorTime(timebase, rate, media, source);
++    });
++    dispatch_source_set_cancel_handler(timer, ^{
++        CFRelease(timebase);
++    });
++    p->rate_timer = timer;
++    p->rate_switch_host_ns = host_ns;
++    dispatch_resume(timer);
++}
++
+ static void update_media_timebase_for_frame(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+@@ -5143,6 +5338,25 @@ static void update_media_timebase_for_frame(struct vo *vo)
+         : now;
+     int64_t media_pts_ns = p->next_media_pts_ns;
+ 
++    // A speed change, from the frame it starts with.
++    if (p->next_rate_step_valid && p->timebase_anchor_valid && !p->playback_paused &&
++        p->next_rate_step_host_ns > 0)
++    {
++        rate_switch_set(vo, p->next_rate_step_rate, p->next_rate_step_pts_ns,
++                        p->next_rate_step_host_ns);
++    }
++    // Until its timer has run the timebase reads at the old speed: this
++    // frame is on the plan the switch follows, and there is nothing to
++    // correct by.
++    if (p->timebase_anchor_valid && !p->playback_paused &&
++        (p->next_rate_step_valid || avf_rate_step_pending(p->rate_switch_host_ns, now)))
++    {
++        p->last_media_pts_ns = media_pts_ns;
++        p->last_media_pts_valid = true;
++        return;
++    }
++    p->rate_switch_host_ns = 0;
++
+     double rate = p->timebase_rate > 0.0 ? p->timebase_rate : 1.0;
+     bool rate_changed = false;
+     if (p->next_timebase_rate_valid && !p->playback_paused &&
+@@ -5222,6 +5436,8 @@ static void set_media_timebase_paused(struct vo *vo, bool paused)
+     if (!p->timebase)
+         return;
+     p->playback_paused = paused;
++    // A speed change still to come is made by the anchor after the resume.
++    rate_switch_cancel(p);
+ 
+     if (paused) {
+         CMTime media_time = CMTimebaseGetTime(p->timebase);
+@@ -5323,6 +5539,7 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+     p->not_ready_drop_count = 0;
+     p->last_not_ready_drop_ns = 0;
+     p->last_video_enqueue_ns = 0;
++    rate_switch_cancel(p);
+     p->timebase_anchor_valid = false;
+     p->osd_change_id = 0;
+     // The flush took the frames that were queued, and a layer that came back
+@@ -9695,6 +9912,9 @@ static int preinit(struct vo *vo)
+     // the frames queued).
+     vo->pause_with_frame = p->opts->restart_frames || p->presentation_host;
+     restart_window(vo, "start");
++    p->rate_queue = dispatch_queue_create("avfoundation rate",
++        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
++                                                QOS_CLASS_USER_INTERACTIVE, 0));
+     p->ready_queue = dispatch_queue_create("avfoundation ready",
+         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                 QOS_CLASS_USER_INTERACTIVE, 0));
+@@ -10536,6 +10756,19 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+             p->timebase_rate > 0.0 ? p->timebase_rate : 1.0,
+             &p->next_timebase_rate);
+     }
++    p->next_rate_step_valid = false;
++    if (!p->presentation_host) {
++        bool timed = p->next_media_pts_valid && frame->pts > 0 && !frame->redraw &&
++                     !frame->still;
++        int64_t dur = !timed ? 0
++            : frame->display_synced && frame->ideal_frame_duration > 0.0
++                ? MP_TIME_S_TO_NS(frame->ideal_frame_duration)
++                : frame->duration > 0.0 ? (int64_t)llrint(frame->duration) : 0;
++        p->next_rate_step_valid = avf_rate_step_frame(
++            &p->rate_step, p->next_media_pts_ns, dur, timed ? frame->pts : 0,
++            p->timebase_rate > 0.0 ? p->timebase_rate : 1.0, &p->next_rate_step_rate,
++            &p->next_rate_step_pts_ns, &p->next_rate_step_host_ns);
++    }
+     p->next_media_stamp_valid = false;
+     if (!p->presentation_host && p->next_media_pts_valid && !frame->redraw &&
+         !frame->still && p->opts->vsync_snap != AVF_VSYNC_SNAP_NO)
+@@ -10697,6 +10930,11 @@ static void uninit(struct vo *vo)
+         dispatch_release(p->ready_queue);
+         p->ready_queue = NULL;
+     }
++    rate_switch_cancel(p);
++    if (p->rate_queue) {
++        dispatch_release(p->rate_queue);
++        p->rate_queue = NULL;
++    }
+ 
+     [p->displayLayer release];
+     p->displayLayer = nil;

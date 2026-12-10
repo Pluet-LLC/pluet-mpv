@@ -217,3 +217,33 @@
 # http_parallel's connections wait while the stream is cancelled
 # (test_http_parallel.sh).
 0374-http-parallel-cancelled-connections-wait.patch
+# Host mode's clock: a pause stops it and a resume goes on from there, a seek
+# moves it past what was stamped before, and a frame shown at once waits for
+# the layer (test_avf_host_clock.sh).
+0380-avfoundation-host-clock-stops-with-a-pause-and-moves-past-a-seek.patch
+# A frame the snap leaves out counts as dropped, and a redraw draws the last
+# frame sent in its place (test_avf_host_clock.sh).
+0381-avfoundation-a-frame-left-out-is-dropped-and-not-drawn-again.patch
+# The enqueue pacing starts at one point per display mode on every device (no
+# table by model), learns only at one frame per refresh, saves "pace3" lines;
+# the recorder logs the layer's frame delay, the link's lateness and the
+# enqueue call's time (test_avf_vsync_snap.sh).
+0382-avfoundation-one-pacing-start-no-table-by-model.patch
+# Full range software frames go to full range buffers; a pooled buffer keeps
+# no colour tag or RPU of the frame before (test_avf_upload_format.sh).
+0383-avfoundation-full-range-uploads-and-no-tags-left-over.patch
+# The composite modes draw every item of the OSD list, not the last.
+0384-avfoundation-composite-modes-draw-the-whole-osd-list.patch
+# A redraw after a layer recovery; vo->hwdec_devs freed; the pace file written
+# off the VO thread.
+0385-avfoundation-redraw-after-recovery-device-list-pace-file-queue.patch
+# Media mode: a speed change takes effect at the frame it starts with, by a
+# timer when that frame is still queued (test_avf_rate_step.sh).
+0386-avfoundation-media-mode-speed-change-at-its-own-frame.patch
+# 0312/0322's subtitle refresh measurement is compiled only with
+# -DMPV_AVF_SUBREF=1; its options stay, and do nothing without it.
+0387-avfoundation-subref-measurement-behind-a-build-flag.patch
+# The MoltenVK context retains the embedder's CAMetalLayer.
+0388-moltenvk-keep-the-layer-while-the-context-lives.patch
+# 0316's enhancement layer kind is carried on for every frame.
+0389-video-dolby-vision-el-kind-follows-the-frames.patch
