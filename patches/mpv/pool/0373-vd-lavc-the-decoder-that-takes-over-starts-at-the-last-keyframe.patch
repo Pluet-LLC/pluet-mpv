@@ -1,0 +1,310 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:47:00 +0000
+Subject: [PATCH] vd_lavc: the decoder that takes over starts at the last keyframe
+
+When a hardware decoder that had delivered pictures began to fail, 0025 gave
+it two keyframes before the software decoder took over, and the software
+decoder was sent nothing of what the hardware had been sent: it began with
+the packet after the one the hardware last failed on, the second keyframe
+itself was lost to it, and it had no picture before the third. The picture
+stood still for up to three keyframe intervals, or for 240 pictures and the
+rest of the interval where keyframes are far apart.
+
+The packets a hardware decoder was sent since the last keyframe are kept
+(references to the demuxer's data, at most 4096 packets or 192 MiB; past that
+it is as before). The decoder that takes over mid-stream is sent them again,
+so it starts with a keyframe at once. Of what it decodes, the pictures the
+hardware had already put out are dropped again, and so are an open GOP's
+pictures before the keyframe, which have nothing to refer to in a new
+decoder: no picture is shown twice, and none that cannot be decoded.
+
+With that the hardware gets one keyframe, not two
+(--hwdec-recover-keyframes=1): if the keyframe fails too, the software
+decoder starts with that keyframe. The pictures of an open GOP that are shown
+before its keyframe fail with the ones they refer to and do not count as the
+keyframe's failure.
+
+--hwdec-recover-max-time (default 2 seconds, 0: off): however far the next
+keyframe is, the hardware is given up once its errors have lasted that much
+of the stream. The software decoder then starts at the keyframe before the
+errors and puts out everything from the first picture that failed, so
+nothing is missing at all.
+
+The diff has two lines of context, so that it applies to the Apple series
+(which changed the lines around) and to the Linux and Windows ones.
+
+test_hwdec_recovery.sh (test_hwdec_takeover.c: the functions verbatim around
+a model of the decoders).
+---
+ video/decode/vd_lavc.c | 196 ++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 190 insertions(+), 6 deletions(-)
+
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+index f69e29f..e7d7f9d 100644
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -154,4 +154,5 @@ struct hwdec_opts {
+     int recover_keyframes;
+     int recover_max_frames;
++    double recover_max_time;
+     char **hwdec_api;
+     char *hwdec_codecs;
+@@ -179,4 +180,5 @@ const struct m_sub_options hwdec_conf = {
+         {"hwdec-recover-keyframes", OPT_INT(recover_keyframes), M_RANGE(0, 64)},
+         {"hwdec-recover-max-frames", OPT_INT(recover_max_frames), M_RANGE(1, 100000)},
++        {"hwdec-recover-max-time", OPT_DOUBLE(recover_max_time), M_RANGE(0, 600)},
+         {"vd-lavc-software-fallback", OPT_REPLACED("hwdec-software-fallback")},
+         {0}
+@@ -185,6 +187,7 @@ const struct m_sub_options hwdec_conf = {
+     .defaults = &(const struct hwdec_opts){
+         .software_fallback = 3,
+-        .recover_keyframes = 2,
++        .recover_keyframes = 1,
+         .recover_max_frames = 240,
++        .recover_max_time = 2.0,
+         .hwdec_api = (char *[]){"no", NULL,},
+         .hwdec_codecs = "h264,vc1,hevc,vp8,vp9,av1,prores,prores_raw,ffv1,dpx,apv",
+@@ -273,4 +276,22 @@ typedef struct lavc_ctx {
+     // (hwdec_fail_count > 0 after the hwdec already delivered frames).
+     int hwdec_err_keyframes;
++    // The burst's start and the newest packet sent, in stream time, and the
++    // pts of that packet and of the last keyframe sent during the burst
++    // (MP_NOPTS_VALUE: unknown).
++    double hwdec_err_start, hwdec_pkt_time, hwdec_pkt_pts, hwdec_err_key_pts;
++
++    // What the hwdec was sent since the last keyframe, that one first, for a
++    // decoder that takes over mid-stream (see hwdec_gop_keep()). gop_complete:
++    // nothing of it is missing.
++    struct demux_packet **gop_packets;
++    int num_gop_packets;
++    size_t gop_bytes;
++    bool gop_complete;
++    // pts of the newest picture decoded (MP_NOPTS_VALUE: none since a reset).
++    double decoded_pts;
++    // After such a takeover: drop the decoded pictures before skip_before
++    // and up to skip_upto, which were shown already or cannot be decoded.
++    bool skip_requeued;
++    double skip_before, skip_upto;
+ 
+     struct mp_image_pool *hwdec_swpool;
+@@ -995,4 +1016,115 @@ static void reset_avctx(struct mp_filter *vd)
+ }
+ 
++// The packets since the last keyframe that a hardware decoder was sent, kept
++// while it is in use. If it fails mid-stream, the decoder that takes over
++// gets them again (hwdec_gop_requeue()) and so starts with a keyframe, at
++// once: without them it had nothing to show before the next keyframe, and
++// the keyframe the hardware failed on was lost to it as well, so that the
++// picture stood still for another whole interval. The packets are
++// references to the demuxer's data, not copies of it.
++#define HWDEC_GOP_MAX_PACKETS 4096
++#define HWDEC_GOP_MAX_BYTES (192u << 20)
++
++static void hwdec_gop_drop(vd_ffmpeg_ctx *ctx)
++{
++    for (int n = 0; n < ctx->num_gop_packets; n++)
++        talloc_free(ctx->gop_packets[n]);
++    ctx->num_gop_packets = 0;
++    ctx->gop_bytes = 0;
++    ctx->gop_complete = false;
++}
++
++static void hwdec_gop_keep(struct mp_filter *vd, struct demux_packet *pkt)
++{
++    vd_ffmpeg_ctx *ctx = vd->priv;
++
++    if (!pkt)
++        return;
++    if (pkt->keyframe) {
++        // (The keyframe's second field can be a keyframe packet of its own.)
++        bool second_field = ctx->gop_complete && ctx->num_gop_packets == 1 &&
++            pkt->pts != MP_NOPTS_VALUE &&
++            ctx->gop_packets[0]->pts != MP_NOPTS_VALUE &&
++            fabs(pkt->pts - ctx->gop_packets[0]->pts) < 0.05;
++        if (!second_field) {
++            hwdec_gop_drop(ctx);
++            ctx->gop_complete = true;
++        }
++    }
++    if (!ctx->gop_complete)
++        return;
++    struct demux_packet *copy =
++        ctx->num_gop_packets < HWDEC_GOP_MAX_PACKETS &&
++        ctx->gop_bytes + pkt->len <= HWDEC_GOP_MAX_BYTES
++            ? demux_copy_packet(vd->packet_pool, pkt) : NULL;
++    if (!copy) {
++        // Too much to keep (or no memory): a takeover waits for the next
++        // keyframe, as it always did.
++        hwdec_gop_drop(ctx);
++        return;
++    }
++    MP_TARRAY_APPEND(ctx, ctx->gop_packets, ctx->num_gop_packets, copy);
++    ctx->gop_bytes += pkt->len;
++}
++
++// The hardware decoder failed after it had delivered pictures: hand what it
++// was sent since the last keyframe to receive_frame()'s fallback, which
++// sends the next decoder ctx->sent_packets. Of what that decodes, the
++// pictures up to the last one the hardware decoded were shown already (they
++// are decoded again only as references), and the ones before the keyframe
++// (an open GOP's leading pictures) have nothing to refer to in a new
++// decoder: neither is put out again.
++static void hwdec_gop_requeue(struct mp_filter *vd)
++{
++    vd_ffmpeg_ctx *ctx = vd->priv;
++
++    if (!ctx->gop_complete || !ctx->num_gop_packets)
++        return;
++
++    if (ctx->hw_probing) {
++        // A decoder that has not delivered a picture yet: what it was sent
++        // from the start is kept, up to 32 packets. Only past those is the
++        // last keyframe the better start for the next one.
++        if (ctx->num_sent_packets < 32)
++            return;
++        for (int n = 0; n < ctx->num_sent_packets; n++)
++            talloc_free(ctx->sent_packets[n]);
++        ctx->num_sent_packets = 0;
++    } else {
++        ctx->skip_requeued = true;
++        ctx->skip_before = ctx->gop_packets[0]->pts;
++        // (Pictures decoded but not put out yet are dropped with the
++        // decoder, and are put out by the next. One whose download failed
++        // counts as put out.)
++        ctx->skip_upto = ctx->num_delay_queue ? MP_NOPTS_VALUE : ctx->decoded_pts;
++        if (ctx->num_delay_queue && ctx->delay_queue[0]->pts != MP_NOPTS_VALUE &&
++            (ctx->skip_before == MP_NOPTS_VALUE ||
++             ctx->delay_queue[0]->pts > ctx->skip_before))
++            ctx->skip_before = ctx->delay_queue[0]->pts;
++    }
++
++    MP_VERBOSE(vd, "Sending the next decoder the %d packets since the last "
++               "keyframe.\n", ctx->num_gop_packets);
++    MP_TARRAY_GROW(ctx, ctx->sent_packets, ctx->num_gop_packets);
++    for (int n = 0; n < ctx->num_gop_packets; n++)
++        ctx->sent_packets[n] = ctx->gop_packets[n];
++    ctx->num_sent_packets = ctx->num_gop_packets;
++    ctx->num_gop_packets = 0;
++    hwdec_gop_drop(ctx);
++}
++
++// Whether a decoded picture is one hwdec_gop_requeue() said not to put out.
++static bool hwdec_skip_requeued(vd_ffmpeg_ctx *ctx, double pts)
++{
++    if (!ctx->skip_requeued)
++        return false;
++    if (pts != MP_NOPTS_VALUE &&
++        ((ctx->skip_before != MP_NOPTS_VALUE && pts < ctx->skip_before) ||
++         (ctx->skip_upto != MP_NOPTS_VALUE && pts <= ctx->skip_upto)))
++        return true;
++    ctx->skip_requeued = false;
++    return false;
++}
++
+ static void flush_all(struct mp_filter *vd)
+ {
+@@ -1011,4 +1143,9 @@ static void flush_all(struct mp_filter *vd)
+     ctx->num_requeue_packets = 0;
+ 
++    hwdec_gop_drop(ctx);
++    ctx->decoded_pts = MP_NOPTS_VALUE;
++    ctx->hwdec_err_start = ctx->hwdec_pkt_time = MP_NOPTS_VALUE;
++    ctx->hwdec_pkt_pts = ctx->hwdec_err_key_pts = MP_NOPTS_VALUE;
++
+     reset_avctx(vd);
+ }
+@@ -1289,5 +1426,5 @@ static void prepare_decoding(struct mp_filter *vd)
+ 
+ // Give a previously working hwdec --hwdec-recover-keyframes keyframes (default
+-// 2) to shake off a decode-error burst before falling back to software. One
++// 1) to shake off a decode-error burst before falling back to software. One
+ // frame the hardware refuses to decode poisons every frame that references
+ // it, so the burst normally runs exactly until the next keyframe and then
+@@ -1297,5 +1434,10 @@ static void prepare_decoding(struct mp_filter *vd)
+ // --hwdec-recover-max-frames (default 240) is the absolute burst ceiling, so
+ // a stream without regular keyframes (e.g. intra refresh) still reaches the
+-// software fallback instead of freezing forever.
++// software fallback instead of freezing forever, and
++// --hwdec-recover-max-time (default 2 seconds of the stream, 0: no limit) is
++// the same for a stream whose next keyframe is far. The decoder that takes
++// over is sent the packets since the last keyframe again
++// (hwdec_gop_requeue()), so it has a picture at once, not at the next
++// keyframe.
+ 
+ static void handle_err(struct mp_filter *vd)
+@@ -1311,4 +1453,8 @@ static void handle_err(struct mp_filter *vd)
+ 
+     ctx->hwdec_fail_count += 1;
++    if (ctx->hwdec_fail_count == 1) {
++        ctx->hwdec_err_start = ctx->hwdec_pkt_time;
++        ctx->hwdec_err_key_pts = MP_NOPTS_VALUE;
++    }
+     if (ctx->hwdec_fail_count < hwdec_opts->software_fallback)
+         return;
+@@ -1318,8 +1464,28 @@ static void handle_err(struct mp_filter *vd)
+     // are content-triggered rather than a broken decoder: hold the fallback
+     // until the burst survives whole keyframe intervals.
++    //
++    // A keyframe of the burst counts once a picture that is shown no earlier
++    // than it fails (itself, as a rule): the pictures an open GOP has before
++    // its keyframe refer to the failed ones, fail like them, and say nothing
++    // about the keyframe. (The decoders this is for decode a packet before
++    // they take the next, so the failure is the newest packet's.)
++    bool leading = ctx->hwdec_err_keyframes > 0 &&
++                   ctx->hwdec_err_key_pts != MP_NOPTS_VALUE &&
++                   ctx->hwdec_pkt_pts != MP_NOPTS_VALUE &&
++                   ctx->hwdec_pkt_pts < ctx->hwdec_err_key_pts;
++    // And however far the next keyframe is, the picture does not stand still
++    // for longer than --hwdec-recover-max-time of the stream.
++    bool too_long = hwdec_opts->recover_max_time > 0 &&
++                    ctx->hwdec_err_start != MP_NOPTS_VALUE &&
++                    ctx->hwdec_pkt_time != MP_NOPTS_VALUE &&
++                    ctx->hwdec_pkt_time - ctx->hwdec_err_start >=
++                        hwdec_opts->recover_max_time;
+     if (!ctx->hwdec_notified ||
+-        ctx->hwdec_err_keyframes >= hwdec_opts->recover_keyframes ||
+-        ctx->hwdec_fail_count >= hwdec_opts->recover_max_frames)
++        (ctx->hwdec_err_keyframes >= hwdec_opts->recover_keyframes && !leading) ||
++        ctx->hwdec_fail_count >= hwdec_opts->recover_max_frames || too_long)
++    {
+         ctx->hwdec_failed = true;
++        hwdec_gop_requeue(vd);
++    }
+ }
+ 
+@@ -1365,6 +1531,17 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+         return ret;
+ 
+-    if (ctx->use_hwdec && ctx->hwdec_fail_count > 0 && pkt && pkt->keyframe)
++    if (ctx->use_hwdec && ctx->hwdec_fail_count > 0 && pkt && pkt->keyframe) {
+         ctx->hwdec_err_keyframes += 1;
++        ctx->hwdec_err_key_pts = pkt->pts;
++    }
++    if (pkt) {
++        ctx->hwdec_pkt_pts = pkt->pts;
++        ctx->hwdec_pkt_time = pkt->dts != MP_NOPTS_VALUE ? pkt->dts : pkt->pts;
++        // (A burst that a seek went through is timed from there.)
++        if (ctx->hwdec_fail_count > 0 && ctx->hwdec_err_start == MP_NOPTS_VALUE)
++            ctx->hwdec_err_start = ctx->hwdec_pkt_time;
++    }
++    if (ctx->use_hwdec)
++        hwdec_gop_keep(vd, pkt);
+ 
+     if (ctx->hw_probing && ctx->num_sent_packets < 32 &&
+@@ -1456,4 +1633,10 @@ static int decode_frame(struct mp_filter *vd)
+     av_frame_unref(ctx->pic);
+ 
++    if (hwdec_skip_requeued(ctx, mpi->pts)) {
++        talloc_free(mpi);
++        return ret;
++    }
++    ctx->decoded_pts = mpi->pts;
++
+     MP_TARRAY_APPEND(ctx, ctx->delay_queue, ctx->num_delay_queue, mpi);
+     return ret;
+@@ -1603,4 +1786,5 @@ static void vd_lavc_reset(struct mp_filter *vd)
+ 
+     flush_all(vd);
++    ctx->skip_requeued = false;
+ 
+     ctx->state = (struct lavc_state){0};

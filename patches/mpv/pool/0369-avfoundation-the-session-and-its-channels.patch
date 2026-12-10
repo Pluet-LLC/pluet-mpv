@@ -1,0 +1,278 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:43:00 +0000
+Subject: [PATCH] avfoundation: leave the session active and wait for its channels
+
+tvOS and iOS, three things about the audio session:
+
+uninit() deactivated the session (setActive:NO) every time an output was
+closed: at each file, at a change of the track or the format, at a fallback.
+The session is the app's, the next output activates it again a moment later,
+and each round trip can take the receiver through a change of mode. The
+outputs no longer deactivate it. An app that wants other apps' sound to come
+back when it stops playing deactivates the session itself.
+
+The preferred number of output channels was set and the output's number read
+at once, before the route had followed, so a 5.1 stream could be opened for
+the 2 channels the route had from the stream before. After the preference is
+set the output's number is waited for (500 ms at most, once for a route that
+does not follow), and so is the route's maximum when it is below what is
+wanted right after activation (250 ms). What is still different is logged as
+a warning; "audio route: ..." has the route, the asked and the given number
+for every open, PCM as well.
+
+The preference was only set for PCM. Passthrough asks for the route's
+maximum now, and ao_spatial for 12 channels or 16 whatever its layout, so a
+route left at 2 channels by a stereo stream is not what Dolby Digital Plus or
+a spatial mix is then played through.
+---
+ audio/out/ao_avfoundation.m | 153 ++++++++++++++++++++++++++++++++++---------
+ audio/out/ao_spatial.m      |  22 ++++---
+ 2 files changed, 134 insertions(+), 41 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index c7eaded..4fb6f7a 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -28,6 +28,8 @@
+ 
+ #include <stdatomic.h>
+ #include <errno.h>
++#include <pthread.h>
++#include <unistd.h>
+ 
+ #import <AVFoundation/AVFoundation.h>
+ #import <Foundation/Foundation.h>
+@@ -35,6 +37,13 @@
+ #import <CoreFoundation/CoreFoundation.h>
+ #import <CoreMedia/CoreMedia.h>
+ 
++bool ao_avfoundation_route_id(char *buf, size_t size);
++#if TARGET_OS_IPHONE
++// Also for mpv's other outputs on iOS and tvOS (ao_spatial, ao_audiounit).
++int ao_avfoundation_max_output_channels(struct ao *ao, int want);
++int ao_avfoundation_set_output_channels(struct ao *ao, int want);
++#endif
++
+ 
+ @interface AVObserver : NSObject {
+     struct ao *ao;
+@@ -2210,6 +2219,102 @@ - (void)dealloc {
+ }
+ @end
+ 
++#if TARGET_OS_IPHONE
++// The audio session is the process's, and so is what was learned of its
++// route: the one that was given time to say how many channels it takes, and
++// the one that kept another number than it was asked for.
++static pthread_mutex_t avf_route_lock = PTHREAD_MUTEX_INITIALIZER;
++static char avf_route_waited[256];
++static struct {
++    char route[256];
++    int want;
++} avf_route_kept;
++
++// How long a route is given to offer more channels, and to take the number
++// asked of it. Both pass at once where there is nothing to wait for.
++#define AVF_ROUTE_OFFER_NS  MP_TIME_MS_TO_NS(250)
++#define AVF_ROUTE_TAKE_NS   MP_TIME_MS_TO_NS(500)
++#define AVF_ROUTE_POLL_US   5000
++
++// The most output channels the route offers. Right after the session was
++// activated an HDMI route may still say 2 where the receiver takes 6 or 8,
++// and a 5.1 film opened then was set up for 2. Where fewer than `want` are
++// offered the route is given a moment, once (a route that has only that many
++// is not waited for again).
++int ao_avfoundation_max_output_channels(struct ao *ao, int want)
++{
++    AVAudioSession *session = AVAudioSession.sharedInstance;
++    NSInteger max = session.maximumOutputNumberOfChannels;
++    if (max >= want)
++        return max;
++    char route[sizeof(avf_route_waited)];
++    ao_avfoundation_route_id(route, sizeof(route));
++    pthread_mutex_lock(&avf_route_lock);
++    bool waited = !strcmp(route, avf_route_waited);
++    pthread_mutex_unlock(&avf_route_lock);
++    if (waited)
++        return max;
++    int64_t start = mp_time_ns();
++    while ((max = session.maximumOutputNumberOfChannels) < want &&
++           mp_time_ns() - start < AVF_ROUTE_OFFER_NS)
++        usleep(AVF_ROUTE_POLL_US);
++    MP_VERBOSE(ao, "audio route: %ld output channels offered after %lld ms "
++               "(%d wanted)\n", (long)max,
++               (long long)((mp_time_ns() - start) / 1000000), want);
++    // (The route may be another one by now.)
++    ao_avfoundation_route_id(route, sizeof(route));
++    pthread_mutex_lock(&avf_route_lock);
++    snprintf(avf_route_waited, sizeof(avf_route_waited), "%s", route);
++    pthread_mutex_unlock(&avf_route_lock);
++    return max;
++}
++
++// Ask the session for `want` output channels, wait (no longer than
++// AVF_ROUTE_TAKE_NS) until the route has them, and say in the log what it
++// has. The number is the session's, and stays what the last output asked
++// for: every output asks, also the ones the system decodes for (passthrough,
++// spatial), which after a stereo file were left with 2. Returns the channels
++// the route has.
++int ao_avfoundation_set_output_channels(struct ao *ao, int want)
++{
++    AVAudioSession *session = AVAudioSession.sharedInstance;
++    NSError *err = nil;
++    bool asked = [session setPreferredOutputNumberOfChannels:want error:&err];
++    if (!asked) {
++        MP_VERBOSE(ao, "audio session: setting the preferred output channels "
++                   "failed: %s\n",
++                   err ? err.localizedDescription.UTF8String : "unknown error");
++    }
++    char route[sizeof(avf_route_kept.route)];
++    ao_avfoundation_route_id(route, sizeof(route));
++    pthread_mutex_lock(&avf_route_lock);
++    bool kept = avf_route_kept.want == want && !strcmp(route, avf_route_kept.route);
++    pthread_mutex_unlock(&avf_route_lock);
++    int64_t start = mp_time_ns();
++    while (asked && !kept && session.outputNumberOfChannels != want &&
++           mp_time_ns() - start < AVF_ROUTE_TAKE_NS)
++        usleep(AVF_ROUTE_POLL_US);
++    NSInteger got = session.outputNumberOfChannels;
++    AVAudioSessionPortDescription *port = session.currentRoute.outputs.firstObject;
++    MP_INFO(ao, "audio route: %s, %ld of %ld output channels (%d asked, "
++            "%lld ms) at %.0f Hz\n", port ? port.portType.UTF8String : "none",
++            (long)got, (long)session.maximumOutputNumberOfChannels, want,
++            (long long)((mp_time_ns() - start) / 1000000), session.sampleRate);
++    pthread_mutex_lock(&avf_route_lock);
++    if (got != want) {
++        if (!kept)
++            MP_WARN(ao, "the audio route has %ld output channels, not the %d "
++                    "asked for\n", (long)got, want);
++        snprintf(avf_route_kept.route, sizeof(avf_route_kept.route), "%s", route);
++        avf_route_kept.want = want;
++    } else if (kept) {
++        avf_route_kept.want = 0;
++    }
++    pthread_mutex_unlock(&avf_route_lock);
++    return got;
++}
++#endif
++
+ static int init(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+@@ -2255,18 +2360,16 @@ static int init(struct ao *ao)
+     session_err = nil;
+     if (![instance setActive:YES error:&session_err])
+         AVF_SESSION_LOG("activation");
+-    NSInteger maxChannels = instance.maximumOutputNumberOfChannels;
+-    if (spdif) {
+-        AVAudioSessionPortDescription *port = instance.currentRoute.outputs.firstObject;
+-        MP_INFO(ao, "compressed audio route: %s, %ld maximum output channels\n",
+-                port ? port.portType.UTF8String : "none", (long)maxChannels);
+-    } else {
+-        NSInteger prefChannels = MIN(maxChannels, ao->channels.num);
+-        session_err = nil;
+-        if (![instance setPreferredOutputNumberOfChannels:prefChannels error:&session_err])
+-            AVF_SESSION_LOG("setting the preferred output channels");
+-    }
+ #undef AVF_SESSION_LOG
++    // PCM asks for its own channels, where the route offers them (the
++    // renderer mixes for a route with fewer). The system decodes a compressed
++    // stream for as many as the route has: all it offers, so that Dolby
++    // Atmos is never mixed down to what a stereo file before it had asked
++    // for. (Dolby Digital has 6 at most, Dolby Digital Plus 8.)
++    int want_channels = spdif ? 8 : ao->channels.num;
++    int max_channels = ao_avfoundation_max_output_channels(ao, want_channels);
++    ao_avfoundation_set_output_channels(ao, spdif ? max_channels
++                                                  : MPMIN(max_channels, want_channels));
+ #endif
+ 
+     if ((p->queue = dispatch_queue_create(
+@@ -2514,17 +2617,7 @@ static int init(struct ao *ao)
+     if (p->queue) dispatch_release(p->queue);
+     if (p->format_description) CFRelease(p->format_description);
+ 
+-#if TARGET_OS_IPHONE
+-    {
+-        NSError *err = nil;
+-        if (![AVAudioSession.sharedInstance setActive:NO
+-                withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+-                error:&err])
+-            MP_VERBOSE(ao, "audio session deactivation failed: %s\n",
+-                       err ? err.localizedDescription.UTF8String : "unknown error");
+-    }
+-#endif
+-
++    // (The audio session stays active: see uninit().)
+     return CONTROL_ERROR;
+ }
+ 
+@@ -2585,16 +2678,12 @@ static void uninit(struct ao *ao)
+         [p->observer release];
+     }
+ 
+-#if TARGET_OS_IPHONE
+-    {
+-        NSError *err = nil;
+-        if (![AVAudioSession.sharedInstance setActive:NO
+-                withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+-                error:&err])
+-            MP_VERBOSE(ao, "audio session deactivation failed: %s\n",
+-                       err ? err.localizedDescription.UTF8String : "unknown error");
+-    }
+-#endif
++    // The audio session stays active. It was deactivated here, so between
++    // two files, at a change of the audio track and at every reload of the
++    // output: the HDMI route was given up and taken again each time, and the
++    // output opened next read the route before it had settled. The session
++    // is the app's: it deactivates it when it is done playing, if it wants
++    // other apps' sound to come back.
+ }
+ 
+ // ao_get_route_id(): the outputs of the audio session's current route on
+diff --git a/audio/out/ao_spatial.m b/audio/out/ao_spatial.m
+index 48711c3..0f30170 100644
+--- a/audio/out/ao_spatial.m
++++ b/audio/out/ao_spatial.m
+@@ -58,6 +58,12 @@
+ #import <AVFoundation/AVFoundation.h>
+ #import <CoreMedia/CoreMedia.h>
+ 
++#if TARGET_OS_IPHONE
++// ao_avfoundation.m
++int ao_avfoundation_max_output_channels(struct ao *ao, int want);
++int ao_avfoundation_set_output_channels(struct ao *ao, int want);
++#endif
++
+ // mpv's ao thread checks the output at least every quarter of the device
+ // buffer while it streams, 125 ms here, so stopping with 250 ms of audio left
+ // leaves one more check in hand. These are scheduling policies.
+@@ -282,6 +288,12 @@ static int init(struct ao *ao)
+     if (@available(iOS 15.0, tvOS 15.0, *))
+         [session setSupportsMultichannelContent:YES error:nil];
+     [session setActive:YES error:nil];
++    // All the output channels the route offers (public API; the system
++    // decides): the number is the session's, and was left at what the output
++    // before this one had asked for, 2 after a stereo file. Only 9.1.6 asked,
++    // for 16.
++    ao_avfoundation_set_output_channels(ao,
++        ao_avfoundation_max_output_channels(ao, p->opt_layout == 16 ? 16 : 12));
+ #endif
+ 
+     int8_t slots[MP_NUM_CHANNELS];
+@@ -317,15 +329,7 @@ static int init(struct ao *ao)
+         int layout = p->opt_layout == 16 ? 16 : 12;
+ #if TARGET_OS_IPHONE
+         // What the system says of the route, for the log: whether it renders
+-        // Dolby Atmos, and how many channels it offers and uses. 9.1.6 asks
+-        // for 16 (public API; the system decides).
+-        if (layout == 16) {
+-            NSError *err = nil;
+-            NSInteger want = MPMIN(16, session.maximumOutputNumberOfChannels);
+-            BOOL ok = [session setPreferredOutputNumberOfChannels:want error:&err];
+-            MP_INFO(ao, "9.1.6: asked for %ld output channels: %s\n", (long)want,
+-                    ok ? "accepted" : err.localizedDescription.UTF8String);
+-        }
++        // Dolby Atmos, and how many channels it offers and uses.
+         long mode = -1;
+         if (@available(iOS 17.2, tvOS 17.2, *))
+             mode = (long)session.renderingMode;

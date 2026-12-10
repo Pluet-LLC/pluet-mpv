@@ -2,8 +2,8 @@
 # The hardware decoder's mid-stream error recovery (patch 0025, made
 # configurable by 0306): handle_err() in video/decode/vd_lavc.c, compiled
 # VERBATIM from the final Apple series, against the option defaults read from
-# the same file. With the defaults a hwdec that has delivered frames gets two
-# keyframes, or 240 errored frames, before the software fallback; while
+# the same file. With the defaults a hwdec that has delivered frames gets one
+# keyframe (0373; two before), or 240 errored frames, before the software fallback; while
 # probing it falls back at --hwdec-software-fallback; --hwdec-recover-keyframes=0
 # is upstream mpv's behaviour. Pass an already-patched mpv tree for offline
 # use; otherwise fetch and patch the pinned source.
@@ -32,3 +32,16 @@ python3 "$E" range "$vd" "$workdir/defaults.inc" --append \
 cc -O1 -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -I"$workdir" \
     -o "$workdir/test" "$root/scripts/test_hwdec_recovery.c"
 "$workdir/test"
+
+# The decoder that takes over (patch 0373): see test_hwdec_takeover.c.
+python3 "$E" symbol "$vd" "$workdir/hwdec_takeover.inc" --fn hwdec_gop_drop --return void
+for fn in hwdec_gop_keep:void hwdec_gop_requeue:void hwdec_skip_requeued:bool handle_err:void \
+          send_packet:int send_queued_packet:void receive_frame:int; do
+    python3 "$E" symbol "$vd" "$workdir/hwdec_takeover.inc" --append --fn "${fn%%:*}" --return "${fn##*:}"
+done
+python3 "$E" define "$vd" "$workdir/hwdec_takeover_defs.inc" --name HWDEC_GOP_MAX_PACKETS --name HWDEC_GOP_MAX_BYTES
+python3 "$E" range "$vd" "$workdir/defaults.inc" --append \
+    --first '        .recover_max_time = ' --last '        .recover_max_time = ' --last-inclusive
+cc -O1 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -I"$workdir" \
+    -o "$workdir/test_takeover" "$root/scripts/test_hwdec_takeover.c" -lm
+"$workdir/test_takeover"

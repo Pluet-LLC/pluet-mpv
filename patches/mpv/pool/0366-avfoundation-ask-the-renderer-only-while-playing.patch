@@ -1,0 +1,415 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:40:00 +0000
+Subject: [PATCH] avfoundation: ask the renderer for PCM only while playing
+
+The PCM sink asked the renderer for data with
+requestMediaDataWhenReadyOnQueue and gave it one buffer for each call of the
+block. On tvOS and iOS the request was never taken back: through a pause, and
+whenever the core had nothing to give (an underrun, the moment before a pause
+reaches the driver), the renderer was ready and called the block, which read
+nothing and returned, and was called again at once. On a Mac that is some
+700000 calls a second for as long as it lasts. macOS, which bounds what it
+feeds ahead, stopped the request at a pause; the others did not.
+
+Now the renderer is asked only while the core has the sink playing:
+- a pause, a stop, the end of the stream and an error take the request back
+  on every platform, and a resume, a start and a change of the output make it
+  again;
+- one call of the block gives buffers for as long as the renderer is ready
+  for more (up to 64, and on macOS up to the bound), as the API is meant to be
+  used, not one;
+- when the core has nothing, the request is taken back and made again 10 ms
+  later, so an underrun is a poll and no loop.
+
+Sound that comes after the sink ran dry was stamped at the clock's present
+time, where its first samples are already late for the output. It is stamped
+--ao-avfoundation-start-ahead ahead of the clock, the time 0364 starts the
+clock ahead by at a start, and the core is told that time, so the picture
+follows it. Sound that follows what the renderer holds is stamped as before,
+at its end. A gap is counted (0363's notes) when a buffer is given after one,
+not at every empty read.
+
+test_ao_avfoundation_pcm.sh: against a real renderer on a Mac, nothing is
+read through a pause, an underrun reads every 10 ms, the resume follows what
+was held without a gap, and sound after an underrun is due 100 ms ahead with
+the core told so.
+---
+ audio/out/ao_avfoundation.m | 209 +++++++++++++++++++++++++++++++------------
+ 1 file changed, 153 insertions(+), 56 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 07054f3..87ff8e2 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -160,9 +160,14 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     // What the renderer was given and has not played yet, for handing it over
+     // again when the system empties the renderer. Only touched on p->queue.
+     NSMutableArray *pcm_queued;
+-    // The renderer was emptied while the sink was paused: ask for data again
+-    // on resume.
+-    bool pcm_rearm;
++    // The renderer is asked for data (feed()) only while the core has the
++    // sink playing: it calls a block that gives it nothing again at once, for
++    // as long as it is ready for more. One-shot, idle at
++    // DISPATCH_TIME_FOREVER, on p->queue: asks again after the core had
++    // nothing to give (pcm_wait()). Left resumed for its whole life, like
++    // avp_timer.
++    dispatch_source_t pcm_timer;
++    bool pcm_waiting;
+     // For the notes on the sink (sink_note()): gaps, where the renderer had
+     // played all it was given before the next buffer came (feed() stamps that
+     // one at the clock, after a silence), and the restarts the system asked
+@@ -365,6 +370,12 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     AVP_START_JOIN,
+ };
+ 
++// PCM sink: the buffers one call of feed() gives the renderer at most (of a
++// tenth of a second each; it holds about 2 s), and how long after the core
++// had nothing to give it is asked again.
++#define PCM_FEED_MAX        64
++#define PCM_WAIT_NS         MP_TIME_MS_TO_NS(10)
++
+ static char avfoundation_queue_key;
+ 
+ static void feed_avp(struct ao *ao);
+@@ -1153,6 +1164,19 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
+ }
+ #endif  // TARGET_OS_OSX
+ 
++// Have the renderer ask for no more data, and nothing ask it again later.
++// p->queue only.
++static void pcm_stop_requests(struct priv *p)
++{
++    [p->renderer stopRequestingMediaData];
++#if TARGET_OS_OSX
++    pcm_cancel_pending_feed(p);
++#endif
++    p->pcm_waiting = false;
++    dispatch_source_set_timer(p->pcm_timer, DISPATCH_TIME_FOREVER,
++                              DISPATCH_TIME_FOREVER, 0);
++}
++
+ // The clock's time. Started for a time ahead (pcm_run()), the clock stands
+ // until then; this counts down to the time it stands at instead, so that how
+ // far a time is from it is how long until that time is played. p->queue only.
+@@ -1304,21 +1328,19 @@ static void sink_notes_after_resume(struct priv *p, bool resumed)
+     p->note_at[1] = resumed ? now + MP_TIME_S_TO_NS(10) : 0;
+ }
+ 
+-static void feed(struct ao *ao)
++enum {
++    PCM_FED,        // the renderer was given a buffer
++    PCM_EMPTY,      // the core had nothing to give
++    PCM_DONE,       // the end of the stream, or an error
++};
++
++// Give the renderer one buffer of the core's sound.
++static int feed_buffer(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+     int samplerate = ao->samplerate;
+     int sstride = ao->sstride;
+-
+-#if TARGET_OS_OSX
+-    if (p->pcm_lookahead_ns) {
+-        int64_t now = pcm_clock_ns(p);
+-        if (p->end_time_av - now >= p->pcm_lookahead_ns) {
+-            pcm_pause_feeding(ao);
+-            return;
+-        }
+-    }
+-#endif
++    int res = PCM_EMPTY;
+ 
+     CMBlockBufferRef block_buffer = NULL;
+     CMSampleBufferRef sample_buffer = NULL;
+@@ -1330,16 +1352,19 @@ static void feed(struct ao *ao)
+ 
+     int64_t cur_time_av = pcm_clock_ns(p);
+     int64_t cur_time_mp = mp_time_ns();
+-    // The renderer played all it held: what comes now follows a silence.
+-    if (p->end_time_av >= 0 && p->end_time_av < cur_time_av) {
+-        p->pcm_gaps++;
+-        p->pcm_gap_ns += cur_time_av - p->end_time_av;
+-    }
+     sink_notes_due(ao);
+     int64_t end_time_av = MPMAX(p->end_time_av, cur_time_av);
+-    // Nothing is played before the clock starts.
+-    if (p->pcm_sched_at)
++    if (p->pcm_sched_at) {
++        // Nothing is played before the clock starts.
+         end_time_av = MPMAX(end_time_av, p->pcm_sched_time);
++    } else if (p->end_time_av < cur_time_av) {
++        // The running clock is past all the renderer was given (an underrun,
++        // or a first buffer that comes after the clock started): what comes
++        // now is not due at once, where its head would be late for the
++        // output and cut, but as far ahead as the clock is started at a
++        // start. The core is told when it plays, as always.
++        end_time_av = cur_time_av + (int64_t)(p->opt_start_ahead * 1e9);
++    }
+     int64_t time_delta = CMTimeGetNanoseconds(CMTimeMake(request_sample_count, samplerate));
+     bool eof;
+     int real_sample_count = ao_read_data(ao, data, request_sample_count, end_time_av - cur_time_av + cur_time_mp + time_delta, &eof, false, true);
+@@ -1350,14 +1375,20 @@ static void feed(struct ao *ao)
+             CMTimeGetNanoseconds(CMTimeMake(real_sample_count, samplerate)));
+     }
+     if (eof) {
+-        [p->renderer stopRequestingMediaData];
++        pcm_stop_requests(p);
+         p->pcm_started = false;
+         p->pcm_eof = true;
+         ao_stop_streaming_tail(ao);
++        res = PCM_DONE;
+     }
+     if (real_sample_count == 0) {
+         goto finish;
+     }
++    // The renderer had played all it held: what comes now follows a silence.
++    if (p->end_time_av >= 0 && p->end_time_av < cur_time_av) {
++        p->pcm_gaps++;
++        p->pcm_gap_ns += end_time_av - p->end_time_av;
++    }
+ 
+     if ((err = CMBlockBufferCreateWithMemoryBlock(
+         NULL,
+@@ -1405,15 +1436,79 @@ static void feed(struct ao *ao)
+ 
+     time_delta = CMTimeGetNanoseconds(CMTimeMake(real_sample_count, samplerate));
+     p->end_time_av = end_time_av + time_delta;
++    if (res != PCM_DONE)
++        res = PCM_FED;
+ 
+     goto finish;
+ 
+ error:
++    pcm_stop_requests(p);
+     ao_request_reload(ao);
++    res = PCM_DONE;
+ finish:
+     if (data[0]) CFAllocatorDeallocate(NULL, data[0]);
+     if (block_buffer) CFRelease(block_buffer);
+     if (sample_buffer) CFRelease(sample_buffer);
++    return res;
++}
++
++static void pcm_request_data(struct ao *ao);
++
++// The core had nothing to give (an underrun; a pause the driver has not been
++// told of yet). The renderer calls a block that returns without a buffer
++// again at once, for as long as it is ready for more, which kept a core busy
++// until there was sound again: ask it no more, and again in a moment.
++static void pcm_wait(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    pcm_stop_requests(p);
++    p->pcm_waiting = true;
++    dispatch_source_set_timer(p->pcm_timer,
++                              dispatch_time(DISPATCH_TIME_NOW, PCM_WAIT_NS),
++                              DISPATCH_TIME_FOREVER, PCM_WAIT_NS / 10);
++}
++
++// pcm_timer. p->queue only.
++static void pcm_timer_fired(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    dispatch_source_set_timer(p->pcm_timer, DISPATCH_TIME_FOREVER,
++                              DISPATCH_TIME_FOREVER, 0);
++    if (p->pcm_waiting) {
++        p->pcm_waiting = false;
++        if (p->pcm_started && !p->pcm_paused)
++            pcm_request_data(ao);
++    }
++}
++
++// The renderer asks for data, on p->queue: give it buffers until it has
++// enough. (It calls again while it is ready for more, and need not: all it
++// says is that it calls "at its convenience", and that the block is to go on
++// until it is no longer ready.)
++static void feed(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    for (int n = 0; n < PCM_FEED_MAX; n++) {
++        // A call that was on its way when the sink was stopped or paused.
++        if (!p->pcm_started || p->pcm_paused)
++            return;
++#if TARGET_OS_OSX
++        if (p->pcm_lookahead_ns &&
++            p->end_time_av - pcm_clock_ns(p) >= p->pcm_lookahead_ns)
++        {
++            pcm_pause_feeding(ao);
++            return;
++        }
++#endif
++        int res = feed_buffer(ao);
++        if (res == PCM_EMPTY)
++            pcm_wait(ao);
++        if (res != PCM_FED || !p->renderer.readyForMoreMediaData)
++            return;
++    }
+ }
+ 
+ // Have the renderer ask for data: feed().
+@@ -1481,10 +1576,7 @@ static int64_t cut(struct ao *ao, int64_t keep_min_ns, int64_t keep_max_ns,
+         if (end - now < keep_min_ns)
+             return;
+         if (end - now > keep_max_ns) {
+-            [p->renderer stopRequestingMediaData];
+-#if TARGET_OS_OSX
+-            pcm_cancel_pending_feed(p);
+-#endif
++            pcm_stop_requests(p);
+             bool cut_done = false;
+             for (NSUInteger n = 0; n < count; n++) {
+                 CMSampleBufferRef b = (CMSampleBufferRef)p->pcm_queued[n];
+@@ -1591,7 +1683,6 @@ static void start(struct ao *ao)
+         p->pcm_started = true;
+         p->pcm_paused = false;
+         p->pcm_eof = false;
+-        p->pcm_rearm = false;
+         // A start that no stop() came before (after an underrun that a pause
+         // and a resume followed, which the core resumes with a start; after
+         // EOF, with more to play): the renderer still holds sound it has not
+@@ -1600,10 +1691,7 @@ static void start(struct ao *ao)
+         bool follows = p->pcm_held && p->end_time_av > pcm_clock_ns(p);
+         if (!follows) {
+             if (p->pcm_held) {
+-                [p->renderer stopRequestingMediaData];
+-#if TARGET_OS_OSX
+-                pcm_cancel_pending_feed(p);
+-#endif
++                pcm_stop_requests(p);
+                 pcm_halt(p);
+                 [p->renderer flush];
+                 p->pcm_held = false;
+@@ -1636,19 +1724,17 @@ static void stop(struct ao *ao)
+         }
+         sink_notes_after_resume(p, false);
+         sink_note(ao, "stopped");
+-        [p->renderer stopRequestingMediaData];
++        pcm_stop_requests(p);
+         [p->renderer flush];
+         pcm_halt(p);
+         p->pcm_held = false;
+         p->pcm_started = false;
+         p->pcm_eof = false;
+-        p->pcm_rearm = false;
+         [p->pcm_queued removeAllObjects];
+ #if TARGET_OS_OSX
+         // A frozen clock never drains the queue, so leave nothing scheduled;
+         // start() turns feeding back on.
+         p->feed_enabled = false;
+-        pcm_cancel_pending_feed(p);
+ #endif
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+@@ -1711,23 +1797,17 @@ static bool set_pause(struct ao *ao, bool paused)
+         }
+         if (paused) {
+             pcm_halt(p);
++            // The core gives nothing while paused, and the clock is stopped,
++            // so nothing the renderer holds is used up: it is asked again at
++            // the resume. On tvOS and iOS it went on being asked, and called
++            // feed() for nothing all through a pause wherever it was not full
++            // when the pause came.
++            pcm_stop_requests(p);
+ #if TARGET_OS_OSX
+-            // The clock is stopped, so the bound can never be undercut again
+-            // on its own. Stop asking rather than waking every half-bound to
+-            // rediscover that.
+-            if (p->pcm_lookahead_ns)
+-                pcm_set_feeding(ao, false);
++            p->feed_enabled = false;
+ #endif
+         } else {
+-#if TARGET_OS_OSX
+-            if (p->pcm_lookahead_ns) {
+-                pcm_set_feeding(ao, true);
+-                p->pcm_rearm = false;
+-            }
+-#endif
+-            if (p->pcm_rearm)
+-                pcm_request_data(ao);
+-            p->pcm_rearm = false;
++            pcm_request_data(ao);
+             pcm_run(ao);
+         }
+     };
+@@ -1816,7 +1896,7 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+     // sink the core has running: one it paused, or that reached EOF, has
+     // nothing to read, so the renderer would stay ready and call feed() again
+     // at once, spinning a core until playback resumed. A paused sink asks on
+-    // resume (set_pause()).
++    // resume (set_pause()), as after any pause.
+     // The clock stops for it and starts again some way ahead (pcm_run()), so
+     // the new output has the sound due first in time. The system tells of one
+     // change twice (the output changed; the renderer was emptied), one right
+@@ -1833,10 +1913,7 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+             ao_request_reload(ao);
+             return;
+         }
+-        [p->renderer stopRequestingMediaData];
+-#if TARGET_OS_OSX
+-        pcm_cancel_pending_feed(p);
+-#endif
++        pcm_stop_requests(p);
+         pcm_halt(p);
+         [p->renderer flush];
+         pcm_drop_played(p);
+@@ -1853,10 +1930,9 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+         }
+         p->pcm_restarts++;
+         sink_note(ao, p->pcm_paused ? "handed over again, paused" : "handed over again");
+-        if (p->pcm_paused) {
+-            p->pcm_rearm = p->pcm_started;
++        // (A paused sink asks for data again when it is resumed.)
++        if (p->pcm_paused)
+             return;
+-        }
+         pcm_run(ao);
+         if (p->pcm_started)
+             pcm_request_data(ao);
+@@ -2200,6 +2276,17 @@ static int init(struct ao *ao)
+ 
+     [p->synchronizer addRenderer:p->renderer];
+     p->pcm_queued = [[NSMutableArray alloc] init];
++    if ((p->pcm_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
++                                               p->queue)) == NULL) {
++        MP_FATAL(ao, "failed to create the feed timer\n");
++        goto error;
++    }
++    dispatch_source_set_event_handler(p->pcm_timer, ^{
++        pcm_timer_fired(ao);
++    });
++    dispatch_source_set_timer(p->pcm_timer, DISPATCH_TIME_FOREVER,
++                              DISPATCH_TIME_FOREVER, 0);
++    dispatch_resume(p->pcm_timer);
+ #if HAVE_MACOS_11_3_FEATURES
+     if (@available(tvOS 14.5, iOS 14.5, macOS 11.3, *)) {
+         [p->synchronizer setDelaysRateChangeUntilHasSufficientMediaData:NO];
+@@ -2257,6 +2344,11 @@ static int init(struct ao *ao)
+         dispatch_release(p->avp_timer);
+         p->avp_timer = NULL;
+     }
++    if (p->pcm_timer) {
++        dispatch_source_cancel(p->pcm_timer);
++        dispatch_release(p->pcm_timer);
++        p->pcm_timer = NULL;
++    }
+ #if TARGET_OS_OSX
+     if (p->feed_timer) {
+         dispatch_source_cancel(p->feed_timer);
+@@ -2329,6 +2421,11 @@ static void uninit(struct ao *ao)
+         // as this returns. Cancelling on p->queue means no handler is
+         // mid-flight and none can start afterwards. stop() above already
+         // left the timer idle.
++        dispatch_sync(p->queue, ^{
++            dispatch_source_cancel(p->pcm_timer);
++        });
++        dispatch_release(p->pcm_timer);
++        p->pcm_timer = NULL;
+ #if TARGET_OS_OSX
+         if (p->feed_timer) {
+             dispatch_sync(p->queue, ^{

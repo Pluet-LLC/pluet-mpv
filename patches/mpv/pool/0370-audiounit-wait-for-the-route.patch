@@ -1,0 +1,126 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:44:00 +0000
+Subject: [PATCH] audiounit: read the rate and the channels once the route has followed
+
+ao_audiounit (iOS, tvOS) set the session's preferred sample rate and channel
+count and read the session's values in the same breath. The route follows a
+little later, so the unit could be opened for the rate and the channels of
+the stream before, and resample or mix down for the life of the output.
+
+After the preference is set, the output's channel count and the sample rate
+are waited for (500 ms and 200 ms at most; a route that keeps its own value
+is remembered, so it is waited for once, not at every open). The session is
+no longer deactivated in uninit(), as in 0369.
+---
+ audio/out/ao_audiounit.m | 71 +++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 62 insertions(+), 9 deletions(-)
+
+diff --git a/audio/out/ao_audiounit.m b/audio/out/ao_audiounit.m
+index eb344fc..dd9db3e 100644
+--- a/audio/out/ao_audiounit.m
++++ b/audio/out/ao_audiounit.m
+@@ -103,6 +103,58 @@ static OSStatus render_cb_lpcm(void *ctx, AudioUnitRenderActionFlags *aflags,
+     return noErr;
+ }
+ 
++#if HAVE_AVFOUNDATION
++// ao_avfoundation.m
++bool ao_avfoundation_route_id(char *buf, size_t size);
++int ao_avfoundation_max_output_channels(struct ao *ao, int want);
++int ao_avfoundation_set_output_channels(struct ao *ao, int want);
++#endif
++
++static NSInteger au_max_output_channels(struct ao *ao, int want)
++{
++#if HAVE_AVFOUNDATION
++    return ao_avfoundation_max_output_channels(ao, want);
++#else
++    return AVAudioSession.sharedInstance.maximumOutputNumberOfChannels;
++#endif
++}
++
++static void au_set_output_channels(struct ao *ao, NSInteger want)
++{
++#if HAVE_AVFOUNDATION
++    ao_avfoundation_set_output_channels(ao, (int)want);
++#else
++    [AVAudioSession.sharedInstance setPreferredOutputNumberOfChannels:want error:nil];
++#endif
++}
++
++// The rate asked of the session (init_audiounit()) is the route's a moment
++// after the session was activated, where the route takes it. Wait for that,
++// no longer than 0.2 s, and not again for a rate the route did not take.
++static void au_wait_sample_rate(struct ao *ao)
++{
++    static _Atomic int kept_rate;
++    static char kept_route[256];
++    AVAudioSession *instance = AVAudioSession.sharedInstance;
++    char route[sizeof(kept_route)] = "";
++
++#if HAVE_AVFOUNDATION
++    ao_avfoundation_route_id(route, sizeof(route));
++#endif
++    // (Only the thread that opens outputs comes here.)
++    bool kept = kept_rate == ao->samplerate && !strcmp(route, kept_route);
++    int64_t start = mp_time_ns();
++    while (!kept && lrint(instance.sampleRate) != ao->samplerate &&
++           mp_time_ns() - start < MP_TIME_MS_TO_NS(200))
++        usleep(5000);
++    if (lrint(instance.sampleRate) != ao->samplerate) {
++        kept_rate = ao->samplerate;
++        snprintf(kept_route, sizeof(kept_route), "%s", route);
++    } else if (kept) {
++        kept_rate = 0;
++    }
++}
++
+ static bool init_audiounit(struct ao *ao)
+ {
+     AudioStreamBasicDescription asbd;
+@@ -112,16 +164,12 @@ static bool init_audiounit(struct ao *ao)
+     struct priv *p = ao->priv;
+     AVAudioSession *instance = AVAudioSession.sharedInstance;
+     AVAudioSessionPortDescription *port = nil;
+-    NSInteger maxChannels = instance.maximumOutputNumberOfChannels;
+-    NSInteger prefChannels = MIN(maxChannels, ao->channels.num);
+ 
+     if (af_fmt_is_spdif(ao->format)) {
+         MP_FATAL(ao, "audiounit does not support spdif formats\n");
+         return false;
+     }
+ 
+-    MP_VERBOSE(ao, "max channels: %ld, requested: %d\n", maxChannels, (int)ao->channels.num);
+-
+     AVAudioSessionCategoryOptions options = 0;
+     if (!(ao->init_flags & AO_INIT_EXCLUSIVE)) {
+         options |= AVAudioSessionCategoryOptionMixWithOthers;
+@@ -133,7 +181,15 @@ static bool init_audiounit(struct ao *ao)
+     // so nothing is resampled where the route takes it; the system decides.
+     [instance setPreferredSampleRate:ao->samplerate error:nil];
+     [instance setActive:YES error:nil];
+-    [instance setPreferredOutputNumberOfChannels:prefChannels error:nil];
++    // The route's channels and rate are read once it has taken what was asked
++    // of it, or after a moment (once for a route that keeps its own): read at
++    // once, they were what the route had before, and the unit was set up for
++    // those.
++    NSInteger maxChannels = au_max_output_channels(ao, ao->channels.num);
++    NSInteger prefChannels = MIN(maxChannels, ao->channels.num);
++    MP_VERBOSE(ao, "max channels: %ld, requested: %d\n", maxChannels, (int)ao->channels.num);
++    au_set_output_channels(ao, prefChannels);
++    au_wait_sample_rate(ao);
+     MP_INFO(ao, "route: %d Hz asked, %.0f Hz out; %ld of %ld channels\n", ao->samplerate,
+             instance.sampleRate, (long)instance.outputNumberOfChannels, (long)maxChannels);
+     // A rate the route keeps different is converted once, here by mpv's
+@@ -253,10 +309,7 @@ static void uninit(struct ao *ao)
+     AudioUnitUninitialize(p->audio_unit);
+     AudioComponentInstanceDispose(p->audio_unit);
+ 
+-    [AVAudioSession.sharedInstance
+-        setActive:NO
+-        withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+-        error:nil];
++    // The audio session stays active, as in ao_avfoundation's uninit().
+ }
+ 
+ static int init(struct ao *ao)

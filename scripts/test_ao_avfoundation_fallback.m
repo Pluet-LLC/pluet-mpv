@@ -416,14 +416,37 @@ static void *run(void *unused)
             set_clock(t2 + 11 * timeout - 1);
             tick(stall);
             CHECK(fallbacks == 2, "the paused time does not count");
+            // Still stalled: a new item for the stream from where the
+            // playhead stands (here 0: all that was fed), and no PCM fallback
+            // (it was one until the stall was made to try again).
+            struct priv before = on_queue(stall, false);
             set_clock(t2 + 11 * timeout);
             s = tick(stall);
-            CHECK(logged(MSGL_ERR, "playback stalled again") == 1 && fallbacks == 3 && reloads == 0,
-                  "still stalled a timeout after resuming: the PCM fallback (%d)", fallbacks);
-            CHECK(s.spdif_reload_requested && q->player.rate == 0, "and the player stops");
-            set_clock(t2 + 20 * timeout);
+            CHECK(logged(MSGL_WARN, "playback stalled again") == 1 && fallbacks == 2 && reloads == 0,
+                  "still stalled a timeout after resuming: no PCM fallback (%d)", fallbacks);
+            CHECK(s.avp_rebuilt && s.avp_rebuilds == 1 && s.item && s.item != before.item &&
+                  !s.spdif_reload_requested, "but a new item");
+            CHECK(s.es_pts == before.es_pts && s.es_len == before.es_len && s.es_head == 0 &&
+                  s.pulled_samples == before.pulled_samples,
+                  "which has all of the stream the playhead had not reached (%.3f of %.3f s)",
+                  s.es_pts / 1e9, before.es_pts / 1e9);
+            // That one does not start either (nothing plays here): its start
+            // is tried like any, and then another is made, as long as the
+            // core has the sink playing.
+            int64_t t3 = t2 + 11 * timeout;
+            s = tick(stall);
+            CHECK(s.avp_rate_applied && s.avp_start_deadline == t3 + GRACE, "its start is supervised");
+            set_clock(t3 + GRACE);
             tick(stall);
-            CHECK(fallbacks == 3, "once");
+            set_clock(t3 + 2 * GRACE);
+            s = tick(stall);
+            CHECK(logged(MSGL_WARN, "the new item did not start") == 1 && s.avp_rebuilds == 2 &&
+                  fallbacks == 2 && reloads == 0 && !s.spdif_reload_requested,
+                  "a new item that does not start is made again, not given up for PCM (%d)", fallbacks);
+            audio_out_avfoundation.set_pause(stall, true);
+            set_clock(t3 + 20 * GRACE);
+            s = on_queue(stall, false);
+            CHECK(s.avp_rebuilds == 2 && fallbacks == 2, "nothing while paused");
             audio_out_avfoundation.uninit(stall);
             free_ao(stall);
         }
@@ -442,7 +465,7 @@ static void *run(void *unused)
                 set_clock(t2 + 30 * GRACE + n * MP_TIME_S_TO_NS(60));
                 tick(off);
             }
-            CHECK(logged(MSGL_WARN, "playback stalled") == warned && fallbacks == 3,
+            CHECK(logged(MSGL_WARN, "playback stalled") == warned && fallbacks == 2,
                   "--ao-avfoundation-compressed-stall-timeout=0 disables it");
             audio_out_avfoundation.uninit(off);
             free_ao(off);

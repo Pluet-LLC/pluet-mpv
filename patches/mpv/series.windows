@@ -7,3 +7,7 @@
 # 0025's recovery as --hwdec-recover-keyframes/--hwdec-recover-max-frames,
 # defaults unchanged (test test_hwdec_recovery.sh).
 0306-vd-lavc-options-for-the-hwdec-error-recovery.patch
+# The decoder that takes over is sent the packets since the last keyframe;
+# one keyframe of patience, and --hwdec-recover-max-time
+# (test_hwdec_recovery.sh).
+0373-vd-lavc-the-decoder-that-takes-over-starts-at-the-last-keyframe.patch

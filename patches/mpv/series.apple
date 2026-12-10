@@ -183,3 +183,37 @@
 # The same for a resume of the passthrough sink, off unless asked for with
 # --ao-avfoundation-compressed-resume-ahead (test_ao_avfoundation_resume_at.sh).
 0365-avfoundation-a-passthrough-resume-set-for-a-time.patch
+# The renderer asked for PCM only while the core has the sink playing (it
+# called for data without a break through a pause and an underrun), given
+# buffers until it has enough, and sound after an underrun due as far ahead as
+# a start (test_ao_avfoundation_pcm.sh).
+0366-avfoundation-ask-the-renderer-only-while-playing.patch
+# The end of a PCM stream told the core when it was heard, not when it was
+# read: the last 2 s of a file are played (test_ao_end_when_heard.sh,
+# test_ao_avfoundation_pcm.sh).
+0367-avfoundation-the-end-of-pcm-is-when-it-was-heard.patch
+# PCM under Apple's standard layout tags: 5.1(side) as 5.1, 7.1 and 6.1 in
+# Apple's order, nothing labelled surround direct or unknown
+# (test_ao_avfoundation_pcm.sh).
+0368-avfoundation-standard-channel-layouts.patch
+# tvOS/iOS: the outputs leave the audio session active, wait for the route to
+# take the channel count, ask for it in passthrough and ao_spatial too, and
+# log the route ("audio route: ...").
+0369-avfoundation-the-session-and-its-channels.patch
+# The same for ao_audiounit's sample rate and channels.
+0370-audiounit-wait-for-the-route.patch
+# Notifications and requests for data that come while or after an output is
+# closed; autorelease pools around the drivers' entries
+# (test_ao_avfoundation_pcm.sh, with the address sanitizer).
+0371-avfoundation-nothing-reaches-a-closed-output.patch
+# A passthrough stream whose player stalls a second time gets a new item from
+# the playhead on, not PCM; --ao-avfoundation-compressed-start=join is gone
+# (test_ao_avfoundation_rebuild.sh, test_ao_avfoundation_fallback.sh).
+0372-avfoundation-a-stalled-passthrough-stream-gets-a-new-item.patch
+# The decoder that takes over from a hardware decoder failing mid-stream is
+# sent the packets since the last keyframe; one keyframe of patience, and
+# --hwdec-recover-max-time (test_hwdec_recovery.sh).
+0373-vd-lavc-the-decoder-that-takes-over-starts-at-the-last-keyframe.patch
+# http_parallel's connections wait while the stream is cancelled
+# (test_http_parallel.sh).
+0374-http-parallel-cancelled-connections-wait.patch

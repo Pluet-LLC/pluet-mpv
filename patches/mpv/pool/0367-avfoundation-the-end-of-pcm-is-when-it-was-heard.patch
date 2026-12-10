@@ -1,0 +1,222 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:41:00 +0000
+Subject: [PATCH] avfoundation: the end of PCM is when it was heard
+
+The renderer holds up to 2 s of sound that mpv has given it. The core took
+the sink's read of EOF for the end of playback (buffer.c clears "playing"
+there for every pull output that does not drain itself), so at the end of a
+file that is not followed without a gap, the output was reset or closed with
+that sound still in the renderer: up to the last 2 s of a file were not
+heard. 0364 already has a start that comes while the rest plays follow it;
+this is the rest.
+
+ao->ends_when_heard: an output that says itself when the end of the stream
+was heard. buffer.c leaves it "playing" after the read of EOF (the tail state
+of 0334 is entered as before, so the end time and a pause in the tail are
+kept), and the driver calls ao_finish_streaming() when its clock has reached
+the end of what it was given. For such an output a resume in the tail goes
+to the driver's set_pause() while the core's queue is empty, and to start()
+once there is new sound, since "playing" no longer tells the two apart.
+
+The PCM sink sets it. At EOF it arms its timer for the time the clock reaches
+end_time_av, and again after a resume or a change of the output; a pause, a
+stop and new sound cancel it.
+
+test_ao_end_when_heard.sh (the core's functions, verbatim) and
+test_ao_avfoundation_pcm.sh (a real renderer: the end is told when the clock
+is there, not at EOF, also across a pause, and not at all after a stop or
+when more sound came).
+---
+ audio/out/ao_avfoundation.m | 46 ++++++++++++++++++++++++++++++++++++++++++--
+ audio/out/buffer.c          | 14 +++++++++-----
+ audio/out/internal.h        |  6 ++++++
+ 3 files changed, 59 insertions(+), 7 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 87ff8e2..830303c 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -157,6 +157,7 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     bool pcm_started;
+     bool pcm_paused;
+     bool pcm_eof;                // ended by EOF; what was queued plays on
++    bool pcm_ended;              // and the core was told that it was played
+     // What the renderer was given and has not played yet, for handing it over
+     // again when the system empties the renderer. Only touched on p->queue.
+     NSMutableArray *pcm_queued;
+@@ -164,8 +165,9 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     // sink playing: it calls a block that gives it nothing again at once, for
+     // as long as it is ready for more. One-shot, idle at
+     // DISPATCH_TIME_FOREVER, on p->queue: asks again after the core had
+-    // nothing to give (pcm_wait()). Left resumed for its whole life, like
+-    // avp_timer.
++    // nothing to give (pcm_wait()), and after EOF tells the core when all of
++    // the sound was played (pcm_check_end()). Left resumed for its whole
++    // life, like avp_timer.
+     dispatch_source_t pcm_timer;
+     bool pcm_waiting;
+     // For the notes on the sink (sink_note()): gaps, where the renderer had
+@@ -1328,6 +1330,31 @@ static void sink_notes_after_resume(struct priv *p, bool resumed)
+     p->note_at[1] = resumed ? now + MP_TIME_S_TO_NS(10) : 0;
+ }
+ 
++// After EOF the renderer goes on playing what it was given, about 2 s. The
++// end of the stream is when the clock has reached the end of that, and the
++// core is told then (ao_finish_streaming()): told when EOF was read, it took
++// the audio as over, emptied the sink, and the last 2 s were never heard (of
++// a song, or with no gapless playback, or before the output was closed). The
++// timer comes back here when that is due; a pause stops it with the clock,
++// and whoever starts the clock again calls this. p->queue only.
++static void pcm_check_end(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (!p->pcm_eof || p->pcm_ended || !p->pcm_running)
++        return;
++    int64_t left = p->pcm_held ? p->end_time_av - pcm_clock_ns(p) : 0;
++    if (left > 0) {
++        dispatch_source_set_timer(p->pcm_timer,
++                                  dispatch_time(DISPATCH_TIME_NOW, left),
++                                  DISPATCH_TIME_FOREVER, NSEC_PER_MSEC);
++        return;
++    }
++    p->pcm_ended = true;
++    MP_VERBOSE(ao, "end of the stream: all of it was played\n");
++    ao_finish_streaming(ao);
++}
++
+ enum {
+     PCM_FED,        // the renderer was given a buffer
+     PCM_EMPTY,      // the core had nothing to give
+@@ -1378,10 +1405,13 @@ static int feed_buffer(struct ao *ao)
+         pcm_stop_requests(p);
+         p->pcm_started = false;
+         p->pcm_eof = true;
++        p->pcm_ended = false;
+         ao_stop_streaming_tail(ao);
+         res = PCM_DONE;
+     }
+     if (real_sample_count == 0) {
++        if (eof)
++            pcm_check_end(ao);
+         goto finish;
+     }
+     // The renderer had played all it held: what comes now follows a silence.
+@@ -1436,6 +1466,8 @@ static int feed_buffer(struct ao *ao)
+ 
+     time_delta = CMTimeGetNanoseconds(CMTimeMake(real_sample_count, samplerate));
+     p->end_time_av = end_time_av + time_delta;
++    if (eof)
++        pcm_check_end(ao);
+     if (res != PCM_DONE)
+         res = PCM_FED;
+ 
+@@ -1481,6 +1513,7 @@ static void pcm_timer_fired(struct ao *ao)
+         if (p->pcm_started && !p->pcm_paused)
+             pcm_request_data(ao);
+     }
++    pcm_check_end(ao);
+ }
+ 
+ // The renderer asks for data, on p->queue: give it buffers until it has
+@@ -1682,7 +1715,11 @@ static void start(struct ao *ao)
+     void (^pcm_start_block)(void) = ^{
+         p->pcm_started = true;
+         p->pcm_paused = false;
++        // (After EOF the timer may be set for the end of what is held.)
++        if (p->pcm_eof)
++            pcm_stop_requests(p);
+         p->pcm_eof = false;
++        p->pcm_ended = false;
+         // A start that no stop() came before (after an underrun that a pause
+         // and a resume followed, which the core resumes with a start; after
+         // EOF, with more to play): the renderer still holds sound it has not
+@@ -1730,6 +1767,7 @@ static void stop(struct ao *ao)
+         p->pcm_held = false;
+         p->pcm_started = false;
+         p->pcm_eof = false;
++        p->pcm_ended = false;
+         [p->pcm_queued removeAllObjects];
+ #if TARGET_OS_OSX
+         // A frozen clock never drains the queue, so leave nothing scheduled;
+@@ -1789,6 +1827,7 @@ static bool set_pause(struct ao *ao, bool paused)
+         if (!paused && p->pcm_eof) {
+             // Only the rest of what was queued before EOF is played.
+             pcm_run(ao);
++            pcm_check_end(ao);
+             return;
+         }
+         if (!paused && !p->pcm_started) {
+@@ -1936,6 +1975,7 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+         pcm_run(ao);
+         if (p->pcm_started)
+             pcm_request_data(ao);
++        pcm_check_end(ao);
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+         restart_block();
+@@ -2325,6 +2365,8 @@ static int init(struct ao *ao)
+ 
+     // AVSampleBufferAudioRenderer read ahead aggressively
+     ao->device_buffer = ao->samplerate * 2;
++    // and EOF is read that long before it is heard (pcm_check_end())
++    ao->ends_when_heard = true;
+ 
+     p->observer = [[AVObserver alloc] initWithAO:ao];
+     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+index 7d25aa1..bfdbd01 100644
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -197,7 +197,7 @@ static int ao_read_data_locked(struct ao *ao, void **data, int samples,
+         p->refilling = false;
+ 
+     if (pos < samples && p->playing && !p->paused &&
+-        !(*eof && ao->drains_itself) && !p->refilling)
++        !(*eof && (ao->drains_itself || ao->ends_when_heard)) && !p->refilling)
+     {
+         p->playing = false;
+         ao->wakeup_cb(ao->wakeup_ctx);
+@@ -315,8 +315,8 @@ void ao_stop_streaming_tail(struct ao *ao)
+     mp_mutex_unlock(&p->lock);
+ }
+ 
+-// Called by drivers with drains_itself set, once everything read before EOF
+-// has been played.
++// Called by drivers with drains_itself or ends_when_heard set, once
++// everything read before EOF has been played.
+ void ao_finish_streaming(struct ao *ao)
+ {
+     struct buffer_state *p = ao->buffer_state;
+@@ -534,8 +534,12 @@ void ao_set_paused(struct ao *ao, bool paused, bool eof)
+             do_change_state = is_hw_paused = p->tail_paused = true;
+         }
+         wakeup = true;
+-    } else if (p->tail_paused && p->paused && !paused && !p->playing) {
+-        // The rest of the tail. (With new data the AO is started instead.)
++    } else if (p->tail_paused && p->paused && !paused &&
++               (!p->playing || (ao->ends_when_heard && !p->pending &&
++                                !mp_async_queue_get_samples(p->queue))))
++    {
++        // The rest of the tail. (With new data the AO is started instead.
++        // An AO that ends when it was heard is still "playing" here.)
+         do_change_state = is_hw_paused = true;
+         p->tail_paused = false;
+         wakeup = true;
+diff --git a/audio/out/internal.h b/audio/out/internal.h
+index 5badb16..4954772 100644
+--- a/audio/out/internal.h
++++ b/audio/out/internal.h
+@@ -49,6 +49,12 @@ struct ao {
+     // ao_read_data() is not the end of playback: the AO stays "playing" until
+     // the driver calls ao_finish_streaming(). Set by the driver's init().
+     bool drains_itself;
++    // Pull AOs: the device goes on playing what it was given before EOF, for
++    // seconds, and takes more sound right after it (ao_stop_streaming_tail()).
++    // The AO stays "playing" until the driver calls ao_finish_streaming(),
++    // when all of it was heard; started before that, the driver goes on after
++    // what the device holds. Set by the driver's init().
++    bool ends_when_heard;
+     bool stream_silence;        // if audio inactive, just play silence
+ 
+     // The device as selected by the user, usually using ao_device_desc.name

@@ -212,10 +212,13 @@ stay for reference and run only by hand.
 | `test_build_inputs.sh` | the Swift driver refuses a clone not at its recorded commit and a prebuilt without a matching sha256, and every apple pin has one (macOS) | main |
 | `platforms/linux/test.sh` | the linux driver's build plan and configure flags, all tools stubbed | PR |
 | `platforms/windows/test_pin_packages.py` (python3) | `pin_packages.py` rewrites winbuild's packages onto the pins | PR |
-| `test_ao_avfoundation_fallback.sh` | AVPlayer sink: PCM fallback, no-resource-request log, clock anchor, the mid-stream stall watchdog (0302); the test drives the clock and feed ticks (macOS) | PR |
+| `test_ao_avfoundation_fallback.sh` | AVPlayer sink: PCM fallback, no-resource-request log, clock anchor, the mid-stream stall watchdog (0302) and the new item a second stall makes in place of PCM (0372); the test drives the clock and feed ticks (macOS) | PR |
 | `test_ao_avfoundation_resume.sh` | the PCM sink against a real renderer given silence: the clock started ahead at a start, a resume and a change of the output, the core told when the held sound ends, a start without a stop following what is held (patch 0364; macOS) | PR |
 | `test_ao_avfoundation_resume_at.sh` | the AVPlayer sink's resume set for a time, and left to the player when the playhead does not move (patch 0365; macOS) | PR |
-| `test_ao_avfoundation_stall.sh` | the AVPlayer sink's stall watchdog on a fake clock: one restart, then the PCM fallback (patch 0302) | PR |
+| `test_ao_avfoundation_pcm.sh` | the PCM sink against a real renderer given silence, with the address sanitizer: nothing read through a pause, an underrun polled every 10 ms, sound after it due ahead (0366); the end of the stream told when it was heard (0367); standard layout tags, checked against Apple's own descriptions (0368); notifications after and during a close (0371; macOS) | PR |
+| `test_ao_end_when_heard.sh` | the core's side of an output that says when the end was heard: playing until then, pause and resume in between, new sound (patch 0367) | PR |
+| `test_ao_avfoundation_rebuild.sh` | the AVPlayer sink's new item for a stalled stream: the window keeps the stream from the playhead on, the item starts at the access unit not begun, the clock's counts move with it (patch 0372; macOS) | PR |
+| `test_ao_avfoundation_stall.sh` | the AVPlayer sink's stall watchdog on a fake clock: one restart, then its second answer (0302; since 0372 that is a new item, not PCM) | PR |
 | `test_ao_compressed_audio_option.sh` | the compressed-audio option contract (patch 0019) | main |
 | `test_ao_pcm_lookahead.sh` | bounded PCM lookahead (patch 0015) | main |
 | `test_ao_probe_refusal.sh` | the compressed-audio loader refuses reads past the write head | main |
@@ -244,7 +247,7 @@ stay for reference and run only by hand.
 | `test_demux_mkv_defer_tags.sh` | Matroska Tags behind the clusters wait for the Cues on network streams and nowhere else; tags read after opening reach only the file's metadata (patch 0240) | PR, main |
 | `test_demux_refresh.sh` | a refresh seek queues nothing twice and keeps the next subtitle (patch 0208) | PR, main |
 | `test_http_persistent.sh` | HTTP keeps its connection across seeks, byte for byte, against servers that keep alive, close, ignore Range, send chunked bodies, redirect, cut a reply short, stall or go silent, and changes nothing on the wire without the new options (FFmpeg patches 0080, 0081; builds a minimal host FFmpeg) | PR, main |
-| `test_http_parallel.sh` | Large http(s) files through several connections (mpv patch 0318), byte for byte through the stream layer's walk at 2, 4 and 8 connections, a reply cut short, a server's connection limit, a seek away; prints the speedup over rate-limited loopback servers (builds a minimal host FFmpeg) | PR, main |
+| `test_http_parallel.sh` | Large http(s) files through several connections (mpv patch 0318), byte for byte through the stream layer's walk at 2, 4 and 8 connections, a reply cut short, a server's connection limit, a seek away, a cancelled stream whose connections wait (0374); prints the speedup over rate-limited loopback servers (builds a minimal host FFmpeg) | PR, main |
 | `test_hls_discontinuity.sh` | HLS pieces with clocks of their own are one timeline, played and sought, MPEG-TS and fragmented MP4 (FFmpeg 0312; builds a minimal host FFmpeg) | PR |
 | `test_hls_retry.sh` | HLS segments whose requests fail are asked for again, after a pause (FFmpeg 0310, mpv 0342; builds a minimal host FFmpeg) | PR |
 | `test_hls_init_section.sh` | HLS pieces (fMP4) behind another initialization section, played and sought (FFmpeg 0314; builds a minimal host FFmpeg) | PR |
@@ -254,7 +257,7 @@ stay for reference and run only by hand.
 | `test_dovi_fold.sh` | a Dolby Vision profile 7 full enhancement layer's luma residual fitted into the 8.1 luma curve on synthetic pictures, and the 8.1 RPU written back for every profile 7 RPU of libdovi's test assets (FFmpeg 0323) | PR |
 | `test_vt_recover.sh` | hardware decoding goes on after a picture VideoToolbox refuses and after a lost session (FFmpeg 0311), over a model of a session | PR |
 | `test_hevc_skip_picture.sh` | the HEVC picture that takes a refused one's place (FFmpeg 0311), read back by an independent parser and arithmetic decoder | PR |
-| `test_hwdec_recovery.sh` | the hwdec mid-stream error recovery (0025) and `--hwdec-recover-keyframes`/`--hwdec-recover-max-frames`, defaults unchanged (patch 0306) | PR |
+| `test_hwdec_recovery.sh` | the hwdec mid-stream error recovery (0025) and `--hwdec-recover-keyframes`/`--hwdec-recover-max-frames` (0306); the decoder that takes over starting at the last keyframe, with no picture twice or missing, one keyframe of patience and `--hwdec-recover-max-time` (0373, on a model of the decoders; also run for the Linux and Windows series) | PR |
 | `test_exact_seek.sh` | the keyframe an exact seek starts at: in the cache (patch 0339), in TS, PS and MP4 files over a model of one (0340), and the pictures VideoToolbox isn't given after it (0343) | PR |
 | `test_hevc_hwaccel_tables.sh` | a frame started under a hwaccel is never decoded in software (FFmpeg 0302), and every `tab_mvf` reader is reviewed; structural | PR |
 | `test_lavc_busy_policy.sh` | decoders that wake the filter themselves are not spun | manual (android series, out of CI) |

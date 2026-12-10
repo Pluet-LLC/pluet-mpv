@@ -1,0 +1,195 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:42:00 +0000
+Subject: [PATCH] avfoundation: give the renderer standard channel layouts
+
+The PCM format was described to the renderer with a list of channel labels
+made from mpv's layout (ca_get_acl()). That maps mpv's side speakers, which
+5.1(side) and 7.1 have and nearly every film's 5.1 track is, to "left/right
+surround direct", labels no standard layout of Apple's has, and gives
+speakers it has no label for as unknown. What an output does with channels so
+labelled is its own business: they can be left out or folded into others.
+
+The sink now has a table of the layouts it gives, each a standard tag of
+Apple's with the order mpv has to deliver: mono, stereo, 3.0, 4.0, quad, 5.0,
+5.1, 6.1 and 7.1. It picks the one with the most of the stream's speakers and
+asks the core for that layout, so the core reorders or mixes as it does for
+any output. A layout with side but no back speakers is given as it is under
+the 5.0/5.1/quad tag (Apple's "surround" pair), so 5.1(side) passes without
+a change of the samples; 7.1 has the sides as Apple's surrounds and the backs
+as its rear surrounds; 6.1 has the back centre last. Layouts with other
+speakers (wides, heights) are mixed by the core into the largest of these
+they cover. Nothing is labelled unknown or surround direct any more.
+
+Passthrough and ao_spatial are not touched.
+
+test_ao_avfoundation_pcm.sh: Apple's own description of every tag in the
+table has the labels where mpv has the speakers; what is picked for the
+layouts films have; a real renderer takes 5.1(side) and 7.1 and plays.
+---
+ audio/out/ao_avfoundation.m | 113 ++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 105 insertions(+), 8 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 830303c..c7eaded 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -380,6 +380,98 @@ - (void)handleRouteChange:(NSNotification *)notification;
+ 
+ static char avfoundation_queue_key;
+ 
++// The channel layouts the PCM sink gives the renderer, as mpv names them, and
++// the layout tag Apple has for each. Built from mpv's speakers one by one
++// (ca_get_acl()), the surrounds of a 5.1 film as most are made (5.1(side):
++// Dolby Digital, DTS, TrueHD) came out labeled "left/right surround direct",
++// and the sides of 7.1 too, with its backs as the plain surrounds: labels no
++// standard layout has, which an output need not have a speaker for.
++// A layout without back speakers has its side speakers where these have
++// theirs (avf_pick_layout()).
++static const struct avf_layout {
++    struct mp_chmap map;
++    AudioChannelLayoutTag tag;
++} avf_layouts[] = {
++    {MP_CHMAP_INIT_MONO,                         kAudioChannelLayoutTag_Mono},
++    {MP_CHMAP_INIT_STEREO,                       kAudioChannelLayoutTag_Stereo},
++    {MP_CHMAP3(FL, FR, LFE),                     kAudioChannelLayoutTag_DVD_4},        // L R LFE
++    {MP_CHMAP3(FL, FR, FC),                      kAudioChannelLayoutTag_MPEG_3_0_A},   // L R C
++    {MP_CHMAP4(FL, FR, FC, LFE),                 kAudioChannelLayoutTag_DVD_10},       // L R C LFE
++    {MP_CHMAP4(FL, FR, BL, BR),                  kAudioChannelLayoutTag_Quadraphonic}, // L R Ls Rs
++    {MP_CHMAP4(FL, FR, FC, BC),                  kAudioChannelLayoutTag_MPEG_4_0_A},   // L R C Cs
++    {MP_CHMAP5(FL, FR, FC, BL, BR),              kAudioChannelLayoutTag_MPEG_5_0_A},   // L R C Ls Rs
++    {MP_CHMAP6(FL, FR, FC, LFE, BL, BR),         kAudioChannelLayoutTag_MPEG_5_1_A},   // L R C LFE Ls Rs
++    {MP_CHMAP7(FL, FR, FC, LFE, BL, BR, BC),     kAudioChannelLayoutTag_MPEG_6_1_A},   // L R C LFE Ls Rs Cs
++    {MP_CHMAP8(FL, FR, FC, LFE, SL, SR, BL, BR), kAudioChannelLayoutTag_MPEG_7_1_C},   // L R C LFE Ls Rs Rls Rrs
++};
++
++static bool avf_has_speaker(const struct mp_chmap *map, int speaker)
++{
++    for (int n = 0; n < map->num; n++) {
++        if (map->speaker[n] == speaker)
++            return true;
++    }
++    return false;
++}
++
++// Whether every speaker of a is one of b's.
++static bool avf_speakers_within(const struct mp_chmap *a, const struct mp_chmap *b)
++{
++    for (int n = 0; n < a->num; n++) {
++        if (!avf_has_speaker(b, a->speaker[n]))
++            return false;
++    }
++    return true;
++}
++
++static void avf_rename_speakers(struct mp_chmap *map, int l, int r, int to_l, int to_r)
++{
++    for (int n = 0; n < map->num; n++) {
++        if (map->speaker[n] == l)
++            map->speaker[n] = to_l;
++        else if (map->speaker[n] == r)
++            map->speaker[n] = to_r;
++    }
++}
++
++// Choose the layout the PCM sink plays *map in, and its tag. One of
++// avf_layouts with the same speakers is taken with the order it has there
++// (the core reorders, where that differs: 6.1 and 7.1); 5.1(side) and the
++// like stay as they are and only get the tag. Of anything else (7.1.4,
++// 7.1(wide), unknown speakers) the most speakers a layout has in common with
++// it are kept and the core mixes the rest into them; at least stereo.
++static AudioChannelLayoutTag avf_pick_layout(struct mp_chmap *map)
++{
++    struct mp_chmap in = *map;
++    // Without back speakers the side ones are the surrounds.
++    bool sides = !avf_has_speaker(&in, MP_SPEAKER_ID_BL) &&
++                 !avf_has_speaker(&in, MP_SPEAKER_ID_BR) &&
++                 (avf_has_speaker(&in, MP_SPEAKER_ID_SL) ||
++                  avf_has_speaker(&in, MP_SPEAKER_ID_SR));
++    if (sides) {
++        avf_rename_speakers(&in, MP_SPEAKER_ID_SL, MP_SPEAKER_ID_SR,
++                            MP_SPEAKER_ID_BL, MP_SPEAKER_ID_BR);
++    }
++    const struct avf_layout *best = NULL;
++    for (int n = 0; n < MP_ARRAY_SIZE(avf_layouts); n++) {
++        const struct avf_layout *l = &avf_layouts[n];
++        if (!avf_speakers_within(&l->map, &in))
++            continue;
++        if (!best || l->map.num >= best->map.num)
++            best = l;
++        if (l->map.num == in.num)
++            break;
++    }
++    if (!best)
++        best = &avf_layouts[1]; // stereo
++    *map = best->map;
++    if (sides) {
++        avf_rename_speakers(map, MP_SPEAKER_ID_BL, MP_SPEAKER_ID_BR,
++                            MP_SPEAKER_ID_SL, MP_SPEAKER_ID_SR);
++    }
++    return best->tag;
++}
++
+ static void feed_avp(struct ao *ao);
+ static void sink_notes_due(struct ao *ao);
+ 
+@@ -2121,7 +2213,6 @@ - (void)dealloc {
+ static int init(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+-    AudioChannelLayout *layout = NULL;
+     bool spdif = af_fmt_is_spdif(ao->format);
+ 
+     if (spdif && !p->opt_accept_compressed) {
+@@ -2129,6 +2220,17 @@ static int init(struct ao *ao)
+         return CONTROL_ERROR;
+     }
+ 
++    // Before the session is asked for a number of channels.
++    AudioChannelLayout layout = {0};
++    if (!spdif) {
++        int channels = ao->channels.num;
++        layout.mChannelLayoutTag = avf_pick_layout(&ao->channels);
++        MP_VERBOSE(ao, "channel layout: tag %u:%u for %d channels%s\n",
++                   (unsigned)(layout.mChannelLayoutTag >> 16),
++                   (unsigned)(layout.mChannelLayoutTag & 0xffff), channels,
++                   channels != ao->channels.num ? " (mixed by the core)" : "");
++    }
++
+ #if TARGET_OS_IPHONE
+     AVAudioSession *instance = AVAudioSession.sharedInstance;
+     NSError *session_err = nil;
+@@ -2342,15 +2444,13 @@ static int init(struct ao *ao)
+ 
+     AudioStreamBasicDescription asbd;
+     ca_fill_asbd(ao, &asbd);
+-    size_t layout_size;
+-    layout = ca_get_acl(ao, &layout_size);
+ 
+     OSStatus err;
+     if ((err = CMAudioFormatDescriptionCreate(
+         NULL,
+         &asbd,
+-        layout_size,
+-        layout,
++        sizeof(layout),
++        &layout,
+         0,
+         NULL,
+         NULL,
+@@ -2360,8 +2460,6 @@ static int init(struct ao *ao)
+         MP_VERBOSE(ao, "CMAudioFormatDescriptionCreate returned %d\n", err);
+         goto error;
+     }
+-    talloc_free(layout);
+-    layout = NULL;
+ 
+     // AVSampleBufferAudioRenderer read ahead aggressively
+     ao->device_buffer = ao->samplerate * 2;
+@@ -2380,7 +2478,6 @@ static int init(struct ao *ao)
+     return CONTROL_OK;
+ 
+ error:
+-    talloc_free(layout);
+     if (p->avp_timer) {
+         dispatch_source_cancel(p->avp_timer);
+         dispatch_release(p->avp_timer);

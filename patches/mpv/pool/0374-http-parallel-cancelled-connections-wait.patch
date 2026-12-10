@@ -1,0 +1,36 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:48:00 +0000
+Subject: [PATCH] http_parallel: cancelled connections wait
+
+A fetch that is cancelled (mpv stops playback, or cancels a read) returned
+to its worker, which picked the same chunk and made the next request at once;
+that was cancelled like it, and so on. Until the stream was closed every
+worker went round without a pause, a processor core each.
+
+A worker picks nothing while the stream is cancelled, and looks again every
+100 ms.
+
+test_http_parallel.sh: a second of a cancelled stream uses no processor time
+and opens no connection, and the stream reads on once it is over.
+---
+ stream/http_parallel.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/stream/http_parallel.c b/stream/http_parallel.c
+index c3e80fe..d2656e4 100644
+--- a/stream/http_parallel.c
++++ b/stream/http_parallel.c
+@@ -287,6 +287,13 @@ static struct chunk *pick(struct worker *w)
+     }
+     if (w->id >= p->active_limit || p->pos >= p->params.size || backing_off(w))
+         return NULL;
++    // Playback is being stopped, or a read was cancelled: nothing is asked
++    // for until that is over. A fetch that is cancelled comes straight back
++    // here, and its worker made the next request at once, which was cancelled
++    // like it, and so on without a pause for as long as the stream stayed
++    // open.
++    if (p->params.interrupt && p->params.interrupt(p->params.interrupt_ctx))
++        return NULL;
+     int64_t first, last;
+     window(p, &first, &last);
+     int64_t best = -1;

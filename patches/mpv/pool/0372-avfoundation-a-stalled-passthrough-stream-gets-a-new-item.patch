@@ -1,0 +1,415 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:46:00 +0000
+Subject: [PATCH] avfoundation: a stalled passthrough stream gets a new item
+
+When the passthrough player's playhead stood still with stream ahead, 0302
+restarted the player once and then gave the stream up for PCM: Dolby Digital
+Plus with Atmos became decoded 5.1 for the rest of the file because the
+player hung once. Passthrough is not to be given up for that.
+
+At the second stall the sink now makes a new AVPlayer item of the stream it
+still has, from the access unit the playhead had not begun: the window of the
+elementary stream keeps everything from the playhead's access unit on (it is
+never more than what is fed ahead, which the window is sized for), a ring of
+marks has where each access unit starts, and the new item's time 0 is that
+unit. The counts mpv's clock is made of move with it, so the clock goes on
+where it stood, less than one access unit (32 ms) later; the picture is not
+touched, nothing is reloaded and nothing seeks. A new item that does not
+start is made again for as long as the core has the sink playing. Where there
+is nothing to make an item of (the window no longer has the playhead's unit)
+the output is opened again, for passthrough. PCM is the answer when the
+player reports an error for the item, or when the very first start of a
+stream fails, both as before.
+
+--ao-avfoundation-compressed-start=join is no longer a choice (0337): it
+gives up the clock's start time, was only ever there to compare, and could be
+shipped enabled by a single option. "player" (the default) and "clock"
+remain.
+
+test_ao_avfoundation_rebuild.sh (the window, the marks and the counts,
+verbatim) and test_ao_avfoundation_fallback.sh (a real AVPlayer: the second
+stall makes an item and asks for no PCM).
+---
+ audio/out/ao_avfoundation.m | 231 +++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 200 insertions(+), 31 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 374330f..47bb543 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -80,10 +80,12 @@ - (void)invalidate;
+ // the transport is expected to advance -- the core has it playing, it has
+ // started, and there is stream ahead of the playhead -- a playhead that does
+ // not move for timeout_ns asks for one restart; still stuck for another
+-// timeout_ns, for the PCM fallback. A move clears the count. While AVPlayer
++// timeout_ns, for the second step (AVP_STALL_FALLBACK, which was the PCM
++// fallback and is a new item for the stream from where the playhead stands:
++// avp_rebuild_item()). A move clears the count. While AVPlayer
+ // itself says it is waiting to play (rebuffering, evaluating), the allowance
+-// is AVP_STALL_WAIT_FACTOR times longer, so a slow source is not pushed to
+-// PCM, but a wait that never ends still is.
++// is AVP_STALL_WAIT_FACTOR times longer, so a slow source is not taken for
++// a stall, but a wait that never ends still is.
+ //
+ // The driver calls avp_stall_hold() whenever the transport stops being
+ // expected to move without a check seeing it (pause, an interruption) and
+@@ -244,6 +246,14 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     int es_len;
+     int64_t es_head;             // stream offset of es_buf[0]
+     int64_t es_pts;              // ns of audio appended since the item epoch
++    // Where the last access units appended start, as stream offsets: a ring
++    // of es_marks_size, the oldest at es_marks_pos; es_marks_first is that
++    // one's number since the item epoch. For avp_rebuild_item().
++    int64_t *es_marks;
++    int es_marks_size;
++    int es_marks_pos;
++    int es_marks_num;
++    int64_t es_marks_first;
+     int64_t pulled_samples;      // IEC samples handed over by ao_read_data
+     int64_t es_dropped_ns;       // AU periods pulled but never appended
+     bool avp_playing;            // desired transport state
+@@ -275,6 +285,8 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     int avp_heartbeat;           // verbose position log divider
+     int64_t avp_lead_ns;         // steady-state ES feed lead (from option)
+     struct avp_stall avp_stall;  // mid-stream watchdog; p->queue only
++    bool avp_rebuilt;            // the item was made by avp_rebuild_item()
++    int avp_rebuilds;            // how many of them since the core's start
+     bool avp_interrupted;        // an audio session interruption is ongoing
+ #if TARGET_OS_IPHONE
+     AVPSessionObserver *session_observer;
+@@ -346,6 +358,10 @@ - (void)handleRouteChange:(NSNotification *)notification;
+ // One IEC 61937 burst carries 1536 samples of audio at the base rate.
+ #define SPDIF_FRAMES_PER_BURST 1536
+ 
++// The length of an access unit.
++#define AVP_BURST_NS(p) \
++    CMTimeGetNanoseconds(CMTimeMake(SPDIF_FRAMES_PER_BURST, (p)->spdif_rate))
++
+ #define AVP_TICK_NS         MP_TIME_MS_TO_NS(50)
+ // The same while a start is being scheduled.
+ #define AVP_FAST_TICK_NS    MP_TIME_MS_TO_NS(5)
+@@ -494,6 +510,7 @@ static AudioChannelLayoutTag avf_pick_layout(struct mp_chmap *map)
+ }
+ 
+ static void feed_avp(struct ao *ao);
++static void avp_recover(struct ao *ao);
+ static void sink_notes_due(struct ao *ao);
+ 
+ static int64_t CMTimeGetNanoseconds(CMTime time)
+@@ -633,9 +650,30 @@ static void avp_append_es(struct ao *ao, const uint8_t *payload, int payload_len
+             CMTimeMake(SPDIF_FRAMES_PER_BURST, p->spdif_rate));
+         return;
+     }
++    // (A full ring forgets its oldest mark; it holds more than is ever fed
++    // ahead of the playhead.)
++    if (p->es_marks_num == p->es_marks_size) {
++        p->es_marks_pos = (p->es_marks_pos + 1) % p->es_marks_size;
++        p->es_marks_num--;
++        p->es_marks_first++;
++    }
++    p->es_marks[(p->es_marks_pos + p->es_marks_num++) % p->es_marks_size] =
++        p->es_head + p->es_len;
+     p->es_len += payload_len;
+-    p->es_pts += CMTimeGetNanoseconds(
+-        CMTimeMake(SPDIF_FRAMES_PER_BURST, p->spdif_rate));
++    p->es_pts += AVP_BURST_NS(p);
++}
++
++// The stream offset of access unit n (counted from the item epoch), or -1 if
++// the window no longer has it. The one after the last is the write head.
++static int64_t avp_mark(struct priv *p, int64_t n)
++{
++    if (n == p->es_marks_first + p->es_marks_num)
++        return p->es_head + p->es_len;
++    if (n < p->es_marks_first || n > p->es_marks_first + p->es_marks_num)
++        return -1;
++    int64_t at = p->es_marks[(p->es_marks_pos + (n - p->es_marks_first)) %
++                             p->es_marks_size];
++    return at < p->es_head ? -1 : at;
+ }
+ 
+ // Stream time of the IEC 61937 samples pulled from mpv, minus AU periods that
+@@ -766,8 +804,8 @@ static bool avp_pull(struct ao *ao)
+     return !eof;
+ }
+ 
+-// Serve the pending loading requests from the elementary-stream window and
+-// trim history the loader has moved past.
++// Serve the pending loading requests from the elementary-stream window
++// (avp_trim_window() drops the history the loader has moved past).
+ static void avp_serve_requests(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+@@ -832,12 +870,30 @@ static void avp_serve_requests(struct ao *ao)
+         }
+         i++;
+     }
++}
++
++// Drop the history of the elementary-stream window beyond the retention
++// bound.
++static void avp_trim_window(struct ao *ao)
++{
++    struct priv *p = ao->priv;
+ 
+-    // drop history beyond the retention bound
+     int64_t low = p->es_head + p->es_len;
+-    for (AVAssetResourceLoadingRequest *req in reqs)
++    for (AVAssetResourceLoadingRequest *req in p->loader->requests)
+         low = MPMIN(low, req.dataRequest.currentOffset);
+-    int64_t drop = (low - AVP_ES_HISTORY_BYTES) - p->es_head;
++    low -= AVP_ES_HISTORY_BYTES;
++    // What the playhead has not reached stays: a new item is made of it when
++    // this one stalls (avp_rebuild_item()). It is never more than the window
++    // was sized for (what is fed ahead of the playhead).
++    // (Where the ring of marks has forgotten the playhead's access unit,
++    // only the bound is left; where the unit is already gone, nothing more
++    // goes.)
++    int64_t n = avp_current_time_ns(ao) / AVP_BURST_NS(p);
++    if (n >= p->es_marks_first) {
++        int64_t unplayed = avp_mark(p, n);
++        low = MPMIN(low, unplayed >= 0 ? unplayed : p->es_head);
++    }
++    int64_t drop = low - p->es_head;
+     if (drop > 0) {
+         memmove(p->es_buf, p->es_buf + drop, p->es_len - drop);
+         p->es_head += drop;
+@@ -913,7 +969,8 @@ static void avp_check_resume(struct ao *ao, int64_t now)
+ 
+ // Apply the desired transport state, with the startup workaround: prime the
+ // player, and when the playhead refuses to move, first seek to the stream
+-// start, then give up and fall back to PCM.
++// start, then give up and fall back to PCM (the item of a start; one made
++// for a stream that was playing is made again: avp_rebuild_item()).
+ static void avp_update_transport(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+@@ -974,6 +1031,19 @@ static void avp_update_transport(struct ao *ao)
+         [p->player setRate:1];
+         return;
+     }
++    if (p->avp_rebuilt) {
++        // The stream played before this item was made for it: tried again
++        // for as long as the core has it playing, and never given up for PCM.
++        // (An interruption that has not ended only moves the deadline.)
++        if (p->avp_interrupted) {
++            p->avp_start_deadline = now + AVP_START_GRACE_NS;
++            return;
++        }
++        MP_WARN(ao, "the new item did not start; making another\n");
++        avp_report_unasked_loader(ao, MSGL_WARN);
++        avp_recover(ao);
++        return;
++    }
+     MP_ERR(ao, "native compressed playback did not start; falling back to PCM\n");
+     avp_report_unasked_loader(ao, MSGL_ERR);
+     spdif_reload(ao);
+@@ -1023,9 +1093,9 @@ static void avp_supervise_playback(struct ao *ao)
+         [p->player setRate:1];
+         return;
+     case AVP_STALL_FALLBACK:
+-        MP_ERR(ao, "playback stalled again at %.3fs; falling back to PCM\n",
+-               pos / 1e9);
+-        spdif_reload(ao);
++        MP_WARN(ao, "playback stalled again at %.3fs; making a new item\n",
++                pos / 1e9);
++        avp_recover(ao);
+         return;
+     }
+ }
+@@ -1132,15 +1202,15 @@ static void feed_avp(struct ao *ao)
+         return;
+     avp_anchor_clock(ao);
+     avp_serve_requests(ao);
++    avp_trim_window(ao);
+     avp_update_transport(ao);
+     avp_supervise_playback(ao);
+     avp_check_end(ao);
+ }
+ 
+-// Build a fresh asset/item pair. An elementary stream cannot signal
+-// discontinuities, so every stream restart (seek, track change) starts a
+-// new item at offset 0 / time 0.
+-static void avp_create_item(struct ao *ao)
++// An asset/item pair for the player, which reads the window from offset 0 and
++// starts at time 0, and the transport's state for it.
++static void avp_new_item(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+ 
+@@ -1153,14 +1223,8 @@ static void avp_create_item(struct ao *ao)
+     p->item.canUseNetworkResourcesForLiveStreamingWhilePaused = YES;
+     [p->player replaceCurrentItemWithPlayerItem:p->item];
+ 
+-    p->stash_len = 0;
+-    p->es_len = 0;
+-    p->es_head = 0;
+-    p->es_pts = 0;
+-    p->pulled_samples = 0;
+-    p->es_dropped_ns = 0;
+-    p->avp_eof = false;
+     p->avp_ended = false;
++    p->avp_end_pos = -1;
+     p->avp_rate_applied = false;
+     p->avp_start_seeked = false;
+     p->avp_start_plain = false;
+@@ -1176,12 +1240,32 @@ static void avp_create_item(struct ao *ao)
+     p->avp_last_tcs = -1;
+ }
+ 
+-static void avp_teardown_item(struct ao *ao)
++// Build a fresh asset/item pair. An elementary stream cannot signal
++// discontinuities, so every stream restart (seek, track change) starts a
++// new item at offset 0 / time 0.
++static void avp_create_item(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    avp_new_item(ao);
++    p->stash_len = 0;
++    p->es_len = 0;
++    p->es_head = 0;
++    p->es_pts = 0;
++    p->es_marks_pos = p->es_marks_num = 0;
++    p->es_marks_first = 0;
++    p->pulled_samples = 0;
++    p->es_dropped_ns = 0;
++    p->avp_eof = false;
++    p->avp_rebuilt = false;
++    p->avp_rebuilds = 0;
++}
++
++// Take the item from the player and end its requests.
++static void avp_release_item(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+ 
+-    if (!p->item)
+-        return;
+     [p->player setRate:0];
+     for (AVAssetResourceLoadingRequest *req in p->loader->requests) {
+         if (!req.finished && !req.cancelled)
+@@ -1196,10 +1280,88 @@ static void avp_teardown_item(struct ao *ao)
+     p->item = nil;
+     [p->asset release];
+     p->asset = nil;
++}
++
++// The player stopped mid-stream and a restart did not move it (the stall
++// watchdog), or a new item made for that did not start: make a new item for
++// the stream from where the playhead stands, out of what the window holds of
++// it. It starts with the access unit the playhead had not begun, which
++// becomes offset 0 and time 0; every count since the item epoch is moved by
++// that much, so mpv's clock (what was written less the playhead) goes on from
++// where it stood, less than an access unit later (32 ms). Nothing is asked of
++// the core, and no sound is lost that was not played.
++// The stream used to be given up for PCM here, and Dolby Atmos with it: one
++// stall of the player (a route that went away for a moment, a system pause)
++// cost it for the rest of the file. PCM is now only for a stream the player
++// rejects (feed_avp()) and for one that never starts (avp_update_transport()).
++// Returns false if the window no longer has the stream from there.
++static bool avp_rebuild_item(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (!p->item)
++        return false;
++    int64_t burst_ns = AVP_BURST_NS(p);
++    int64_t units = p->es_marks_first + p->es_marks_num;
++    int64_t n = MPMIN((avp_current_time_ns(ao) + burst_ns - 1) / burst_ns, units);
++    int64_t from = avp_mark(p, n);
++    if (from < 0)
++        return false;
++
++    avp_release_item(ao);
++
++    int64_t drop = from - p->es_head;
++    memmove(p->es_buf, p->es_buf + drop, p->es_len - drop);
++    p->es_len -= drop;
++    p->es_head = 0;
++    p->es_marks_pos = (p->es_marks_pos + (n - p->es_marks_first)) % p->es_marks_size;
++    p->es_marks_num = units - n;
++    p->es_marks_first = 0;
++    for (int i = 0; i < p->es_marks_num; i++)
++        p->es_marks[(p->es_marks_pos + i) % p->es_marks_size] -= from;
++    p->es_pts -= n * burst_ns;
++    p->pulled_samples -= n * SPDIF_FRAMES_PER_BURST * (ao->samplerate / p->spdif_rate);
++
++    avp_new_item(ao);
++    p->avp_rebuilt = true;
++    p->avp_rebuilds++;
++    MP_WARN(ao, "new item %d for the stream from %.3fs on (%.3fs fed ahead)\n",
++            p->avp_rebuilds, n * burst_ns / 1e9, p->es_pts / 1e9);
++    return true;
++}
++
++// avp_rebuild_item(), or the whole output opened again by the core (still
++// passthrough) where the window cannot give the stream from the playhead on.
++static void avp_recover(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++#if TARGET_OS_IPHONE
++    avp_activate_session(ao, "new item");
++#endif
++    if (avp_rebuild_item(ao))
++        return;
++    MP_WARN(ao, "the stream from the playhead on is no longer held; "
++            "opening the output again\n");
++    p->spdif_reload_requested = true;
++    [p->player setRate:0];
++    avp_timer_idle(p);
++    ao_request_reload(ao);
++}
++
++static void avp_teardown_item(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (!p->item)
++        return;
++    avp_release_item(ao);
+     p->stash_len = 0;
+     p->es_len = 0;
+     p->es_head = 0;
+     p->es_pts = 0;
++    p->es_marks_pos = p->es_marks_num = 0;
++    p->es_marks_first = 0;
+     p->pulled_samples = 0;
+     p->es_dropped_ns = 0;
+     p->avp_eof = false;
+@@ -2120,7 +2282,7 @@ - (void)dealloc {
+ // interruption, the old route going away) while the core still has it
+ // playing, so the clock anchored to the playhead would hold video. Resume a
+ // player the core has playing and give the stall watchdog a fresh window: if
+-// it does not move, the watchdog restarts it once and then falls back to PCM.
++// it does not move, the watchdog restarts it once and then makes a new item.
+ static void avp_session_event(struct ao *ao, NSString *name, NSDictionary *info)
+ {
+     struct priv *p = ao->priv;
+@@ -2498,6 +2660,11 @@ static int init(struct ao *ao)
+         p->es_size = AVP_ES_HISTORY_BYTES + 1024 * 1024 +
+                      (int)(2 * p->opt_compressed_lead * AVP_ES_LEAD_BYTES_PER_S);
+         p->es_buf = talloc_size(ao, p->es_size);
++        // The access units of twice what is fed ahead while an item starts
++        // (twice the lead), and some more.
++        p->es_marks_size = (int)((4 * p->opt_compressed_lead + 4) * p->spdif_rate /
++                                 SPDIF_FRAMES_PER_BURST) + 16;
++        p->es_marks = talloc_size(ao, p->es_marks_size * sizeof(p->es_marks[0]));
+         // EOF is read the lead before it is heard (avp_check_end())
+         ao->drains_itself = true;
+         // the lead bound is what actually paces the stream
+@@ -2944,9 +3111,11 @@ static bool pooled_set_pause(struct ao *ao, bool paused)
+ #endif
+         {"accept-compressed", OPT_BOOL(opt_accept_compressed)},
+         {"compressed-lead", OPT_DOUBLE(opt_compressed_lead), M_RANGE(1, 30)},
++        // ("join", which starts the picture before the sound and never plays
++        // the first part of the sound after a seek, was there to compare on
++        // a TV and cannot be chosen any more.)
+         {"compressed-start", OPT_CHOICE(opt_compressed_start,
+-            {"player", AVP_START_PLAYER}, {"clock", AVP_START_CLOCK},
+-            {"join", AVP_START_JOIN})},
++            {"player", AVP_START_PLAYER}, {"clock", AVP_START_CLOCK})},
+         {"compressed-stall-timeout", OPT_DOUBLE(opt_compressed_stall_timeout),
+          M_RANGE(0, 60)},
+         {"start-ahead", OPT_DOUBLE(opt_start_ahead), M_RANGE(0, 1)},

@@ -117,6 +117,10 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_ass_pixel_ids.sh', str(dest)], check=True)
                 # 0361: a speed change makes the queued sound again (series.common).
                 subprocess.run(['bash', 'scripts/test_speed_refeed.sh', str(dest)], check=True)
+              if component == 'mpv' and group in ('linux', 'windows'):
+                # 0025/0306/0373: the hwdec error recovery and the decoder
+                # that takes over, as these series have them.
+                subprocess.run(['bash', 'scripts/test_hwdec_recovery.sh', str(dest)], check=True)
               if component == 'mpv' and group == 'apple':
                 # The player's half of the passthrough fallback: plain C, no
                 # Apple frameworks.
@@ -129,7 +133,10 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_osd_sub_schedule_lock.sh', str(dest)], check=True)
                 # --sub-ass-render-threads reaching ass_set_threads().
                 subprocess.run(['bash', 'scripts/test_sub_ass_render_threads.sh', str(dest)], check=True)
-                # 0025's hwdec error recovery and its options (0306).
+                # 0367: the end of a stream told when it was heard, the core's side.
+                subprocess.run(['bash', 'scripts/test_ao_end_when_heard.sh', str(dest)], check=True)
+                # 0025's hwdec error recovery, its options (0306) and the
+                # decoder that takes over (0373).
                 subprocess.run(['bash', 'scripts/test_hwdec_recovery.sh', str(dest)], check=True)
                 # vo_avfoundation's vsync snap on synthetic clocks (0307).
                 subprocess.run(['bash', 'scripts/test_avf_vsync_snap.sh', str(dest)], check=True)
@@ -269,6 +276,14 @@ jobs:
 
       - name: Test AVFoundation passthrough resume at a time
         run: bash scripts/test_ao_avfoundation_resume_at.sh
+
+      # A real renderer again, with the address sanitizer: the feed, the end
+      # of a stream, the layouts, and a close with notifications on their way.
+      - name: Test AVFoundation PCM feed, end, layouts and close
+        run: bash scripts/test_ao_avfoundation_pcm.sh
+
+      - name: Test AVFoundation passthrough new item after a stall
+        run: bash scripts/test_ao_avfoundation_rebuild.sh
 
       # The Swift side exactly as libmpv's tvOS slice compiles it, against the
       # pinned SpatialAudioBridge; only the Rust core is left to publish.

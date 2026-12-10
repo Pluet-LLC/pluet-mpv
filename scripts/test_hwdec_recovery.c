@@ -4,18 +4,24 @@
 #include <stdio.h>
 
 #define MP_WARN(...) ((void)0)
+#define MP_NOPTS_VALUE (-0x1p+63)
 
 struct hwdec_opts {
     int software_fallback;
     int recover_keyframes;
     int recover_max_frames;
+    double recover_max_time;
 };
 typedef struct lavc_ctx {
     struct hwdec_opts *hwdec_opts;
     bool use_hwdec, hwdec_notified, hwdec_failed;
     int hwdec_fail_count, hwdec_err_keyframes;
+    // The stream times of 0373's limit, which this test leaves unknown
+    // (test_hwdec_takeover.c has them).
+    double hwdec_err_start, hwdec_pkt_time, hwdec_pkt_pts, hwdec_err_key_pts;
 } vd_ffmpeg_ctx;
 struct mp_filter { void *priv; };
+static void hwdec_gop_requeue(struct mp_filter *vd) {}
 
 #include "handle_err.inc"
 
@@ -32,7 +38,9 @@ static int failures;
 // frames it took to fall back, or -1 if it never did within `limit`.
 static int frames_to_fallback(struct hwdec_opts opts, bool notified, int gop, int limit)
 {
-    vd_ffmpeg_ctx ctx = { .hwdec_opts = &opts, .use_hwdec = true, .hwdec_notified = notified };
+    vd_ffmpeg_ctx ctx = { .hwdec_opts = &opts, .use_hwdec = true, .hwdec_notified = notified,
+                          .hwdec_err_start = MP_NOPTS_VALUE, .hwdec_pkt_time = MP_NOPTS_VALUE,
+                          .hwdec_pkt_pts = MP_NOPTS_VALUE, .hwdec_err_key_pts = MP_NOPTS_VALUE };
     struct mp_filter vd = { .priv = &ctx };
     for (int n = 1; n <= limit; n++) {
         if (gop && ctx.hwdec_fail_count > 0 && n % gop == 0)
@@ -46,18 +54,23 @@ static int frames_to_fallback(struct hwdec_opts opts, bool notified, int gop, in
 
 int main(void)
 {
-    CHECK(defaults.software_fallback == 3 && defaults.recover_keyframes == 2 &&
+    // (0373 made it one keyframe: the decoder that takes over starts at it.)
+    CHECK(defaults.software_fallback == 3 && defaults.recover_keyframes == 1 &&
           defaults.recover_max_frames == 240,
-          "defaults %d/%d/%d are not 0025's 3/2/240", defaults.software_fallback,
+          "defaults %d/%d/%d are not 3/1/240", defaults.software_fallback,
           defaults.recover_keyframes, defaults.recover_max_frames);
 
     // Probing (no frame delivered yet): --hwdec-software-fallback errors.
     CHECK(frames_to_fallback(defaults, false, 0, 1000) == 3, "probing");
 
-    // Delivered frames, keyframe every 24: two keyframes into the burst,
-    // as 0025 behaves today.
-    CHECK(frames_to_fallback(defaults, true, 24, 1000) == 48,
-          "two keyframes: %d", frames_to_fallback(defaults, true, 24, 1000));
+    // Delivered frames, keyframe every 24: one keyframe into the burst, and
+    // with --hwdec-recover-keyframes=2 two, as 0025 had it.
+    CHECK(frames_to_fallback(defaults, true, 24, 1000) == 24,
+          "one keyframe: %d", frames_to_fallback(defaults, true, 24, 1000));
+    struct hwdec_opts two = defaults;
+    two.recover_keyframes = 2;
+    CHECK(frames_to_fallback(two, true, 24, 1000) == 48,
+          "two keyframes: %d", frames_to_fallback(two, true, 24, 1000));
     // No keyframes: the 240-frame ceiling.
     CHECK(frames_to_fallback(defaults, true, 0, 1000) == 240, "ceiling");
 

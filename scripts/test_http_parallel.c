@@ -216,6 +216,15 @@ static void url_of(struct server *s, char *buf, size_t size)
     snprintf(buf, size, "http://127.0.0.1:%d/file.mkv", s->port);
 }
 
+static volatile int cancelled;
+static int cancelled_cb(void *ctx) { return cancelled; }
+static double cpu_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
 static volatile int adopt_abort;
 static int primary_interrupt(void *ctx) { return adopt_abort; }
 
@@ -498,6 +507,40 @@ int main(int argc, char **argv)
         }
         CHECK(same == runs, "a resume over 4 connections opens 6 every time (%d of %d runs; %d to %d)",
               same, runs, low, high);
+    }
+
+    // 10. A cancelled stream (mpv's stop, or a cancelled read) that stays
+    // open: its connections wait. Each took the next request at once when
+    // its fetch was cancelled, which was cancelled like it, round and round.
+    {
+        struct server *lan = start_server(2000000, 2, 0);
+        char url[128];
+        url_of(lan, url, sizeof(url));
+        AVDictionary *d = options();
+        struct mp_http_parallel_params params = {
+            .url = url, .options = d, .size = SIZE, .connections = 4, .chunk_size = 2 * MiB,
+            .sequential_threshold = 512 * 1024, .interrupt = cancelled_cb,
+        };
+        cancelled = 0;
+        struct mp_http_parallel *p = mp_http_parallel_create(&params);
+        av_dict_free(&d);
+        bool ok = p && read_check(p, 0, 3 * MiB);
+        cancelled = 1;
+        uint8_t b;
+        mp_http_parallel_seek(p, 30 * MiB);
+        int r = mp_http_parallel_read(p, &b, 1);
+        sleep_s(0.2); // the fetches under way end
+        int before = atomic_load(&lan->connections);
+        double cpu = cpu_s();
+        sleep_s(1.0);
+        cpu = cpu_s() - cpu;
+        int opened = atomic_load(&lan->connections) - before;
+        CHECK(ok && r == AVERROR_EXIT, "a cancelled read ends at once");
+        CHECK(cpu < 0.1 && opened == 0,
+              "while cancelled the connections wait (%.3f s of CPU in 1 s, %d opened)", cpu, opened);
+        cancelled = 0;
+        CHECK(read_check(p, 30 * MiB, 5 * MiB), "and go on once it is over");
+        mp_http_parallel_destroy(p);
     }
 
     printf(failures ? "%d FAILED\n" : "http parallel: all passed\n", failures);

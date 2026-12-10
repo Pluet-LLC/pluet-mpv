@@ -1,0 +1,484 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:45:00 +0000
+Subject: [PATCH] avfoundation: nothing reaches a closed output
+
+The observer of the renderer's notifications was removed from the
+notification center after the renderer and the queue had been released, and
+its handler and the blocks given to requestMediaDataWhenReadyOnQueue held the
+bare ao. A notification on its way while the output was closed, or a block
+the renderer still had, ran with an ao that was freed: a crash at the end of
+a file or at a change of the route, now and then.
+
+The observer is an object of its own that holds the queue and a pointer to
+the ao which is only read and written on the queue. uninit() first takes the
+observers out of the notification center (block observers, whose tokens are
+removed, so none is delivered after), then on the queue stops the requests,
+cancels the timers and clears the pointer, and only then releases the rest.
+The handler and the request blocks go through that pointer and do nothing
+once it is cleared. The observer is made before anything can fail in init(),
+and released on its error path.
+
+Every entry of the two drivers that the core calls runs in an autorelease
+pool: the core's threads have none, so what AVFoundation autoreleased there
+was never freed (dispatch_sync runs a block on the calling thread).
+
+test_ao_avfoundation_pcm.sh, built with the address sanitizer: a
+notification after the output was freed (a use after free before this), and
+notifications from another thread all through opening and closing outputs.
+---
+ audio/out/ao_audiounit.m    |  11 +-
+ audio/out/ao_avfoundation.m | 275 +++++++++++++++++++++++++++++++------------
+ 2 files changed, 203 insertions(+), 83 deletions(-)
+
+diff --git a/audio/out/ao_audiounit.m b/audio/out/ao_audiounit.m
+index dd9db3e..1f65497 100644
+--- a/audio/out/ao_audiounit.m
++++ b/audio/out/ao_audiounit.m
+@@ -314,13 +314,12 @@ static void uninit(struct ao *ao)
+ 
+ static int init(struct ao *ao)
+ {
+-    if (!init_audiounit(ao))
+-        goto coreaudio_error;
+-
++    // (The core's thread has no autorelease pool.)
++    @autoreleasepool {
++        if (!init_audiounit(ao))
++            return CONTROL_ERROR;
++    }
+     return CONTROL_OK;
+-
+-coreaudio_error:
+-    return CONTROL_ERROR;
+ }
+ 
+ #define OPT_BASE_STRUCT struct priv
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 4fb6f7a..374330f 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -45,9 +45,21 @@
+ #endif
+ 
+ 
++// The PCM sink's way to its AO from where the system calls it at times of its
++// own: the renderer's notifications, posted on any thread, and its requests
++// for data, of which one may be on its way when it is told to stop. They
++// reach the AO through `ao` on the AO's serial queue, where uninit clears it,
++// and they keep this object, not the AO, which ao_uninit() frees as soon as
++// uninit returns (as AVPSessionObserver does for the compressed sink). The
++// handler used the AO where it was called, and the observer was removed only
++// after the renderer and the queue had been released.
+ @interface AVObserver : NSObject {
+-    struct ao *ao;
++@public
++    struct ao *ao;              // p->queue only; NULL once the AO is closed
++    dispatch_queue_t queue;     // retained
++    id tokens[2];               // the notification observers, retained
+ }
++- (instancetype)initWithAO:(struct ao*)_ao;
+ - (void)handleRestartNotification:(NSNotification*)notification;
+ @end
+ 
+@@ -1203,8 +1215,10 @@ static void avp_teardown_item(struct ao *ao)
+ static void pcm_request_media_data(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
++    AVObserver *holder = p->observer;
+     [p->renderer requestMediaDataWhenReadyOnQueue:p->queue usingBlock:^{
+-        feed(ao);
++        if (holder->ao)
++            feed(holder->ao);
+     }];
+ }
+ 
+@@ -1656,8 +1670,10 @@ static void pcm_request_data(struct ao *ao)
+         return;
+     }
+ #endif
++    AVObserver *holder = p->observer;
+     [p->renderer requestMediaDataWhenReadyOnQueue:p->queue usingBlock:^{
+-        feed(ao);
++        if (holder->ao)
++            feed(holder->ao);
+     }];
+ }
+ 
+@@ -2017,71 +2033,84 @@ static int control(struct ao *ao, enum aocontrol cmd, void *arg)
+     }
+ }
+ 
++// A notification of the renderer's (AVObserver). p->queue only.
++// The output changed, and the renderer may have dropped what it held.
++// Hand it over again at its own times, so nothing but what was due in
++// between is lost and the clock does not move. Ask for more only for a
++// sink the core has running: one it paused, or that reached EOF, has
++// nothing to read, so the renderer would stay ready and call feed() again
++// at once, spinning a core until playback resumed. A paused sink asks on
++// resume (set_pause()), as after any pause.
++// The clock stops for it and starts again some way ahead (pcm_run()), so
++// the new output has the sound due first in time. The system tells of one
++// change twice (the output changed; the renderer was emptied), one right
++// after the other: the second finds the clock not started yet, and
++// nothing has been played in between, so the two are one break. (So is
++// one that comes right after a resume, before the clock started.)
++static void pcm_restart(struct ao *ao, NSString *notification)
++{
++    struct priv *p = ao->priv;
++    char *name = cfstr_get_cstr((CFStringRef)notification);
++    MP_VERBOSE(ao, "notification name: %s\n", name);
++    talloc_free(name);
++
++    if (!p->pcm_started && !p->pcm_eof)
++        return;
++    bool again = p->pcm_running && p->pcm_sched_at &&
++                 mp_time_ns() < p->pcm_sched_at;
++    if (p->renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
++        MP_WARN(ao, "the renderer failed after a change of the output\n");
++        ao_request_reload(ao);
++        return;
++    }
++    pcm_stop_requests(p);
++    pcm_halt(p);
++    [p->renderer flush];
++    pcm_drop_played(p);
++    for (id b in p->pcm_queued)
++        [p->renderer enqueueSampleBuffer:(CMSampleBufferRef)b];
++    p->pcm_held = p->pcm_queued.count > 0;
++    if (again) {
++        MP_VERBOSE(ao, "the audio output changed before the clock started; "
++                   "%d queued buffers handed over once more\n",
++                   (int)p->pcm_queued.count);
++    } else {
++        MP_WARN(ao, "the audio output changed; %d queued buffers handed over again\n",
++                (int)p->pcm_queued.count);
++    }
++    p->pcm_restarts++;
++    sink_note(ao, p->pcm_paused ? "handed over again, paused" : "handed over again");
++    // (A paused sink asks for data again when it is resumed.)
++    if (p->pcm_paused)
++        return;
++    pcm_run(ao);
++    if (p->pcm_started)
++        pcm_request_data(ao);
++    pcm_check_end(ao);
++}
++
+ @implementation AVObserver
+ - (instancetype)initWithAO:(struct ao*)_ao {
+     self = [super init];
+     if (self) {
++        struct priv *p = _ao->priv;
+         ao = _ao;
++        queue = p->queue;
++        dispatch_retain(queue);
+     }
+     return self;
+ }
+ - (void)handleRestartNotification:(NSNotification*)notification {
+-    struct priv *p = ao->priv;
+-    char *name = cfstr_get_cstr((CFStringRef)notification.name);
+-    MP_VERBOSE(ao, "notification name: %s\n", name);
+-    talloc_free(name);
+-    // The output changed, and the renderer may have dropped what it held.
+-    // Hand it over again at its own times, so nothing but what was due in
+-    // between is lost and the clock does not move. Ask for more only for a
+-    // sink the core has running: one it paused, or that reached EOF, has
+-    // nothing to read, so the renderer would stay ready and call feed() again
+-    // at once, spinning a core until playback resumed. A paused sink asks on
+-    // resume (set_pause()), as after any pause.
+-    // The clock stops for it and starts again some way ahead (pcm_run()), so
+-    // the new output has the sound due first in time. The system tells of one
+-    // change twice (the output changed; the renderer was emptied), one right
+-    // after the other: the second finds the clock not started yet, and
+-    // nothing has been played in between, so the two are one break. (So is
+-    // one that comes right after a resume, before the clock started.)
+-    void (^restart_block)(void) = ^{
+-        if (!p->pcm_started && !p->pcm_eof)
+-            return;
+-        bool again = p->pcm_running && p->pcm_sched_at &&
+-                     mp_time_ns() < p->pcm_sched_at;
+-        if (p->renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+-            MP_WARN(ao, "the renderer failed after a change of the output\n");
+-            ao_request_reload(ao);
+-            return;
+-        }
+-        pcm_stop_requests(p);
+-        pcm_halt(p);
+-        [p->renderer flush];
+-        pcm_drop_played(p);
+-        for (id b in p->pcm_queued)
+-            [p->renderer enqueueSampleBuffer:(CMSampleBufferRef)b];
+-        p->pcm_held = p->pcm_queued.count > 0;
+-        if (again) {
+-            MP_VERBOSE(ao, "the audio output changed before the clock started; "
+-                       "%d queued buffers handed over once more\n",
+-                       (int)p->pcm_queued.count);
+-        } else {
+-            MP_WARN(ao, "the audio output changed; %d queued buffers handed over again\n",
+-                    (int)p->pcm_queued.count);
+-        }
+-        p->pcm_restarts++;
+-        sink_note(ao, p->pcm_paused ? "handed over again, paused" : "handed over again");
+-        // (A paused sink asks for data again when it is resumed.)
+-        if (p->pcm_paused)
+-            return;
+-        pcm_run(ao);
+-        if (p->pcm_started)
+-            pcm_request_data(ao);
+-        pcm_check_end(ao);
+-    };
+-    if (dispatch_get_specific(&avfoundation_queue_key) == p)
+-        restart_block();
+-    else
+-        dispatch_sync(p->queue, restart_block);
++    NSString *name = [notification.name retain];
++    dispatch_async(queue, ^{
++        if (self->ao)
++            pcm_restart(self->ao, name);
++        [name release];
++    });
++}
++- (void)dealloc {
++    dispatch_release(queue);
++    [super dealloc];
+ }
+ @end
+ 
+@@ -2243,6 +2272,7 @@ - (void)dealloc {
+ // is not waited for again).
+ int ao_avfoundation_max_output_channels(struct ao *ao, int want)
+ {
++    @autoreleasepool {
+     AVAudioSession *session = AVAudioSession.sharedInstance;
+     NSInteger max = session.maximumOutputNumberOfChannels;
+     if (max >= want)
+@@ -2267,6 +2297,7 @@ int ao_avfoundation_max_output_channels(struct ao *ao, int want)
+     snprintf(avf_route_waited, sizeof(avf_route_waited), "%s", route);
+     pthread_mutex_unlock(&avf_route_lock);
+     return max;
++    }
+ }
+ 
+ // Ask the session for `want` output channels, wait (no longer than
+@@ -2277,6 +2308,7 @@ int ao_avfoundation_max_output_channels(struct ao *ao, int want)
+ // the route has.
+ int ao_avfoundation_set_output_channels(struct ao *ao, int want)
+ {
++    @autoreleasepool {
+     AVAudioSession *session = AVAudioSession.sharedInstance;
+     NSError *err = nil;
+     bool asked = [session setPreferredOutputNumberOfChannels:want error:&err];
+@@ -2312,6 +2344,7 @@ int ao_avfoundation_set_output_channels(struct ao *ao, int want)
+     }
+     pthread_mutex_unlock(&avf_route_lock);
+     return got;
++    }
+ }
+ #endif
+ 
+@@ -2483,6 +2516,8 @@ static int init(struct ao *ao)
+         MP_VERBOSE(ao, "AVSampleBufferRenderSynchronizer failed to initialize\n");
+         goto error;
+     }
++    // Before anything that asks the renderer for data.
++    p->observer = [[AVObserver alloc] initWithAO:ao];
+ 
+ #if TARGET_OS_OSX
+     // --audio-buffer is documented as a minimum the device may exceed, so it
+@@ -2569,14 +2604,23 @@ static int init(struct ao *ao)
+     // and EOF is read that long before it is heard (pcm_check_end())
+     ao->ends_when_heard = true;
+ 
+-    p->observer = [[AVObserver alloc] initWithAO:ao];
++    // The blocks keep the observer, so one that is being called when uninit
++    // removes it has it for as long as it runs.
++    AVObserver *observer = p->observer;
+     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
++    void (^restart)(NSNotification *) = ^(NSNotification *notification) {
++        [observer handleRestartNotification:notification];
++    };
+ #if HAVE_MACOS_12_FEATURES
+     if (@available(tvOS 15.0, iOS 15.0, macOS 12.0, *)) {
+-        [center addObserver:p->observer selector:@selector(handleRestartNotification:) name:AVSampleBufferAudioRendererOutputConfigurationDidChangeNotification object:p->renderer];
++        observer->tokens[0] = [[center
++            addObserverForName:AVSampleBufferAudioRendererOutputConfigurationDidChangeNotification
++                        object:p->renderer queue:nil usingBlock:restart] retain];
+     }
+ #endif
+-    [center addObserver:p->observer selector:@selector(handleRestartNotification:) name:AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification object:p->renderer];
++    observer->tokens[1] = [[center
++        addObserverForName:AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification
++                    object:p->renderer queue:nil usingBlock:restart] retain];
+ 
+     return CONTROL_OK;
+ 
+@@ -2610,6 +2654,11 @@ static int init(struct ao *ao)
+     }
+ #endif
+     if (p->player) [p->player release];
++    if (p->observer) {
++        p->observer->ao = NULL;
++        [p->observer release];
++        p->observer = nil;
++    }
+     if (p->renderer) [p->renderer release];
+     [p->pcm_queued release];
+     p->pcm_queued = nil;
+@@ -2653,16 +2702,30 @@ static void uninit(struct ao *ao)
+         // as this returns. Cancelling on p->queue means no handler is
+         // mid-flight and none can start afterwards. stop() above already
+         // left the timer idle.
++        // First no more notifications, while the renderer they are about is
++        // still there; one that is being delivered goes on to the queue.
++        for (int n = 0; n < MP_ARRAY_SIZE(p->observer->tokens); n++) {
++            if (p->observer->tokens[n]) {
++                [[NSNotificationCenter defaultCenter] removeObserver:p->observer->tokens[n]];
++                [p->observer->tokens[n] release];
++                p->observer->tokens[n] = nil;
++            }
++        }
++        // Then what is on the queue by now has run, and what comes to it
++        // later (such a notification, a request for data the renderer had on
++        // its way) finds no AO.
+         dispatch_sync(p->queue, ^{
+             dispatch_source_cancel(p->pcm_timer);
++#if TARGET_OS_OSX
++            if (p->feed_timer)
++                dispatch_source_cancel(p->feed_timer);
++#endif
++            p->observer->ao = NULL;
+         });
+         dispatch_release(p->pcm_timer);
+         p->pcm_timer = NULL;
+ #if TARGET_OS_OSX
+         if (p->feed_timer) {
+-            dispatch_sync(p->queue, ^{
+-                dispatch_source_cancel(p->feed_timer);
+-            });
+             dispatch_release(p->feed_timer);
+             p->feed_timer = NULL;
+         }
+@@ -2673,9 +2736,8 @@ static void uninit(struct ao *ao)
+         p->pcm_queued = nil;
+         dispatch_release(p->queue);
+         CFRelease(p->format_description);
+-
+-        [[NSNotificationCenter defaultCenter] removeObserver:p->observer];
+         [p->observer release];
++        p->observer = nil;
+     }
+ 
+     // The audio session stays active. It was deactivated here, so between
+@@ -2749,6 +2811,7 @@ @implementation AVFRouteWatch
+ {
+     AVFRouteWatch *w = [[AVFRouteWatch alloc] init];
+     atomic_init(&w->fired, false);
++    @autoreleasepool {
+     w->token = [[[NSNotificationCenter defaultCenter]
+         addObserverForName:AVAudioSessionRouteChangeNotification
+                     object:nil
+@@ -2767,6 +2830,7 @@ @implementation AVFRouteWatch
+             break;
+         }
+     }] retain];
++    }
+     return (struct ao_route_watch *)w;
+ }
+ 
+@@ -2779,9 +2843,11 @@ bool ao_avfoundation_route_watch_fired(struct ao_route_watch *watch)
+ void ao_avfoundation_route_watch_destroy(struct ao_route_watch *watch)
+ {
+     AVFRouteWatch *w = (AVFRouteWatch *)watch;
+-    [[NSNotificationCenter defaultCenter] removeObserver:w->token];
+-    [w->token release];
+-    [w release];
++    @autoreleasepool {
++        [[NSNotificationCenter defaultCenter] removeObserver:w->token];
++        [w->token release];
++        [w release];
++    }
+ }
+ #else
+ // macOS has no route-change listener here; the route identity check alone
+@@ -2791,18 +2857,73 @@ void ao_avfoundation_route_watch_destroy(struct ao_route_watch *watch)
+ void ao_avfoundation_route_watch_destroy(struct ao_route_watch *w) {}
+ #endif
+ 
++// The core calls the driver on its own threads, which have no autorelease
++// pool: every object the calls left autoreleased there (errors, strings,
++// notifications' and the players' temporaries, also from the blocks they run
++// on p->queue with dispatch_sync(), which run on the calling thread) was
++// never freed. Each call gets a pool.
++static int pooled_init(struct ao *ao)
++{
++    @autoreleasepool {
++        return init(ao);
++    }
++}
++
++static void pooled_uninit(struct ao *ao)
++{
++    @autoreleasepool {
++        uninit(ao);
++    }
++}
++
++static int pooled_control(struct ao *ao, enum aocontrol cmd, void *arg)
++{
++    @autoreleasepool {
++        return control(ao, cmd, arg);
++    }
++}
++
++static void pooled_stop(struct ao *ao)
++{
++    @autoreleasepool {
++        stop(ao);
++    }
++}
++
++static void pooled_start(struct ao *ao)
++{
++    @autoreleasepool {
++        start(ao);
++    }
++}
++
++static int64_t pooled_cut(struct ao *ao, int64_t keep_min_ns, int64_t keep_max_ns,
++                          int64_t (*drop_unread)(struct ao *ao, int64_t end_time_ns))
++{
++    @autoreleasepool {
++        return cut(ao, keep_min_ns, keep_max_ns, drop_unread);
++    }
++}
++
++static bool pooled_set_pause(struct ao *ao, bool paused)
++{
++    @autoreleasepool {
++        return set_pause(ao, paused);
++    }
++}
++
+ #define OPT_BASE_STRUCT struct priv
+ 
+ const struct ao_driver audio_out_avfoundation = {
+     .description    = "AVFoundation AVSampleBufferAudioRenderer / AVPlayer",
+     .name           = "avfoundation",
+-    .uninit         = uninit,
+-    .init           = init,
+-    .control        = control,
+-    .reset          = stop,
+-    .start          = start,
+-    .cut            = cut,
+-    .set_pause      = set_pause,
++    .uninit         = pooled_uninit,
++    .init           = pooled_init,
++    .control        = pooled_control,
++    .reset          = pooled_stop,
++    .start          = pooled_start,
++    .cut            = pooled_cut,
++    .set_pause      = pooled_set_pause,
+     .list_devs      = ca_get_device_list,
+     .priv_size      = sizeof(struct priv),
+     .priv_defaults  = &(const struct priv){
