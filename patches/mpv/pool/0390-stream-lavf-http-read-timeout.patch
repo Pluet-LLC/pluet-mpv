@@ -1,0 +1,327 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:00:00 +0000
+Subject: [PATCH] stream_lavf, http_parallel: --stream-http-read-timeout
+
+A request to a server that is sent nothing waited for --network-timeout, a
+minute by default, which also bounds every other step of a connection and so
+cannot be set short; and a file read through several connections asked again
+for as long as connections could be had. A seek whose request the server
+never answered kept the player seeking.
+
+--stream-http-read-timeout=<seconds> (default 0: off) is how long a request
+for a file on an http(s) server may be sent nothing, from when it is asked or
+from its last bytes. Through several connections the reader gives the request
+up, asks for the same bytes on a new connection, and fails the read if that
+one is silent too (two waits; any bytes start the count again). Through one
+connection the read or the seek ends, and the stream layer asks a seek once
+more (0383). Either way a read or seek that failed for good ends the file as
+failed (0383) instead of waiting. A stream without a size is not given the
+limit. The bytes and the place asked for are the same.
+
+test_http_parallel.sh (case 14).
+---
+ DOCS/man/options.rst   | 13 ++++++++++
+ stream/http_parallel.c | 59 +++++++++++++++++++++++++++++++++++++++---
+ stream/http_parallel.h |  5 ++++
+ stream/stream_lavf.c   | 43 +++++++++++++++++++++++++-----
+ 4 files changed, 111 insertions(+), 9 deletions(-)
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index 01a7a0d..1182d40 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -8608,6 +8608,19 @@ Miscellaneous
+     destination file. The destination is overwritten. Can be useful to test
+     network-related behavior.
+ 
++``--stream-http-read-timeout=<seconds>``
++    How long a request for a file on an HTTP(S) server may be sent nothing,
++    counted from when it is asked or from its last bytes (default: 0, no
++    limit of its own; ``--network-timeout`` alone applies, to every step of a
++    connection). A request that is silent for this long is given up. A file
++    read through several connections (``--stream-http-connections``) asks for
++    the same bytes once more on a new connection and fails the read if that
++    is silent too; a seek through one connection is asked once more as well.
++    A read or a seek that failed ends playback with an error (``end-file``
++    with ``reason=error``), it does not end the file as if it were over and
++    does not leave the player seeking. Streams without a size (live streams)
++    are not given the limit. Read when a file is opened.
++
+ ``--stream-lavf-o=opt1=value1,opt2=value2,...``
+     Set AVOptions on streams opened with libavformat. Unknown or misspelled
+     options are silently ignored. (They are mentioned in the terminal output
+diff --git a/stream/http_parallel.c b/stream/http_parallel.c
+index 2a9ce34..dbf0109 100644
+--- a/stream/http_parallel.c
++++ b/stream/http_parallel.c
+@@ -71,6 +71,7 @@ struct chunk {
+     int64_t filled;
+     int fetcher;        // worker fetching it, or -1
+     bool failed;
++    int stalls;         // requests for it given up as silent, in a row
+     bool read;          // the reader took bytes from it
+     uint64_t used;      // LRU stamp
+ };
+@@ -97,6 +98,11 @@ struct worker {
+     int64_t received;
+     int64_t not_before;
+     int failures;       // in a row, for the backoff
++    // Since when it waits for bytes of a request (ms), or 0, and whether
++    // that was too long (check_stalls()): the request is given up. Read by
++    // the connection's interrupt callback.
++    int64_t waiting_since;
++    volatile int stalled;
+ };
+ 
+ struct mp_http_parallel {
+@@ -153,7 +159,7 @@ static int worker_interrupt(void *ctx)
+ {
+     struct worker *w = ctx;
+     struct mp_http_parallel *p = w->p;
+-    if (w->abort || p->closing)
++    if (w->abort || w->stalled || p->closing)
+         return 1;
+     return p->params.interrupt ? p->params.interrupt(p->params.interrupt_ctx) : 0;
+ }
+@@ -194,6 +200,26 @@ static bool backing_off(struct worker *w)
+     return now_ms() < w->not_before;
+ }
+ 
++// Gives up the requests that were sent nothing for read_timeout_ms. Run by
++// the reader while it waits for bytes: nobody misses any until then. Lock
++// held.
++static void check_stalls(struct mp_http_parallel *p)
++{
++    if (p->params.read_timeout_ms <= 0)
++        return;
++    int64_t now = now_ms();
++    for (int n = 0; n < p->num_workers; n++) {
++        struct worker *w = &p->workers[n];
++        if (!w->waiting_since || w->stalled ||
++            now - w->waiting_since < p->params.read_timeout_ms)
++            continue;
++        w->stalled = 1;
++        // The connection taken over has the stream layer's callback.
++        if (w->adopted && p->params.adopt_abort)
++            *p->params.adopt_abort = 1;
++    }
++}
++
+ // The server (or a proxy in front of it) cannot answer now, which says
+ // nothing about the resource.
+ static bool server_busy(int err)
+@@ -242,6 +268,7 @@ static void release_slot(struct mp_http_parallel *p, struct chunk *c)
+     c->index = -1;
+     c->begin = c->filled = 0;
+     c->failed = false;
++    c->stalls = 0;
+     c->read = false;
+ }
+ 
+@@ -437,8 +464,10 @@ static void fetch(struct worker *w, struct chunk *c)
+         if (w->avio && w->pos == start && w->reply_end > reply_end)
+             reply_end = w->reply_end;
+         w->reply_end = reply_end;
+-        pthread_mutex_unlock(&p->lock);
+         int64_t asked = now_ms();
++        w->stalled = 0;
++        w->waiting_since = asked;
++        pthread_mutex_unlock(&p->lock);
+         int err = connect_at(w, start, open_ended ? 0 : end);
+         pthread_mutex_lock(&p->lock);
+         w->open_ended = err >= 0 && open_ended;
+@@ -457,6 +486,8 @@ static void fetch(struct worker *w, struct chunk *c)
+             c->filled += r;
+             p->stats.bytes += r;
+             w->received = now_ms();
++            w->waiting_since = w->received;
++            c->stalls = 0;
+             w->failures = 0;
+             p->busy_since = 0;
+             bool stop = w->abort || p->closing;
+@@ -466,6 +497,15 @@ static void fetch(struct worker *w, struct chunk *c)
+                 break;
+         }
+         pthread_mutex_lock(&p->lock);
++        w->waiting_since = 0;
++        // Given up as silent (check_stalls()): a failure like the
++        // connection's own timeout, though it reads as an interrupt.
++        bool stalled = w->stalled && c->filled < c->length && !w->abort && !p->closing;
++        if (stalled)
++            err = AVERROR(ETIMEDOUT);
++        if (w->stalled && w->adopted && p->params.adopt_abort && !w->abort)
++            *p->params.adopt_abort = 0;
++        w->stalled = 0;
+         if (c->filled == c->length || w->abort || p->closing) {
+             if ((w->abort || p->closing) && c->filled < c->length) {
+                 // An interrupted reply is unusable. One that got all its
+@@ -490,6 +530,15 @@ static void fetch(struct worker *w, struct chunk *c)
+         if (p->params.interrupt && p->params.interrupt(p->params.interrupt_ctx))
+             break;
+         back_off(w);
++        // Silent twice in a row, the second time on a new connection: the
++        // reader is told, rather than kept waiting for as long as connections
++        // can be had.
++        if (stalled && ++c->stalls >= 2) {
++            logf_(p, AV_LOG_ERROR, "chunk at %lld failed: no bytes for %lld ms, twice\n",
++                  (long long)start, (long long)p->params.read_timeout_ms);
++            c->failed = true;
++            break;
++        }
+         if (server_busy(err) && !p->busy_since)
+             p->busy_since = asked;
+         int working = 0;
+@@ -529,6 +578,7 @@ static void fetch(struct worker *w, struct chunk *c)
+     c->fetcher = -1;
+     w->chunk = -1;
+     w->abort = 0;
++    w->waiting_since = 0;
+     // A stop that came after the last bytes left the connection usable,
+     // also the one taken over from the stream layer, whose interrupt flag
+     // the stop raised.
+@@ -678,6 +728,7 @@ int mp_http_parallel_read(struct mp_http_parallel *p, void *buffer, int size)
+             r = AVERROR_EXIT;
+             break;
+         }
++        check_stalls(p);
+         timed_wait(p, 20);
+     }
+     pthread_mutex_unlock(&p->lock);
+@@ -696,8 +747,10 @@ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos)
+         for (int n = 0; n < p->num_chunks; n++) {
+             struct chunk *c = &p->chunks[n];
+             // A failed chunk gets another try once asked for again.
+-            if (c->failed && c->fetcher < 0)
++            if (c->failed && c->fetcher < 0) {
+                 c->failed = false;
++                c->stalls = 0;
++            }
+             if (c->index < 0 || c->fetcher < 0)
+                 continue;
+             // A fetch the reader left, or one that would make it wait for
+diff --git a/stream/http_parallel.h b/stream/http_parallel.h
+index e95ad15..72d013e 100644
+--- a/stream/http_parallel.h
++++ b/stream/http_parallel.h
+@@ -39,6 +39,11 @@ struct mp_http_parallel_params {
+     int64_t chunk_size;
+     // Bytes read on from one position before chunks ahead are fetched.
+     int64_t sequential_threshold;
++    // A request that is sent nothing for this long (from when it is asked, or
++    // from its last bytes) is given up and asked once more on a new
++    // connection; one that is silent again fails the read. 0: never, a
++    // connection has its own timeout only (the options').
++    int64_t read_timeout_ms;
+     // An open connection positioned at 0 that the first worker takes over
+     // (its reply may be open-ended), or NULL. Owned by the reader once
+     // mp_http_parallel_create() returned one; when that fails, it is the
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+index f784111..a81e3d4 100644
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -25,6 +25,7 @@
+ #include "common/av_common.h"
+ #include "common/av_log.h"
+ #include "misc/thread_tools.h"
++#include "osdep/timer.h"
+ #include "stream.h"
+ #include "network.h"
+ #include "options/m_config.h"
+@@ -42,6 +43,7 @@ struct stream_lavf_opts {
+     char **avopts;
+     int http_connections;
+     int64_t http_chunk_size;
++    double http_read_timeout;
+ };
+ 
+ const struct m_sub_options stream_lavf_conf = {
+@@ -50,6 +52,8 @@ const struct m_sub_options stream_lavf_conf = {
+         {"stream-http-connections", OPT_INT(http_connections), M_RANGE(1, 8)},
+         {"stream-http-chunk-size", OPT_BYTE_SIZE(http_chunk_size),
+          M_RANGE(256 * 1024, 64 * 1024 * 1024)},
++        {"stream-http-read-timeout", OPT_DOUBLE(http_read_timeout),
++         M_RANGE(0, 3600)},
+         {0}
+     },
+     .size = sizeof(struct stream_lavf_opts),
+@@ -70,6 +74,11 @@ struct priv {
+     int64_t size;
+     // http_parallel.c stops the reply of the connection it took over.
+     volatile int adopt_abort;
++    // --stream-http-read-timeout (ns, 0: none), and when the read or seek
++    // through avio that is waiting for bytes gives up (0: none is). A
++    // request sent nothing by then ends as failed: interrupt_cb().
++    int64_t read_timeout;
++    int64_t read_deadline;
+ };
+ 
+ static const char *const http_like[] =
+@@ -81,8 +90,16 @@ static struct mp_tags *read_icy(stream_t *stream);
+ static int fill_buffer(stream_t *s, void *buffer, int max_len)
+ {
+     struct priv *p = s->priv;
+-    int r = p->parallel ? mp_http_parallel_read(p->parallel, buffer, max_len)
+-                        : avio_read_partial(p->avio, buffer, max_len);
++    if (p->parallel) {
++        int r = mp_http_parallel_read(p->parallel, buffer, max_len);
++        return (r <= 0) ? -1 : r;
++    }
++    // (http.c reads on from a new connection after an error of the
++    // connection's by itself; one given up here ends the read. Either way
++    // the stream layer and the player learn of a read that failed.)
++    p->read_deadline = p->read_timeout ? mp_time_ns() + p->read_timeout : 0;
++    int r = avio_read_partial(p->avio, buffer, max_len);
++    p->read_deadline = 0;
+     return (r <= 0) ? -1 : r;
+ }
+ 
+@@ -106,10 +123,12 @@ static int seek(stream_t *s, int64_t newpos)
+         mp_http_parallel_seek(p->parallel, newpos);
+         return 1;
+     }
+-    if (avio_seek(p->avio, newpos, SEEK_SET) < 0) {
+-        return 0;
+-    }
+-    return 1;
++    // A seek out of what is buffered is a new request (asked once more by
++    // the stream layer if this one fails).
++    p->read_deadline = p->read_timeout ? mp_time_ns() + p->read_timeout : 0;
++    int64_t r = avio_seek(p->avio, newpos, SEEK_SET);
++    p->read_deadline = 0;
++    return r < 0 ? 0 : 1;
+ }
+ 
+ static int64_t get_size(stream_t *s)
+@@ -194,6 +213,11 @@ static int control(stream_t *s, int cmd, void *arg)
+ static int interrupt_cb(void *ctx)
+ {
+     struct priv *p = ctx;
++    // (read_deadline is of the thread that reads through avio, which this
++    // runs on then. It is never set once http_parallel.c took the connection
++    // over, which runs this on a thread of its own.)
++    if (p->read_deadline && mp_time_ns() >= p->read_deadline)
++        return 1;
+     return p->adopt_abort || mp_cancel_test(p->stream->cancel);
+ }
+ 
+@@ -538,6 +562,12 @@ static int open_f(stream_t *stream)
+     }
+ 
+     p->avio = avio;
++    // A file on an http(s) server is given the read timeout, not a live
++    // stream (no size), which may well be silent.
++    bool http = bstr_equals0(proto, "http") || bstr_equals0(proto, "https");
++    if (http && flags == AVIO_FLAG_READ && lavf_opts->http_read_timeout > 0 &&
++        avio_size(avio) > 0)
++        p->read_timeout = MP_TIME_S_TO_NS(lavf_opts->http_read_timeout);
+     stream->priv = p;
+     stream->seekable = avio->seekable & AVIO_SEEKABLE_NORMAL;
+     p->size = avio_size(avio);
+@@ -549,6 +579,7 @@ static int open_f(stream_t *stream)
+             .connections = lavf_opts->http_connections,
+             .chunk_size = lavf_opts->http_chunk_size,
+             .sequential_threshold = 4 * 1024 * 1024,
++            .read_timeout_ms = p->read_timeout / 1000000,
+             .adopt = avio,
+             .adopt_abort = &p->adopt_abort,
+             .interrupt = parallel_interrupt,

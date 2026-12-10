@@ -137,6 +137,35 @@ int main(void)
     assert(demux_bw_budget(40 * MIB, 50 * MIB, 40 * MIB, true, 41 * MIB) == 40 * MIB);
     checks += 2;
 
+    // A stream with nothing queued while the forward cache is full (patch
+    // 0389): one budget of 40 MiB whose back buffer holds its 30, so that 10
+    // may be ahead. The stream's next packet lies further on: reading goes on
+    // into the back buffer's room, up to the whole budget, and what is behind
+    // gives way packet for packet; together they never pass the budget.
+    {
+        uint64_t max_fw = 40 * MIB, max_bw = 30 * MIB, total = 40 * MIB, pkt = 64 * 1024;
+        uint64_t fw = 10 * MIB, bw = 30 * MIB;
+        assert(demux_fw_budget(max_fw, max_bw, total, bw) == 10 * MIB);
+        assert(demux_fw_budget_starved(max_fw, total) == 40 * MIB);
+        while (fw < demux_fw_budget_starved(max_fw, total)) {
+            fw += pkt;
+            while (bw > demux_bw_budget_starved(max_bw, total, fw))
+                bw -= pkt;
+            assert(fw + bw <= total);
+            checks++;
+        }
+        assert(fw == 40 * MIB && bw == 0);
+        // The forward limit still holds, and so does the budget where it is
+        // the smaller; with fewer bytes ahead the back buffer keeps its own.
+        assert(demux_fw_budget_starved(20 * MIB, 40 * MIB) == 20 * MIB);
+        assert(demux_fw_budget_starved(80 * MIB, 40 * MIB) == 40 * MIB);
+        assert(demux_bw_budget_starved(30 * MIB, 40 * MIB, 5 * MIB) == 30 * MIB);
+        assert(demux_bw_budget_starved(30 * MIB, 40 * MIB, 45 * MIB) == 0);
+        // Two limits (no total): nothing more ahead than before.
+        assert(demux_fw_budget_starved(40 * MIB, 0) == demux_fw_budget(40 * MIB, 10 * MIB, 0, 10 * MIB));
+        checks += 6;
+    }
+
     printf("demux cache budget: %d checks passed\n", checks);
     return 0;
 }

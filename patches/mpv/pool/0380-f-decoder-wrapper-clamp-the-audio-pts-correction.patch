@@ -1,0 +1,39 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:14:59 -0700
+Subject: [PATCH] f_decoder_wrapper: clamp the audio pts correction to the
+ whole distance
+
+Patch 0332 moves the audio pts towards the file's timestamp by their
+distance times the frame's length in seconds. That share is a gain, and
+nothing kept it at or below 1: a frame longer than a second (large PCM
+packets, low sample rates) moved the pts past the timestamp, and the next
+frame stepped it back the other way, by more each time from 2 s on, until
+the distance reached the rounding tolerance and the pts was set outright.
+Those are the steps the patch removes for short frames.
+
+The share is now clamped to 0..1, so a frame of a second or more moves
+exactly to the timestamp. Frames under a second are unchanged.
+
+Test: scripts/test_audio_pts_follow.sh (new).
+---
+ filters/f_decoder_wrapper.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
+index ba651e7..3d1a061 100644
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -901,10 +901,12 @@ static void correct_audio_pts(struct priv *p, struct mp_aframe *aframe)
+         // moves to the timestamp by their distance per second, which follows
+         // timestamps that run faster or slower than the samples. Further
+         // apart than the rounding tolerance they are a jump in the file.
++        // A frame of a second or more moves all the way: a larger share
++        // would overshoot the timestamp, and step the other way next frame.
+         if (p->pts == MP_NOPTS_VALUE || diff >= MP_PTS_ROUNDING_TOLERANCE)
+             p->pts = frame_pts;
+         else
+-            p->pts += (frame_pts - p->pts) * frame_len;
++            p->pts += (frame_pts - p->pts) * MPCLAMP(frame_len, 0.0, 1.0);
+     }
+ 
+     if (p->pts == MP_NOPTS_VALUE && p->header->missing_timestamps)

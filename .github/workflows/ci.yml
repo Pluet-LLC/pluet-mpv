@@ -117,6 +117,20 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_ass_pixel_ids.sh', str(dest)], check=True)
                 # 0361: a speed change makes the queued sound again (series.common).
                 subprocess.run(['bash', 'scripts/test_speed_refeed.sh', str(dest)], check=True)
+                # 0375-0377: a stream read again from the cache, audio changes
+                # of one step done once, --ao-hold (series.common).
+                subprocess.run(['bash', 'scripts/test_demux_stream_rewind.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_audio_decoder_change.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_ao_hold.sh', str(dest)], check=True)
+                # 0378-0383 (series.common): disc images, emulated 16 bit
+                # planes, the audio pts correction, the hysteresis, a network
+                # stream that gave up.
+                subprocess.run(['bash', 'scripts/test_disc_image_type.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_gpu_emulated16_antiring.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_audio_pts_follow.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_demux_hysteresis.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_stream_failed.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_player_stream_failed.sh', str(dest)], check=True)
               if component == 'mpv' and group in ('linux', 'windows'):
                 # 0025/0306/0373: the hwdec error recovery and the decoder
                 # that takes over, as these series have them.
@@ -165,6 +179,8 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_demux_refresh.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_demux_mkv_defer_tags.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_av_log_routing.sh', str(dest)], check=True)
+                # 0387: picture subtitles as text, off the playloop.
+                subprocess.run(['bash', 'scripts/test_sd_lavc_picture_text.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_demux_codec_profile.sh', str(dest),
                                 str(work / 'ffmpeg-apple')], check=True)
               if component == 'mpv' and group == 'linux':

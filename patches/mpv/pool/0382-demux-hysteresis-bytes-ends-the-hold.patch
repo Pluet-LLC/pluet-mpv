@@ -1,0 +1,39 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:00:00 +0000
+Subject: [PATCH] demux: --demuxer-hysteresis-bytes ends the hold again
+
+0213 leaves the demuxer thread asleep while the hysteresis holds and the
+stream a packet is taken from is above --demuxer-hysteresis-secs. The other
+limit, --demuxer-hysteresis-bytes, is looked at only by read_packet(), on the
+thread that was now left asleep: with the bytes alone (the seconds at their
+default of 0, which every stream with anything queued is above) nothing woke
+it, and reading began again only when a stream had run dry.
+
+dequeue_packet() also looks at the bytes queued ahead and wakes the thread
+once they are down to the limit.
+
+test_demux_hysteresis.sh.
+---
+ demux/demux.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 055b205..67a997d 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -2880,6 +2880,15 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
+                       ds->base_ts != MP_NOPTS_VALUE &&
+                       ds->queue->last_ts != MP_NOPTS_VALUE &&
+                       ds->queue->last_ts - ds->base_ts > in->hyst_secs;
++    // --demuxer-hysteresis-bytes ends the hold as well, and only
++    // read_packet() looked at it, which this kept from running: with the
++    // bytes alone (hyst_secs 0) the thread slept until a stream ran dry.
++    if (hyst_holds && in->hyst_bytes > 0) {
++        uint64_t fw_bytes = 0;
++        for (int n = 0; n < in->num_streams; n++)
++            fw_bytes += get_forward_buffered_bytes(in->streams[n]->ds);
++        hyst_holds = fw_bytes > in->hyst_bytes;
++    }
+     if (!in->reading && !in->eof && !hyst_holds) {
+         in->reading = true; // enable demuxer thread prefetching
+         mp_cond_signal(&in->wakeup);

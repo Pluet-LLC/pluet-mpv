@@ -1,0 +1,49 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:18:09 -0700
+Subject: [PATCH] demux_mkv: process late Tags only when the late read brought
+ some
+
+Patch 0240 lets Tags stored after the clusters wait for the first seek,
+and read_deferred_cues() then runs process_tags() on mkv_d->tags. When the
+Tags that waited cannot be read (the seek to them fails twice, the element
+is not where the seek head says, or it does not parse), mkv_d->tags still
+holds the Tags read on opening, from in front of the clusters. Those were
+processed on opening already: every global value was added to the metadata
+a second time ("A film / A film") and announced as a metadata change.
+
+read_deferred_cues() now runs process_tags() only when the read replaced
+mkv_d->tags.
+
+Test: scripts/test_demux_mkv_defer_tags.sh, new scenario "Tags in front
+and behind, the ones behind cannot be reached, network" (fails before:
+TITLE "A film / A film" and one metadata change). Existing scenarios are
+unchanged; open_file() now also sets mkv_d->tags to the Tags in front,
+NULL for all of them.
+---
+ demux/demux_mkv.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
+index e30b310..b922ffc 100644
+--- a/demux/demux_mkv.c
++++ b/demux/demux_mkv.c
+@@ -1593,6 +1593,7 @@ static void read_deferred_cues(demuxer_t *demuxer)
+     // Tags that waited are read only on the way to Cues that are read anyway:
+     // mkvmerge writes one right after the other, so one read returns both.
+     bool with_tags = false;
++    struct ebml_tags *tags_before = mkv_d->tags;
+     for (int n = 0; n < mkv_d->num_headers; n++) {
+         struct header_elem *elem = &mkv_d->headers[n];
+         if (elem->id == MATROSKA_ID_CUES && !elem->parsed)
+@@ -1618,7 +1619,10 @@ static void read_deferred_cues(demuxer_t *demuxer)
+         read_deferred_element(demuxer, lowest);
+     }
+ 
+-    if (with_tags)
++    // Only Tags this read brought: when theirs failed, mkv_d->tags still holds
++    // the ones read on opening (Tags in front of the clusters too), which are
++    // in the metadata already and would be added to it a second time.
++    if (with_tags && mkv_d->tags != tags_before)
+         process_tags(demuxer);
+ }
+ 

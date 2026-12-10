@@ -160,6 +160,16 @@ static void reset_audio_state(struct MPContext *mpctx) { mpctx->audio_status = S
 static void mp_output_chain_reset_harder(struct mp_output_chain *c) { c->resets++; }
 static void mp_decoder_wrapper_set_spdif_flag(struct mp_decoder_wrapper *d, bool f) { (void)d; (void)f; }
 static bool mp_decoder_wrapper_reinit(struct mp_decoder_wrapper *d) { (void)d; return true; }
+// Since patch 0376 a reload has the decoder given the stream again from where
+// playback is (test_ao_hold.sh has that); the track here has no decoder.
+#define MP_NOPTS_VALUE_ (-0x1p+63)
+static double audio_reread_pts(struct MPContext *mpctx) { (void)mpctx; return MP_NOPTS_VALUE_; }
+struct mp_decoder_wrapper { struct mp_filter *f; };
+static void mp_filter_reset(struct mp_filter *f);
+static void reread_demux_stream(struct MPContext *mpctx, struct track *t, double pts)
+{
+    (void)mpctx; (void)t; (void)pts;
+}
 static void error_on_track(struct MPContext *mpctx, struct track *t) { (void)mpctx; (void)t; }
 #ifdef HAVE_SPDIF_BACKOFF
 // The Apple series (0303) asks whether passthrough is backed off for this

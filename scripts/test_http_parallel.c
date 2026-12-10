@@ -16,7 +16,21 @@
 //     still right;
 //   - a server that refuses connections beyond two is read through the two;
 //   - a seek away stops fetches outside the new window: what was received
-//     and never read stays small.
+//     and never read stays small;
+//   - a reader that cannot be made leaves the caller's open connection open
+//     and unread, to read the file through alone;
+//   - every connection's thread is named (thread_start) before it calls into
+//     FFmpeg, so the lines FFmpeg logs for it (a 404) reach the player whose
+//     stream it is (common/av_log.c routes by the calling thread);
+//   - with a read timeout, a request that is sent nothing is asked for again
+//     on a new connection, and a server that stays silent fails the read
+//     after two such waits instead of keeping the reader waiting.
+//
+// With "races" as its argument it runs only a walk of seeks over connections
+// that open, are cut, are refused and are closed, for a build with
+// ThreadSanitizer (test_http_parallel.sh makes one): a worker's connection
+// and where it stands are read by the other workers and by a seek, so they
+// change under the lock.
 #define _GNU_SOURCE // memmem, strcasestr
 #include <arpa/inet.h>
 #include <errno.h>
@@ -59,6 +73,9 @@ struct server {
     atomic_int failing;    // answer 502 and cut every reply
     atomic_int missing;    // answer 404 and cut every reply
     atomic_int errors;     // answered so
+    atomic_int silent;     // answer nothing: a request waits for ever
+    atomic_int silent_requests; // so many requests are not answered
+    atomic_int stall_once; // the next reply stops after 300 KiB, connection kept
     atomic_int open_now, connections, requests;
 };
 
@@ -106,6 +123,14 @@ static void *serve_conn(void *arg)
         memmove(req, req + hlen, have - hlen);
         have -= hlen;
         sleep_s(s->latency_ms / 1000.0);
+        bool unanswered = atomic_load(&s->silent);
+        for (int left = atomic_load(&s->silent_requests); !unanswered && left > 0;)
+            unanswered = atomic_compare_exchange_weak(&s->silent_requests, &left, left - 1);
+        if (unanswered) {
+            // Held until the client gives the connection up.
+            while (recv(c->fd, req, sizeof(req), 0) > 0) {}
+            goto done;
+        }
         char head[512];
         if (atomic_load(&s->missing)) {
             const char *error = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -124,11 +149,16 @@ static void *serve_conn(void *arg)
             to - from + 1, from, to, (long long)SIZE, close_after ? "Connection: close\r\n" : "");
         if (send(c->fd, head, n, 0) != n) goto done;
         bool cut = atomic_exchange(&s->cut_once, 0);
+        bool stall = atomic_exchange(&s->stall_once, 0);
         double t0 = now();
         int64_t sent = 0;
         uint8_t buf[16384];
         while (from + sent <= to) {
             if ((cut && sent >= 300 * 1024) || atomic_load(&s->failing) || atomic_load(&s->missing)) goto done;
+            if ((stall && sent >= 300 * 1024) || atomic_load(&s->silent)) {
+                while (recv(c->fd, req, sizeof(req), 0) > 0) {}
+                goto done;
+            }
             int64_t k = to - from - sent + 1;
             if (k > (int64_t)sizeof(buf)) k = sizeof(buf);
             for (int i = 0; i < k; i++) buf[i] = byte_at(from + sent + i);
@@ -228,6 +258,10 @@ static double cpu_s(void)
 static volatile int adopt_abort;
 static int primary_interrupt(void *ctx) { return adopt_abort; }
 
+// Given to the readers open_parallel() makes, or NULL.
+static void (*thread_start)(void *ctx);
+static int64_t read_timeout_ms;
+
 static struct mp_http_parallel *open_parallel(struct server *s, int connections, int64_t chunk)
 {
     char url[128];
@@ -245,7 +279,8 @@ static struct mp_http_parallel *open_parallel(struct server *s, int connections,
     struct mp_http_parallel_params params = {
         .url = url, .options = copy, .size = avio_size(avio), .connections = connections,
         .chunk_size = chunk, .sequential_threshold = 512 * 1024, .adopt = avio,
-        .adopt_abort = &adopt_abort,
+        .adopt_abort = &adopt_abort, .thread_start = thread_start,
+        .read_timeout_ms = read_timeout_ms,
     };
     struct mp_http_parallel *p = mp_http_parallel_create(&params);
     av_dict_free(&copy);
@@ -323,6 +358,23 @@ static double read_plain(struct server *s, int64_t len)
 
 struct fail_for { struct server *s; double seconds; };
 
+// FFmpeg's log lines by the thread that logged them: one the reader named
+// (thread_start), or another one that is not the test's own.
+static pthread_t main_thread;
+static _Thread_local int thread_named;
+static atomic_int threads_named, lines_named, lines_unnamed;
+static void name_thread(void *ctx)
+{
+    thread_named = 1;
+    atomic_fetch_add(&threads_named, 1);
+}
+static void count_line(void *ptr, int level, const char *fmt, va_list vl)
+{
+    if (pthread_equal(pthread_self(), main_thread))
+        return;
+    atomic_fetch_add(thread_named ? &lines_named : &lines_unnamed, 1);
+}
+
 static void *fail_server(void *arg)
 {
     struct fail_for *f = arg;
@@ -333,11 +385,38 @@ static void *fail_server(void *arg)
     return NULL;
 }
 
+// Seeks all over the resource while connections open, are cut and close,
+// over a fast server and one that takes two connections at a time.
+static int races(void)
+{
+    struct server *fast = start_server(0, 0, 0);
+    struct server *capped = start_server(20000000, 2, 2);
+    struct server *servers[] = {fast, capped};
+    uint64_t seed = 12345;
+    bool ok = true;
+    for (int s = 0; s < 2; s++) {
+        struct mp_http_parallel *p = open_parallel(servers[s], 4, 1 * MiB);
+        for (int n = 0; n < 40 && ok; n++) {
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            int64_t pos = (int64_t)((seed >> 16) % (uint64_t)(SIZE - 4 * MiB));
+            if (n % 7 == 3)
+                atomic_store(&servers[s]->cut_once, 1);
+            ok = read_check(p, pos, n % 3 ? 300 * 1024 : 3 * MiB);
+        }
+        mp_http_parallel_destroy(p);
+    }
+    CHECK(ok, "a walk of seeks over connections that open, are cut and are refused reads every byte right");
+    printf(failures ? "%d FAILED\n" : "http parallel races: walk done\n", failures);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
     av_log_set_level(AV_LOG_QUIET);
     avformat_network_init();
+    if (argc > 1 && !strcmp(argv[1], "races"))
+        return races();
 
     // 1. Every byte right through the stream layer's walk.
     struct server *fast = start_server(0, 0, 0);
@@ -541,6 +620,144 @@ int main(int argc, char **argv)
         cancelled = 0;
         CHECK(read_check(p, 30 * MiB, 5 * MiB), "and go on once it is over");
         mp_http_parallel_destroy(p);
+    }
+
+    // 11. FFmpeg's lines for a connection come from a named thread: the 404
+    // of a resource that is gone, logged on every connection's thread, which
+    // mpv's av_log callback gives to the oldest player alive unless the
+    // thread names its own.
+    {
+        struct server *gone = start_server(4000000, 5, 0);
+        main_thread = pthread_self();
+        thread_start = name_thread;
+        struct mp_http_parallel *p = open_parallel(gone, 4, 1 * MiB);
+        thread_start = NULL;
+        bool ok = read_check(p, 0, 3 * MiB);
+        av_log_set_callback(count_line);
+        atomic_store(&gone->missing, 1);
+        bool more = read_check(p, 3 * MiB, 40 * MiB);
+        mp_http_parallel_destroy(p);
+        av_log_set_callback(av_log_default_callback);
+        CHECK(ok && !more && atomic_load(&threads_named) == 4 && atomic_load(&lines_named) > 0 &&
+              atomic_load(&lines_unnamed) == 0,
+              "every connection's thread is named before FFmpeg logs on it (%d of 4 named; %d lines "
+              "from named threads, %d from others)", atomic_load(&threads_named),
+              atomic_load(&lines_named), atomic_load(&lines_unnamed));
+    }
+
+    // 12. A reader that cannot be made (here its chunk buffers cannot be had;
+    // a thread that cannot be started is the other way) gives the caller's
+    // connection back open and unread, and the file is read through it.
+    // Before, the reader closed it and the stream did not open at all.
+    {
+        struct server *one = start_server(0, 0, 0);
+        char url[128];
+        url_of(one, url, sizeof(url));
+        AVDictionary *d = options();
+        AVIOContext *avio = NULL;
+        if (avio_open2(&avio, url, AVIO_FLAG_READ, NULL, &d) < 0) {
+            printf("cannot open %s\n", url);
+            exit(2);
+        }
+        struct mp_http_parallel_params params = {
+            .url = url, .options = d, .size = avio_size(avio), .connections = 4,
+            .chunk_size = 1ll << 50, .sequential_threshold = 512 * 1024, .adopt = avio,
+            .adopt_abort = &adopt_abort,
+        };
+        struct mp_http_parallel *p = mp_http_parallel_create(&params);
+        av_dict_free(&d);
+        // A connection the reader closed is closed at the server soon after.
+        for (int n = 0; n < 50 && atomic_load(&one->open_now); n++)
+            sleep_s(0.02);
+        bool open = !p && atomic_load(&one->open_now) == 1;
+        bool ok = false;
+        if (open) {
+            static uint8_t buf[1 << 16];
+            int64_t pos = 0;
+            ok = true;
+            while (ok && pos < 3 * MiB) {
+                int r = avio_read(avio, buf, sizeof(buf));
+                ok = r > 0;
+                for (int i = 0; ok && i < r; i++)
+                    ok = buf[i] == byte_at(pos + i);
+                pos += r;
+            }
+            avio_closep(&avio);
+        }
+        CHECK(open && ok && atomic_load(&one->connections) == 1,
+              "a reader that cannot be made leaves the connection %s, and the file reads right through it "
+              "alone", open ? "open" : "closed");
+        if (p)
+            mp_http_parallel_destroy(p);
+    }
+
+    // 13. A server that takes one connection at a time: the reader falls back
+    // to the one it has, and reads on through it about as fast as a plain
+    // connection does.
+    {
+        struct server *single = start_server(2000000, 40, 1);
+        int64_t len = 16 * MiB;
+        double plain = read_plain(single, len);
+        sleep_s(0.1);
+        int before = atomic_load(&single->connections);
+        double t0 = now();
+        struct mp_http_parallel *p = open_parallel(single, 4, 2 * MiB);
+        bool ok = read_check(p, 0, len);
+        double t = now() - t0;
+        struct mp_http_parallel_stats st;
+        mp_http_parallel_get_stats(p, &st);
+        mp_http_parallel_destroy(p);
+        printf("info: one connection allowed, %d MiB: plain %.2f s, through the reader %.2f s; %d connections "
+               "opened, %" PRId64 " requests\n", (int)(len / MiB), plain, t,
+               atomic_load(&single->connections) - before, st.requests);
+        CHECK(ok && t < plain * 1.15, "a server that takes one connection is read through it as fast as plain "
+              "(%.2f s, plain %.2f s)", t, plain);
+    }
+
+    // 14. A server that sends nothing, with a read timeout (mpv's
+    //     --stream-http-read-timeout; the connections have no timeout of
+    //     their own here, so nothing else would end the wait): a request that is not answered, or a reply that stops, is
+    //     asked for again on a new connection; a server that stays silent
+    //     fails the read after two such waits, and is read again once a seek
+    //     asks; a slow server that does send is left alone.
+    {
+        read_timeout_ms = 400;
+        struct server *quiet = start_server(4000000, 5, 0);
+        struct mp_http_parallel *p = open_parallel(quiet, 4, 1 * MiB);
+        bool ok = read_check(p, 0, 3 * MiB);
+        struct mp_http_parallel_stats st0, st;
+        mp_http_parallel_get_stats(p, &st0);
+        atomic_store(&quiet->silent_requests, 1);
+        double t0 = now();
+        bool unanswered = read_check(p, 40 * MiB, 3 * MiB);
+        double t_unanswered = now() - t0;
+        mp_http_parallel_get_stats(p, &st);
+        CHECK(ok && unanswered && t_unanswered < 3 && st.opens > st0.opens,
+              "a request that is not answered is asked again on a new connection (%.2f s)", t_unanswered);
+        atomic_store(&quiet->stall_once, 1);
+        t0 = now();
+        bool stopped = read_check(p, 60 * MiB, 3 * MiB);
+        double t_stopped = now() - t0;
+        CHECK(stopped && t_stopped < 4, "a reply that stops is fetched on from a new connection (%.2f s)", t_stopped);
+        atomic_store(&quiet->silent, 1);
+        t0 = now();
+        bool silent = read_check(p, 20 * MiB, 3 * MiB);
+        double t_silent = now() - t0;
+        CHECK(!silent && t_silent >= 0.7 && t_silent < 4,
+              "a server that stays silent fails the read after two waits (%.2f s)", t_silent);
+        atomic_store(&quiet->silent, 0);
+        bool elsewhere = read_check(p, 70 * MiB, 2 * MiB);
+        bool again = read_check(p, 20 * MiB, 3 * MiB);
+        CHECK(elsewhere && again, "the place that failed is read once the server sends and a seek asks again");
+        mp_http_parallel_destroy(p);
+
+        struct server *slow = start_server(1000000, 250, 0);
+        p = open_parallel(slow, 4, 1 * MiB);
+        ok = read_check(p, 0, 6 * MiB);
+        mp_http_parallel_get_stats(p, &st);
+        mp_http_parallel_destroy(p);
+        CHECK(ok && st.retries == 0, "a slow server that sends is not given up (%" PRId64 " retries)", st.retries);
+        read_timeout_ms = 0;
     }
 
     printf(failures ? "%d FAILED\n" : "http parallel: all passed\n", failures);

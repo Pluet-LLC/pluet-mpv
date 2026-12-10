@@ -1,0 +1,40 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:00:00 +0000
+Subject: [PATCH] player: a speed change cut in reads the sound again from the
+ cache
+
+0362's cut makes the sound again from where it plays, and had the stream
+read again as a track switch does: every stream's cache emptied and read from
+the file again (0375). It now uses reread_demux_stream(), from SPLICE_WARMUP
+before the sound that plays: with the place still in the demuxer's cache the
+sound's reader goes back and nothing else is touched.
+---
+ player/audio.c | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/player/audio.c b/player/audio.c
+index 5d94592..3786123 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -1286,17 +1286,16 @@ bool audio_splice_speed_change(struct MPContext *mpctx)
+     splice_drop_held(ao_c);
+     ao_c->splice_tried = MP_NOPTS_VALUE;
+ 
+-    // The stream starts again from the demuxer's refresh point, which can be
++    // The stream starts again up to a second before that in the demuxer's
++    // cache (0375), or else from the demuxer's refresh point, which can be
+     // seconds behind (the video's keyframe, the start of the cache): what
+     // plays before the sound now playing, less SPLICE_WARMUP for the speed
+     // filter to settle on, is dropped as it's decoded, not stretched and held.
+     double playing = playing_audio_pts(mpctx);
+     mp_filter_reset(track->dec->f);
+     mp_filter_reset(ao_c->filter->f);
+-    track->selected = false;
+-    reselect_demux_stream(mpctx, track, false);
+-    track->selected = true;
+-    reselect_demux_stream(mpctx, track, false);
++    reread_demux_stream(mpctx, track, playing == MP_NOPTS_VALUE ?
++                                      playing : playing - SPLICE_WARMUP);
+     if (playing != MP_NOPTS_VALUE)
+         mp_decoder_wrapper_set_audio_start(track->dec, playing - SPLICE_WARMUP);
+ 

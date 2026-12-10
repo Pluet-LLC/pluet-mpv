@@ -1,6 +1,6 @@
 # mpv-build
 
-[![mpv](https://img.shields.io/badge/mpv-v0.41.0-blue.svg)](https://github.com/mpv-player/mpv)
+[![mpv](https://img.shields.io/badge/mpv-v0.42.0-blue.svg)](https://github.com/mpv-player/mpv)
 [![ffmpeg](https://img.shields.io/badge/ffmpeg-n8.0.1-blue.svg)](https://github.com/FFmpeg/FFmpeg)
 [![license](https://img.shields.io/github/license/edde746/mpv-build)](https://github.com/edde746/mpv-build/blob/main/LICENSE)
 
@@ -235,19 +235,29 @@ stay for reference and run only by hand.
 | `test_avf_pip_frame_space_osd.sh` | frame-space OSD geometry for PiP | main |
 | `test_avf_shader_target.sh` | the size vo_avfoundation renders `--glsl-shaders` at, and the part of the frame that fills it, per display-layer gravity | main |
 | `test_avf_timebase_servo.sh` | the timebase servo and rate decisions | main |
-| `test_audio_passthrough_fallback.sh` | the player's AO failure handling and PCM fallback (patch 0040), and its per-codec back-off until the route changes (0303) | PR |
-| `test_audio_reload_held_frame.sh` | an AO reload with a held frame still opens the next AO (patch 0034) | PR, main |
+| `test_audio_passthrough_fallback.sh` | the player's AO failure handling and PCM fallback (patch 0040), and its per-codec back-off until the route changes (0303); a plain reload flushes the decoder and reads the stream again once (0376) | PR |
+| `test_audio_reload_held_frame.sh` | an AO reload with a held frame still opens the next AO (patch 0034); the reload reads the sound again from where the picture stands (0376) | PR, main |
 | `test_audiotrack_timing.sh` | AudioTrack clock, writes, passthrough, recreate retry, stream silence, pause, the passthrough resume and the core's resume clock (patch 0144), and a track whose core has no audio waiting instead of writing nothing (0150) | manual (android series, out of CI) |
 | `test_audiotrack_truehd.sh [media]` | raw TrueHD reassembly from IEC 61937 MAT bursts (needs host ffmpeg) | manual (android series, out of CI) |
 | `test_speed_refeed.sh` | a speed or pitch change with more than 0.25 s of sound queued makes that sound again at the new speed (0353's refeed), and not with passthrough, while paused or starting, with little queued, or for other options (patch 0361) | PR |
 | `test_audio_gap.sh` | holes in decoded sound and timestamp jumps (patch 0341), and the end of the stream at a hardware decoder's fallback (0338) | PR |
 | `test_ass_pixel_ids.sh` | the ids mp_ass_packer gives libass bitmaps: one id means one unchanged bitmap of a list that stayed held (patch 0234) | PR, main |
-| `test_av_log_routing.sh` | FFmpeg log lines reach the mpv instance that logged them (patch 0209), and one that no instance takes is turned away before the lock (0233) | PR, main |
+| `test_av_log_routing.sh` | FFmpeg log lines reach the mpv instance that logged them (patch 0209), and one that no instance takes is turned away before the lock (0233); a thread named for an instance (0384) | PR, main |
 | `test_demux_codec_profile.sh` | demuxer-published codec profile matches the decoder's (patch 0204) | PR, main |
-| `test_demux_mkv_defer_tags.sh` | Matroska Tags behind the clusters wait for the Cues on network streams and nowhere else; tags read after opening reach only the file's metadata (patch 0240) | PR, main |
+| `test_demux_mkv_defer_tags.sh` | Matroska Tags behind the clusters wait for the Cues on network streams and nowhere else; tags read after opening reach only the file's metadata (patch 0240); a late read that brought no Tags processes none (0381) | PR, main |
 | `test_demux_refresh.sh` | a refresh seek queues nothing twice and keeps the next subtitle (patch 0208) | PR, main |
 | `test_http_persistent.sh` | HTTP keeps its connection across seeks, byte for byte, against servers that keep alive, close, ignore Range, send chunked bodies, redirect, cut a reply short, stall or go silent, and changes nothing on the wire without the new options (FFmpeg patches 0080, 0081; builds a minimal host FFmpeg) | PR, main |
-| `test_http_parallel.sh` | Large http(s) files through several connections (mpv patch 0318), byte for byte through the stream layer's walk at 2, 4 and 8 connections, a reply cut short, a server's connection limit, a seek away, a cancelled stream whose connections wait (0374); prints the speedup over rate-limited loopback servers (builds a minimal host FFmpeg) | PR, main |
+| `test_http_parallel.sh` | Large http(s) files through several connections (mpv patch 0318), byte for byte through the stream layer's walk at 2, 4 and 8 connections, a reply cut short, a server's connection limit, a seek away, a cancelled stream whose connections wait (0374); prints the speedup over rate-limited loopback servers (builds a minimal host FFmpeg); the connections' own threads named for the log (0384), no data races on a connection under ThreadSanitizer (0385), one connection when several cannot be had (0386), a silent server with a read timeout (0390) | PR, main |
+| `test_audio_decoder_change.sh` | an audio option that needs another decoder or chain: asked for, done once per step together with an output reload, the stream read again from the cache or from the file (patches 0353, 0375, 0376) | PR, main |
+| `test_demux_stream_rewind.sh` | one stream's reader set back inside the demuxer's cache, the other streams untouched (patch 0375) | PR, main |
+| `test_ao_hold.sh` | `--ao-hold`: the output stays closed while the chain decodes, opens once when cleared; `ao-reload` while held (patches 0376, 0377) | PR, main |
+| `test_disc_image_type.sh` | a `disc://` image is a Blu-ray or DVD to the demuxers and the player (patch 0378) | PR, main |
+| `test_gpu_emulated16_antiring.sh` | anti-ringing and polar scalers over emulated 16-bit planes (patches 0203, 0379) | PR, main |
+| `test_audio_pts_follow.sh` | the audio pts correction never passes the distance (patches 0332, 0380) | PR, main |
+| `test_demux_hysteresis.sh` | `--demuxer-hysteresis-secs` and `-bytes` both end the demuxer thread's sleep (patches 0213, 0382) | PR, main |
+| `test_stream_failed.sh` | a network stream's failed seek is asked once more; a read or seek that failed for good marks the stream and gives the end of the data (patch 0383) | PR, main |
+| `test_player_stream_failed.sh` | the end of the data of a failed stream ends the file with an error (patch 0383) | PR, main |
+| `test_sd_lavc_picture_text.sh` | picture subtitles as text: the app's function called off the playloop and outside the subtitle lock, from the current options (patches 0321, 0387) | PR, main |
 | `test_hls_discontinuity.sh` | HLS pieces with clocks of their own are one timeline, played and sought, MPEG-TS and fragmented MP4 (FFmpeg 0312; builds a minimal host FFmpeg) | PR |
 | `test_hls_retry.sh` | HLS segments whose requests fail are asked for again, after a pause (FFmpeg 0310, mpv 0342; builds a minimal host FFmpeg) | PR |
 | `test_hls_init_section.sh` | HLS pieces (fMP4) behind another initialization section, played and sought (FFmpeg 0314; builds a minimal host FFmpeg) | PR |

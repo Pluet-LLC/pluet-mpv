@@ -1,5 +1,5 @@
 # Patches applied on every platform, before series.<platform>, to the one
-# v0.41.0 pin all four groups build. Keep cross-platform fixes here instead of
+# pinned mpv (versions.json) all four groups build. Keep cross-platform fixes here instead of
 # repeating their pool entries in each platform series.
 0201-aspect-sub-video-rect-aspect-option.patch
 # Dropped on mpv 0.42: 0026-ad-spdif-recreate-muxer-on-reset.patch, upstream in mpv 0.42 (ad_spdif: recreate spdif muxer on reset)
@@ -119,3 +119,36 @@
 # of playing out what was queued at the old one; 0353's refeed, no seek
 # (test_speed_refeed.sh).
 0361-player-a-speed-change-makes-the-queued-sound-again.patch
+# A decoder change, a speed splice or an output reload reads the sound again
+# from the demuxer's cache, without emptying every stream's
+# (test_demux_stream_rewind.sh, test_audio_decoder_change.sh).
+0375-demux-a-stream-read-again-from-the-cache.patch
+# Audio changes asked for within one step of the player (options that change
+# the filters, the output or the decoder, ao-reload) are done once, and a
+# reloaded output reads from where the picture stands instead of dropping
+# what was decoded (test_audio_decoder_change.sh,
+# test_audio_reload_held_frame.sh).
+0376-player-audio-changes-of-one-step-done-once.patch
+# --ao-hold: the audio chain decodes, the output is not opened until the
+# option is cleared; the picture waits for it as at any start
+# (test_ao_hold.sh).
+0377-player-ao-hold.patch
+# A disc:// image tells the demuxers and the player which disc it holds
+# (test_disc_image_type.sh).
+0378-stream-a-disc-image-is-a-blu-ray-or-dvd.patch
+# Anti-ringing clamps to the samples as shown, also where 16 bit textures are
+# emulated (test_gpu_emulated16_antiring.sh).
+0379-vo-gpu-emulated-unorm16-before-anti-ringing.patch
+# 0332's correction of the audio pts is never more than the distance
+# (test_audio_pts_follow.sh).
+0380-f-decoder-wrapper-clamp-the-audio-pts-correction.patch
+# Late Matroska tags are processed only when the late read brought some
+# (test_demux_mkv_defer_tags.sh).
+0381-demux-mkv-late-tags-only-when-read.patch
+# --demuxer-hysteresis-bytes wakes the demuxer thread 0213 leaves asleep
+# (test_demux_hysteresis.sh).
+0382-demux-hysteresis-bytes-ends-the-hold.patch
+# A network stream's seek that fails is asked once more; a read or seek that
+# failed for good ends the file as failed (end-file, reason error) instead of
+# as over, or never (test_stream_failed.sh, test_player_stream_failed.sh).
+0383-stream-player-a-network-stream-that-gave-up.patch

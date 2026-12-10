@@ -1,0 +1,90 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:00:00 +0000
+Subject: [PATCH] demux: with one limit, a stream with nothing queued reads
+ into the back buffer
+
+With --demuxer-max-total-bytes the forward cache fills to the limit less what
+the backward cache holds, and the backward cache may hold three quarters of
+it. A file that keeps a stream's packets far from the others' (sound or
+subtitles written in long runs) then had as little as a quarter of the limit
+to reach that stream's next packet. If that was not enough the queues counted
+as overflowing ("Too many packets in the demuxer packet queues") and the
+stream was told it had ended: the sound or the picture stopped while the
+cache was mostly data already played.
+
+While a stream has nothing queued and the forward cache is at its part, the
+reader goes on up to the whole limit (or --demuxer-max-bytes, if smaller) and
+the backward cache gives way to it. Ahead and behind together stay within the
+limit. Only past that is it an overflow, as before. Nothing changes with two
+limits.
+
+test_demux_cache_budget.sh.
+---
+ demux/demux.c | 33 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 4a55ded..60ca5e2 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -212,6 +212,7 @@ struct demux_internal {
+     double hyst_secs;           // stop reading till there's hyst_secs remaining
+     size_t hyst_bytes;          // stop reading till there's hyst_bytes remaining
+     bool hyst_active;
++    bool fw_starved;            // reading ahead into the backward cache's room
+     bool nav_active;            // disc navigation (DVD/BD menus) is active
+     bool nav_pump;              // one-shot request to force a single read
+     size_t max_bytes;
+@@ -2389,6 +2390,27 @@ static uint64_t demux_bw_budget(uint64_t max_fw, uint64_t max_bw,
+         avail += max_fw - (fw_held + 1);
+     return avail;
+ }
++// A stream that has nothing queued while the forward cache is full (the file
++// holds its packets far from the other streams') needs more read ahead before
++// it gets any. With one budget the forward cache then also takes the room
++// kept for what is behind, which gives way to it; without that the queues
++// counted as overflowing at total - max_bw, a quarter of the budget at worst,
++// and the stream was told it had ended.
++
++// How far the forward cache may fill for a stream with nothing queued.
++static uint64_t demux_fw_budget_starved(uint64_t max_fw, uint64_t total)
++{
++    return total && total < max_fw ? total : max_fw;
++}
++
++// How much the backward cache may hold while a stream has nothing queued,
++// with fw_held bytes ahead.
++static uint64_t demux_bw_budget_starved(uint64_t max_bw, uint64_t total,
++                                        uint64_t fw_held)
++{
++    uint64_t room = total > fw_held ? total - fw_held : 0;
++    return room < max_bw ? room : max_bw;
++}
+ // --- end demux cache budget
+ 
+ static bool lazy_stream_needs_wait(struct demux_stream *ds)
+@@ -2458,7 +2480,12 @@ static bool read_packet(struct demux_internal *in)
+     uint64_t fw_cap = demux_fw_budget(in->max_bytes, in->max_bytes_bw,
+                                       in->max_bytes_total,
+                                       in->total_bytes - total_fw_bytes);
+-    if (total_fw_bytes >= fw_cap) {
++    // One budget, and a stream with nothing queued: read on into what is kept
++    // behind (prune_old_packets() makes the room) before calling it an
++    // overflow.
++    in->fw_starved = in->max_bytes_total && read_more && total_fw_bytes >= fw_cap &&
++        total_fw_bytes < demux_fw_budget_starved(in->max_bytes, in->max_bytes_total);
++    if (total_fw_bytes >= fw_cap && !in->fw_starved) {
+         // if we hit the limit just by prefetching, simply stop prefetching
+         if (!read_more) {
+             in->hyst_active = in->hyst_secs > 0 || in->hyst_bytes > 0;
+@@ -2563,6 +2590,10 @@ static void prune_old_packets(struct demux_internal *in)
+         uint64_t max_avail =
+             demux_bw_budget(in->max_bytes, in->max_bytes_bw, in->max_bytes_total,
+                             in->d_user->opts->donate_fw, fw_bytes);
++        if (in->fw_starved) {
++            max_avail = demux_bw_budget_starved(in->max_bytes_bw,
++                                                in->max_bytes_total, fw_bytes);
++        }
+         if (in->total_bytes - fw_bytes <= max_avail)
+             break;
+ 

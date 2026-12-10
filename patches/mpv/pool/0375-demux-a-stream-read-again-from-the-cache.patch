@@ -1,0 +1,179 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:00:00 +0000
+Subject: [PATCH] demux: a stream read again from the cache, not from the file
+
+A new audio decoder while playing (the speed leaving 1x with passthrough or
+returning to it, --audio-spdif changed) and a speed change on a deep output
+have the sound that was queued and not heard read again. They did it as a
+track switch does, the stream switched off and on, and for that the demuxer
+makes a refresh seek: every stream's cache is emptied, the video's too, and
+all of it is read from the file again from a second before. Over a network
+that is the whole read-ahead downloaded twice, and with a small read-ahead
+the picture could run dry while it came back.
+
+demux_stream_rewind() puts the one stream's reader back at the packet up to
+a second before the place, in the packets the cache still holds; the other
+streams and what is read ahead stay, and nothing is read. It refuses, with
+nothing changed, when the cache does not reach back that far, is being
+rebuilt (a seek, a refresh), is off, or plays backwards.
+
+reread_demux_stream() (player) tries that first and switches the stream off
+and on as before where it is refused. A file that cannot be sought in is no
+longer switched off and on: the refresh seek was not possible there, and all
+it did was drop the sound still queued for the decoder.
+
+test_demux_stream_rewind.sh; test_audio_decoder_change.sh for the player's
+side.
+---
+ demux/demux.c     | 52 +++++++++++++++++++++++++++++++++++++++++++++++
+ demux/demux.h     |  2 ++
+ player/command.c  |  8 ++------
+ player/core.h     |  2 ++
+ player/loadfile.c | 26 ++++++++++++++++++++++++
+ 5 files changed, 84 insertions(+), 6 deletions(-)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 877510e..055b205 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -4435,6 +4435,58 @@ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
+     mp_mutex_unlock(&in->lock);
+ }
+ 
++// Have a selected stream's reader start again at ref_pts, with the packets
++// the cache still holds: the other streams and what was read ahead stay as
++// they are, and nothing is read from the file again. For a reader whose
++// decoder or output dropped what it was given (a new audio decoder, an output
++// opened again). Returns false, with nothing changed, when the cache does not
++// reach back to ref_pts or is being rebuilt; the caller then has the stream
++// read again (demuxer_select_track() off and on).
++bool demux_stream_rewind(struct demuxer *demuxer, struct sh_stream *stream,
++                         double ref_pts)
++{
++    struct demux_internal *in = demuxer->in;
++    struct demux_stream *ds = stream->ds;
++    bool done = false;
++    mp_mutex_lock(&in->lock);
++    ref_pts = MP_ADD_PTS(ref_pts, -in->ts_offset);
++    struct demux_queue *queue = ds->queue;
++    if (ds->selected && ref_pts != MP_NOPTS_VALUE && in->seekable_cache &&
++        !in->back_demuxing && !in->seeking && !ds->refreshing &&
++        queue->head && queue->seek_start != MP_NOPTS_VALUE &&
++        queue->seek_start <= ref_pts)
++    {
++        // (Up to a second earlier where the cache has it, for a decoder that
++        // was made anew or flushed to settle on, as a refresh seek gives it.)
++        double start = MPMAX(ref_pts - 1.0, queue->seek_start);
++        struct demux_packet *target = find_seek_target(queue, start, 0);
++        if (target) {
++            // What the reader was given last is the packet before the target
++            // now (a refresh seek goes on after it).
++            struct demux_packet *prev = NULL;
++            for (struct demux_packet *dp = queue->head; dp && dp != target;
++                 dp = dp->next)
++                prev = dp;
++            ds->last_ret_pos = prev ? prev->pos : -1;
++            ds->last_ret_dts = prev ? prev->dts : MP_NOPTS_VALUE;
++            ds->reader_head = target;
++            ds->skip_to_keyframe = false;
++            ds->base_ts = MP_PTS_OR_DEF(target->pts, target->dts);
++            ds->last_br_ts = MP_NOPTS_VALUE;
++            ds->last_br_bytes = 0;
++            ds->eof = false;
++            ds->need_wakeup = true;
++            MP_VERBOSE(in, "stream %d (%s) reads again from packet %f/%f\n",
++                       stream->index, stream_type_name(ds->type),
++                       target->pts, target->dts);
++            wakeup_ds(ds);
++            done = true;
++        }
++    }
++    mp_mutex_unlock(&in->lock);
++    return done;
++}
++
+ // This is for demuxer implementations only. demuxer_select_track() sets the
+ // logical state, while this function returns the actual state (in case the
+ // demuxer attempts to cache even unselected packets for track switching - this
+diff --git a/demux/demux.h b/demux/demux.h
+index 4283cd1..a1efe03 100644
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -359,6 +359,8 @@ void demux_block_reading(struct demuxer *demuxer, bool block);
+ 
+ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
+                           double ref_pts, bool selected);
++bool demux_stream_rewind(struct demuxer *demuxer, struct sh_stream *stream,
++                         double ref_pts);
+ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
+                            double ref_pts);
+ 
+diff --git a/player/command.c b/player/command.c
+index c18811d..7378f4d 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -8641,12 +8641,8 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+         struct track *track = mpctx->ao_chain->track;
+         clear_audio_output_buffers(mpctx);
+         uninit_audio_chain(mpctx);
+-        if (track && track->selected) {
+-            track->selected = false;
+-            reselect_demux_stream(mpctx, track, false);
+-            track->selected = true;
+-            reselect_demux_stream(mpctx, track, false);
+-        }
++        if (track)
++            reread_demux_stream(mpctx, track, MP_NOPTS_VALUE);
+         reinit_audio_chain(mpctx);
+     }
+ 
+diff --git a/player/core.h b/player/core.h
+index 46a76f3..46d5668 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -589,6 +589,8 @@ void mp_play_files(struct MPContext *mpctx);
+ void update_demuxer_properties(struct MPContext *mpctx);
+ bool track_is_visible(struct MPContext *mpctx, struct track *track);
+ void print_track_list(struct MPContext *mpctx, const char *msg);
++void reread_demux_stream(struct MPContext *mpctx, struct track *track,
++                         double pts);
+ void reselect_demux_stream(struct MPContext *mpctx, struct track *track,
+                            bool refresh_only);
+ void prepare_playlist(struct MPContext *mpctx, struct playlist *pl, bool overwrite_current);
+diff --git a/player/loadfile.c b/player/loadfile.c
+index 96d1c29..c649042 100644
+--- a/player/loadfile.c
++++ b/player/loadfile.c
+@@ -488,6 +488,32 @@ void reselect_demux_stream(struct MPContext *mpctx, struct track *track,
+         demuxer_select_track(track->demuxer, track->stream, pts, track->selected);
+ }
+ 
++// Have a selected track's packets read again from pts on (MP_NOPTS_VALUE:
++// from where playback is), for a decoder or an output that dropped what it
++// was given. The packets the demuxer still holds are used
++// (demux_stream_rewind()); only without them is the stream read again, as for
++// a track switched off and on, which empties every stream's cache.
++void reread_demux_stream(struct MPContext *mpctx, struct track *track,
++                         double pts)
++{
++    if (!track->stream || !track->selected)
++        return;
++    if (pts == MP_NOPTS_VALUE)
++        pts = get_current_time(mpctx);
++    if (pts != MP_NOPTS_VALUE)
++        pts += get_track_seek_offset(mpctx, track);
++    if (demux_stream_rewind(track->demuxer, track->stream, pts))
++        return;
++    // A file that cannot be sought in is not read again: switching the track
++    // off would only drop what is queued of it.
++    if (!track->demuxer->seekable || track->demuxer->partially_seekable)
++        return;
++    track->selected = false;
++    demuxer_select_track(track->demuxer, track->stream, pts, false);
++    track->selected = true;
++    demuxer_select_track(track->demuxer, track->stream, pts, true);
++}
++
+ static void enable_demux_thread(struct MPContext *mpctx, struct demuxer *demux)
+ {
+     if (mpctx->opts->demuxer_thread && !demux->fully_read) {

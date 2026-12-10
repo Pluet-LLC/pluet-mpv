@@ -1,0 +1,206 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:00:00 +0000
+Subject: [PATCH] player: --ao-hold keeps the audio output from opening
+
+For a client that knows an output cannot be opened well yet: while a display
+switches its mode the HDMI link renegotiates, and an output opened on it can
+come up without passthrough or with fewer channels. Clients opened it anyway
+and then, with the link settled, reloaded it and sought to the same place.
+
+While --ao-hold is set no output is opened. The file opens and its sound is
+decoded up to the first sound that needs an output; there the chain waits, and
+playback with it on the first picture, exactly as while an output opens (the
+audio stays in its syncing state, so the start is the normal one). Clearing
+the option opens the output once, with passthrough tried as at any start, and
+sound and picture start together. An output that is open and fits is kept;
+ao-reload with the option set closes it and leaves it closed.
+
+The ao-held property says whether sound is waiting for the option.
+
+test_ao_hold.sh.
+---
+ DOCS/man/input.rst   |  8 +++++++-
+ DOCS/man/options.rst | 21 +++++++++++++++++++++
+ options/options.c    |  1 +
+ options/options.h    |  1 +
+ player/audio.c       | 24 ++++++++++++++++++++++++
+ player/command.c     | 13 +++++++++++++
+ player/core.h        |  1 +
+ 7 files changed, 68 insertions(+), 1 deletion(-)
+
+diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
+index becb1be..413592f 100644
+--- a/DOCS/man/input.rst
++++ b/DOCS/man/input.rst
+@@ -1841,7 +1841,9 @@ Miscellaneous Commands
+     passthrough tried again if it had failed). The sound the old output and
+     the audio chain held and had not played is read again from where playback
+     is, so none of it is lost and the new output starts with the picture;
+-    this needs no seek, before the first play or while playing.
++    this needs no seek, before the first play or while playing. With
++    ``--ao-hold`` set, the output is closed and stays closed until the option
++    is cleared.
+ 
+     The reload is done once after the commands and option changes the player
+     took in together: with ``--audio-spdif``, ``--af``, ``--audio-channels``
+@@ -4068,6 +4070,10 @@ Property list
+ ``current-ao``
+     Current audio output driver (name as used with ``--ao``).
+ 
++``ao-held``
++    Whether sound is decoded and waiting for ``--ao-hold`` to be cleared
++    before its output is opened.
++
+ ``user-data`` (RW)
+     This is a recursive key/value map of arbitrary nodes shared between clients for
+     general use (i.e. scripts, IPC clients, host applications, etc).
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index 4cd6a77..8451c6f 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -2149,6 +2149,27 @@ Audio
+     ``current-ao`` and ``audio-device-list`` properties to make high-level
+     decisions about how to continue.
+ 
++``--ao-hold=<yes|no>``
++    While set, no audio output is opened (default: no). The file is opened
++    and its sound decoded as usual, up to the first sound that needs an
++    output; there it waits, and playback waits with it on the first picture,
++    exactly as it does while an output opens. Clearing the option opens the
++    output, and sound and picture start together.
++
++    This is for a client that knows the output cannot be opened well yet: a
++    display that is switching its mode has an HDMI link that is renegotiating,
++    and an output opened on it can come up without passthrough, or with fewer
++    channels. Set the option before the file is loaded (or before the mode
++    switch), clear it once the link has settled, and the output is opened
++    once, on the settled link, with passthrough tried as at any start. Nothing
++    is reloaded and nothing is sought.
++
++    An output that is already open stays open and is used if it fits the new
++    sound (``--gapless-audio``). To have it closed and held as well, send
++    ``ao-reload`` while the option is set. The ``ao-held`` property tells
++    whether sound is waiting for the option to be cleared. While it waits,
++    ``seeking`` is true and ``core-idle`` is true, as during any start.
++
+ ``--ao=<driver>``
+     Specify the audio output drivers to be used. See `AUDIO OUTPUT DRIVERS`_ for
+     details and descriptions of available drivers.
+diff --git a/options/options.c b/options/options.c
+index d733e1d..2b5988e 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -783,6 +783,7 @@ static const m_option_t mp_opts[] = {
+     {"audio-wait-open", OPT_FLOAT(audio_wait_open), M_RANGE(0, 60)},
+     {"force-window", OPT_CHOICE(force_vo,
+         {"no", 0}, {"yes", 1}, {"immediate", 2})},
++    {"ao-hold", OPT_BOOL(ao_hold)},
+ 
+     {"volume-max", OPT_FLOAT(softvol_max), M_RANGE(100, 1000)},
+     // values <0 for volume and mute are legacy and ignored
+diff --git a/options/options.h b/options/options.h
+index f0342ec..3ed11b9 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -214,6 +214,7 @@ typedef struct MPOpts {
+     bool audio_stream_silence;
+     float audio_wait_open;
+     int force_vo;
++    bool ao_hold;
+     float softvol_volume;
+     int rgain_mode;
+     float rgain_preamp;         // Set replaygain pre-amplification
+diff --git a/player/audio.c b/player/audio.c
+index 2268410..9e2db1d 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -298,8 +298,11 @@ static void ao_chain_uninit(struct ao_chain *ao_c)
+ void uninit_audio_chain(struct MPContext *mpctx)
+ {
+     if (mpctx->ao_chain) {
++        bool held = mpctx->ao_chain->ao_held;
+         ao_chain_uninit(mpctx->ao_chain);
+         mpctx->ao_chain = NULL;
++        if (held)
++            mp_notify_property(mpctx, "ao-held");
+ 
+         mpctx->audio_status = STATUS_EOF;
+ 
+@@ -419,6 +422,27 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+         return 0;
+     }
+ 
++    // --- ao hold
++    // --ao-hold: an output is not opened (an open one that fits was kept
++    // above). The chain waits with its first sound decoded, and playback with
++    // it, as while an output opens; fill_audio_out_buffers() comes back here
++    // once the option is cleared.
++    if (opts->ao_hold) {
++        if (!ao_c->ao_held) {
++            MP_VERBOSE(mpctx, "audio output held (--ao-hold)\n");
++            ao_c->ao_held = true;
++            mp_notify_property(mpctx, "ao-held");
++        }
++        talloc_free(out_fmt);
++        return 0;
++    }
++    if (ao_c->ao_held) {
++        MP_VERBOSE(mpctx, "audio output no longer held\n");
++        ao_c->ao_held = false;
++        mp_notify_property(mpctx, "ao-held");
++    }
++    // --- end ao hold
++
+     uninit_audio_out(mpctx);
+ 
+     int out_rate = mp_aframe_get_rate(out_fmt);
+diff --git a/player/command.c b/player/command.c
+index a8074fd..a1a0d01 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -1964,6 +1964,15 @@ static int mp_property_audio_devices(void *ctx, struct m_property *prop,
+                                 get_device_entry, list);
+ }
+ 
++// Whether the sound is decoded and its output kept from opening by --ao-hold.
++static int mp_property_ao_held(void *ctx, struct m_property *p, int action,
++                               void *arg)
++{
++    MPContext *mpctx = ctx;
++    return m_property_bool_ro(action, arg,
++                              mpctx->ao_chain && mpctx->ao_chain->ao_held);
++}
++
+ static int mp_property_ao(void *ctx, struct m_property *p, int action, void *arg)
+ {
+     MPContext *mpctx = ctx;
+@@ -4818,6 +4827,7 @@ static const struct m_property mp_properties_base[] = {
+ 
+     // Audio
+     {"mixer-active", mp_property_mixer_active},
++    {"ao-held", mp_property_ao_held},
+     {"volume", mp_property_volume},
+     {"volume-gain", mp_property_volume_gain},
+     {"ao-volume", mp_property_ao_volume},
+@@ -8642,6 +8652,9 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+         audio_request_update(mpctx, AUDIO_UPDATE_CHAIN);
+     }
+ 
++    if (opt_ptr == &opts->ao_hold)
++        mp_wakeup_core(mpctx);
++
+     if (flags & UPDATE_VD && mpctx->vo_chain) {
+         struct track *track = mpctx->current_track[0][STREAM_VIDEO];
+         uninit_video_chain(mpctx);
+diff --git a/player/core.h b/player/core.h
+index 4ccf92f..89eb3aa 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -195,6 +195,7 @@ struct ao_chain {
+     struct mp_output_chain *filter;
+ 
+     struct ao *ao;
++    bool ao_held; // an output is wanted, and --ao-hold keeps it from opening
+     struct mp_async_queue *ao_queue;
+     struct mp_filter *queue_filter;
+     struct mp_filter *ao_filter;

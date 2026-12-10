@@ -1,0 +1,182 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:17:23 -0700
+Subject: [PATCH] stream: a disc:// image is a Blu-ray or DVD to the demuxers
+ and the player
+
+disc://<address> (patch 0315) plays a disc image through mpv's streams,
+but its stream is stream_info_disc_image ("disc_image"), and the code
+that treats a disc tells one by the stream's info->name: "bd" and
+"bdmv/bluray" for a Blu-ray, "dvdnav" and "ifo_dvdnav" for a DVD. To
+demux_disc an image was neither, so a Blu-ray image lost the BD
+timestamp and PID handling and a DVD image the subtitle palette and the
+nav state; demux_lavf applied the rules for plain files to both; the
+player gave it no disc menu, did not drive the BD-J VM while idle, and
+did not pass a --bluray-angle change on.
+
+The image now carries the disc it holds (stream->disc_type, "bd" or
+"dvdnav", the names of the streams that open such a disc from a path),
+and every one of those checks goes by stream_kind_name(), which returns
+that name for an image and info->name otherwise: demux_disc's and
+demux_lavf's open, disc_nav_get_stream(), the BD-J idle pump and the
+menu overlay in discnav.c, and the angle option in command.c.
+
+test_disc_image_type.sh compiles stream_kind_name(),
+disc_nav_get_stream() and demux_disc's naming of the disc kind out of
+the tree and checks a bd://, dvd://, BDMV folder, disc:// image of each
+kind and a plain file; it also checks that no disc check in the tree
+reads info->name any more and that disc_image_open() names both kinds.
+---
+ demux/demux_disc.c         |  6 ++----
+ demux/demux_lavf.c         |  2 +-
+ player/command.c           |  4 ++--
+ player/discnav.c           | 12 ++++++------
+ stream/stream.c            |  7 +++++++
+ stream/stream.h            |  6 ++++++
+ stream/stream_disc_image.c |  4 ++++
+ 7 files changed, 28 insertions(+), 13 deletions(-)
+
+diff --git a/demux/demux_disc.c b/demux/demux_disc.c
+index fcd9de2..77838f2 100644
+--- a/demux/demux_disc.c
++++ b/demux/demux_disc.c
+@@ -1130,10 +1130,8 @@ static int d_open(demuxer_t *demuxer, enum demux_check check)
+         .depth = demuxer->depth + 1,
+     };
+ 
+-    struct stream *cur = demuxer->stream;
+-    const char *sname = "";
+-    if (cur->info)
+-        sname = cur->info->name;
++    // A disc image (disc://) is named as the disc it holds.
++    const char *sname = stream_kind_name(demuxer->stream);
+ 
+     p->is_cdda = strcmp(sname, "cdda") == 0;
+     p->is_dvd = strcmp(sname, "dvdnav") == 0 ||
+diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
+index a522b0b..46f5f9f 100644
+--- a/demux/demux_lavf.c
++++ b/demux/demux_lavf.c
+@@ -1784,7 +1784,7 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
+     }
+ 
+     if (priv->stream) {
+-        const char *sname = priv->stream->info->name;
++        const char *sname = stream_kind_name(priv->stream);
+         priv->is_dvd = strcmp(sname, "dvdnav") == 0 ||
+                        strcmp(sname, "ifo_dvdnav") == 0;
+         priv->is_dvd_bd = priv->is_dvd ||
+diff --git a/player/command.c b/player/command.c
+index a1a0d01..0b18834 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -8729,8 +8729,8 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+     if (opt_ptr == &opts->stream_bluray_opts->angle) {
+         struct demuxer *demuxer = mpctx->demuxer;
+         if (mpctx->playback_initialized && demuxer && demuxer->stream &&
+-                (!strcmp(demuxer->stream->info->name, "bd") ||
+-                 !strcmp(demuxer->stream->info->name, "bdmv/bluray"))) {
++                (!strcmp(stream_kind_name(demuxer->stream), "bd") ||
++                 !strcmp(stream_kind_name(demuxer->stream), "bdmv/bluray"))) {
+             int angle = opts->stream_bluray_opts->angle;
+             stream_control(demuxer->stream, STREAM_CTRL_SET_ANGLE, &angle);
+         }
+diff --git a/player/discnav.c b/player/discnav.c
+index 8c8ad52..a083bd6 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -118,9 +118,8 @@ struct stream *disc_nav_get_stream(struct MPContext *mpctx)
+     if (!mpctx->demuxer || !mpctx->demuxer->stream)
+         return NULL;
+     struct stream *s = mpctx->demuxer->stream;
+-    if (!s->info || !s->info->name)
+-        return NULL;
+-    const char *n = s->info->name;
++    // A disc image (disc://) is named as the disc it holds.
++    const char *n = stream_kind_name(s);
+     if (strcmp(n, "dvdnav") == 0 || strcmp(n, "ifo_dvdnav") == 0 ||
+         strcmp(n, "bd") == 0 || strcmp(n, "bdmv/bluray") == 0)
+     {
+@@ -515,8 +514,8 @@ void disc_nav_update(struct MPContext *mpctx)
+     // at 1s intervals even at pause, but that's not enough for fluid button
+     // navigation. So, we always drive the VM at least at 20Hz.
+     if (have && mpctx->demuxer) {
+-        bool bd_idle = (strcmp(s->info->name, "bd") == 0 ||
+-                        strcmp(s->info->name, "bdmv/bluray") == 0) &&
++        bool bd_idle = (strcmp(stream_kind_name(s), "bd") == 0 ||
++                        strcmp(stream_kind_name(s), "bdmv/bluray") == 0) &&
+                        (still || (mpctx->video_status == STATUS_EOF &&
+                                   mpctx->audio_status == STATUS_EOF));
+         if (bd_idle || (nav.menu_active && mpctx->paused)) {
+@@ -554,7 +553,8 @@ void disc_nav_update(struct MPContext *mpctx)
+     sync_current_edition(mpctx, s, &nav);
+     sync_disc_track_selection(mpctx, s, &nav);
+ 
+-    bool is_bd = strcmp(s->info->name, "bd") == 0 || strcmp(s->info->name, "bdmv/bluray") == 0;
++    bool is_bd = strcmp(stream_kind_name(s), "bd") == 0 ||
++                 strcmp(stream_kind_name(s), "bdmv/bluray") == 0;
+     bool visible = nav.menu_active &&
+                    (is_bd || (mp_rect_w(nav.hl.rect) > 0 && mp_rect_h(nav.hl.rect) > 0));
+ 
+diff --git a/stream/stream.c b/stream/stream.c
+index 20786c3..75ba916 100644
+--- a/stream/stream.c
++++ b/stream/stream.c
+@@ -811,6 +811,13 @@ int stream_control(stream_t *s, int cmd, void *arg)
+     return s->control ? s->control(s, cmd, arg) : STREAM_UNSUPPORTED;
+ }
+ 
++const char *stream_kind_name(stream_t *s)
++{
++    if (s->disc_type)
++        return s->disc_type;
++    return s->info && s->info->name ? s->info->name : "";
++}
++
+ // Return the current size of the stream, or a negative value if unknown.
+ int64_t stream_get_size(stream_t *s)
+ {
+diff --git a/stream/stream.h b/stream/stream.h
+index 4f3d1c1..ce2b3f3 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -319,6 +319,9 @@ typedef struct stream {
+     char *server_filename; // file name reported by the server, if any
+     char *demuxer; // request demuxer to be used
+     char *lavf_type; // name of expected demuxer type for lavf
++    // The disc a disc:// image holds, named as the stream that opens such a
++    // disc from a path ("bd", "dvdnav"), or NULL. See stream_kind_name().
++    const char *disc_type;
+     bool streaming : 1; // known to be a network stream if true
+     bool seekable : 1; // presence of general byte seeking support
+     bool fast_skip : 1; // consider stream fast enough to fw-seek by skipping
+@@ -412,6 +415,9 @@ struct bstr stream_read_file2(const char *filename, void *talloc_ctx,
+                               int flags, struct mpv_global *global, int max_size);
+ 
+ int stream_control(stream_t *s, int cmd, void *arg);
++// The name the code that treats discs goes by: the stream's (s->info->name),
++// or for a disc image (disc://) the name of the disc it holds. "" if none.
++const char *stream_kind_name(stream_t *s);
+ void free_stream(stream_t *s);
+ 
+ struct stream_open_args {
+diff --git a/stream/stream_disc_image.c b/stream/stream_disc_image.c
+index b084b0e..edd75e5 100644
+--- a/stream/stream_disc_image.c
++++ b/stream/stream_disc_image.c
+@@ -49,12 +49,16 @@ static int disc_image_open(stream_t *s)
+ #if HAVE_LIBBLURAY
+     if (mp_bluray_open_image(s, image) == STREAM_OK) {
+         MP_INFO(s, "Blu-ray disc image.\n");
++        // The demuxers and the player treat it as they treat bd://.
++        s->disc_type = "bd";
+         return STREAM_OK;
+     }
+ #endif
+ #if HAVE_DVDNAV
+     if (mp_dvdnav_open_image(s, image) == STREAM_OK) {
+         MP_INFO(s, "DVD disc image.\n");
++        // As they treat dvd://.
++        s->disc_type = "dvdnav";
+         return STREAM_OK;
+     }
+ #endif

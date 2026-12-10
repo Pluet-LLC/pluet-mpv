@@ -7,7 +7,9 @@
 # never saw the "HTTP error 404" FFmpeg logged for it). The same callback
 # turns a line no instance takes away before its lock (patch 0233): once the
 # levels are known, again after any level reload, and never a line that one
-# instance takes. Pass an already-patched mpv tree for offline use; otherwise
+# instance takes. A thread of the connections http_parallel.c reads a large
+# http file through names its stream's instance as it starts, so the lines
+# FFmpeg logs for them reach that player too. Pass an already-patched mpv tree for offline use; otherwise
 # fetch and patch the pinned source.
 set -euo pipefail
 
@@ -36,6 +38,10 @@ python3 "$E" symbol "$av_log" "$inc" --append --fn mp_msg_av_log_callback --retu
 python3 "$E" symbol "$av_log" "$inc" --append --fn init_libav --return void
 python3 "$E" symbol "$av_log" "$inc" --append --fn uninit_libav --return void
 python3 "$E" symbol "$av_log" "$inc" --append --fn mp_av_log_set_thread --return void
+# stream_lavf.c's start of a thread of several http connections
+# (http_parallel.c): it names the stream's instance.
+python3 "$E" symbol "$source_dir/stream/stream_lavf.c" "$workdir/parallel_thread.inc" \
+    --fn parallel_thread_start --return void
 
 cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -pthread -I"$workdir" \
     "$root/scripts/test_av_log_routing.c" -o "$workdir/test"

@@ -1,0 +1,176 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:13:47 -0700
+Subject: [PATCH] vo_gpu: reconstruct emulated unorm16 samples before
+ anti-ringing
+
+Patch 0203 backs 16-bit planes with rg8/rgba8 on GLES without norm16 and
+reconstructs the value after sampling, which is exact for anything linear.
+The separated scalers' anti-ringing is not: it clamps the sum to the min
+and max of the middle samples. On the raw byte pairs that bounds the low
+and the high byte apart. Two middle samples of 511 and 512 have low bytes
+255 and 0 and high bytes 1 and 2; with dark neighbours a lanczos-like
+kernel rings to 613.8, both bytes stay inside their own ranges, and the
+overshoot goes through instead of being clamped to 512. The same per-byte
+bounds also cut real values next to a high-byte step.
+
+pass_sample_separated_gen() now takes whether the plane is emulated and
+reconstructs it itself: each sample before the min/max and the sum when
+anti-ringing is on, the sum once (exact and cheaper) when it is off. The
+unpack expression moves to video_shaders.h for that.
+
+The polar scalers had a sibling fault: the gather path and the compute
+shader's shared memory copy read one texture channel per component, so an
+emulated plane lost its high bytes (and, for two-component chroma, its
+second component). They are now told two channels per component.
+
+Test: scripts/test_gpu_emulated16_antiring.sh (new) generates the first
+pass shader with the real generator and runs it on real and emulated
+samples.
+---
+ video/out/gpu/video.c         | 27 ++++++++++++---------------
+ video/out/gpu/video_shaders.c | 12 +++++++++++-
+ video/out/gpu/video_shaders.h | 10 +++++++++-
+ 3 files changed, 32 insertions(+), 17 deletions(-)
+
+diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
+index d95d96e..a3fa176 100644
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -1425,13 +1425,6 @@ static bool image_is_emulated16(struct image img)
+     return img.tex && img.tex->params.format->emulated_unorm16;
+ }
+ 
+-// GLSL expression turning a raw (lo0, hi0, lo1, hi1) sample of an emulated
+-// 16-bit unorm texture into (v0, v1, 0, 1), normalized like a real unorm16.
+-// Linear, so it is valid on the result of any linear filter/scaler as well.
+-#define EMULATED16_UNPACK(t) \
+-    "vec4(dot((" t ").rg, vec2(255.0/65535.0, 65280.0/65535.0)), " \
+-         "dot((" t ").ba, vec2(255.0/65535.0, 65280.0/65535.0)), 0.0, 1.0)"
+-
+ // Copy a texture to the vec4 color, while increasing offset. Also applies
+ // the texture multiplier to the sampled color
+ static void copy_image(struct gl_video *p, unsigned int *offset, struct image img)
+@@ -1962,9 +1955,8 @@ static void pass_sample_separated(struct gl_video *p, struct image src,
+     src.transform = t_y;
+     sampler_prelude(p->sc, pass_bind(p, src));
+     GLSLF("// first pass\n");
+-    pass_sample_separated_gen(p->sc, scaler, 0, 1);
+-    if (image_is_emulated16(src))
+-        GLSLF("color = " EMULATED16_UNPACK("color") ";\n");
++    // Reconstructs emulated 16-bit samples itself (before anti-ringing).
++    pass_sample_separated_gen(p->sc, scaler, 0, 1, image_is_emulated16(src));
+     GLSLF("color *= %f;\n", src.multiplier);
+     finish_pass_tex(p, &scaler->sep_fbo, src.w, h);
+ 
+@@ -1975,7 +1967,7 @@ static void pass_sample_separated(struct gl_video *p, struct image src,
+                   m_opt_choice_str(scaler->conf.kernel.functions,
+                                    scaler->conf.kernel.function));
+     sampler_prelude(p->sc, pass_bind(p, src));
+-    pass_sample_separated_gen(p->sc, scaler, 1, 0);
++    pass_sample_separated_gen(p->sc, scaler, 1, 0, false);
+ }
+ 
+ // Picks either the compute shader version or the regular sampler version
+@@ -1983,6 +1975,11 @@ static void pass_sample_separated(struct gl_video *p, struct image src,
+ static void pass_dispatch_sample_polar(struct gl_video *p, struct scaler *scaler,
+                                        struct image img, int w, int h)
+ {
++    // Gathering and the shared memory copy take one channel per component:
++    // an emulated 16-bit plane has two (its byte pair), reconstructed after.
++    int components = image_is_emulated16(img) ? img.components * 2
++                                              : img.components;
++
+     uint64_t reqs = RA_CAP_COMPUTE;
+     if ((p->ra->caps & reqs) != reqs)
+         goto fallback;
+@@ -2006,18 +2003,18 @@ static void pass_dispatch_sample_polar(struct gl_video *p, struct scaler *scaler
+     int iw = (int)ceil(bw / ratiox) + padding + 1,
+         ih = (int)ceil(bh / ratioy) + padding + 1;
+ 
+-    int shmem_req = iw * ih * img.components * sizeof(float);
++    int shmem_req = iw * ih * components * sizeof(float);
+     if (shmem_req > p->ra->max_shmem)
+         goto fallback;
+ 
+     pass_is_compute(p, bw, bh, false);
+-    pass_compute_polar(p->sc, scaler, img.components, bw, bh, iw, ih);
++    pass_compute_polar(p->sc, scaler, components, bw, bh, iw, ih);
+     return;
+ 
+ fallback:
+     // Fall back to regular polar shader when compute shaders are unsupported
+     // or the kernel is too big for shmem
+-    pass_sample_polar(p->sc, scaler, img.components,
++    pass_sample_polar(p->sc, scaler, components,
+                       p->ra->caps & RA_CAP_GATHER);
+ }
+ 
+@@ -3556,7 +3553,7 @@ static void gl_video_interpolate_frame(struct gl_video *p, struct vo_frame *t,
+         } else {
+             gl_sc_uniform_dynamic(p->sc);
+             gl_sc_uniform_f(p->sc, "fcoord", mix);
+-            pass_sample_separated_gen(p->sc, tscale, 0, 0);
++            pass_sample_separated_gen(p->sc, tscale, 0, 0, false);
+         }
+ 
+         // Load all the required frames
+diff --git a/video/out/gpu/video_shaders.c b/video/out/gpu/video_shaders.c
+index b96bb97..25a0066 100644
+--- a/video/out/gpu/video_shaders.c
++++ b/video/out/gpu/video_shaders.c
+@@ -59,8 +59,14 @@ static void pass_sample_separated_get_weights(struct gl_shader_cache *sc,
+ // Handle a single pass (either vertical or horizontal). The direction is given
+ // by the vector (d_x, d_y). If the vector is 0, then planar interpolation is
+ // used instead (samples from texture0 through textureN)
++// emulated16: the texture is an emulated 16-bit unorm (EMULATED16_UNPACK);
++// color comes out reconstructed. Anti-ringing clamps to the min/max of the
++// samples, which is not linear: on raw byte pairs it bounds the low and high
++// bytes apart, which lets ringing through (and cuts real values), so with
++// anti-ringing each sample is reconstructed first. Without it the sum is
++// reconstructed once, which is exact and cheaper.
+ void pass_sample_separated_gen(struct gl_shader_cache *sc, struct scaler *scaler,
+-                               int d_x, int d_y)
++                               int d_x, int d_y, bool emulated16)
+ {
+     int N = scaler->kernel->size;
+     bool use_ar = scaler->conf.antiring > 0;
+@@ -86,12 +92,16 @@ void pass_sample_separated_gen(struct gl_shader_cache *sc, struct scaler *scaler
+         } else {
+             GLSLF("c = texture(tex, base + pt * vec2(%d.0));\n", n);
+         }
++        if (emulated16 && use_ar)
++            GLSLF("c = " EMULATED16_UNPACK("c") ";\n");
+         GLSLF("color += vec4(weights[%d]) * c;\n", n);
+         if (use_ar && (n == N/2-1 || n == N/2)) {
+             GLSL(lo = min(lo, c);)
+             GLSL(hi = max(hi, c);)
+         }
+     }
++    if (emulated16 && !use_ar)
++        GLSLF("color = " EMULATED16_UNPACK("color") ";\n");
+     if (use_ar)
+         GLSLF("color = mix(color, clamp(color, lo, hi), %f);\n",
+               scaler->conf.antiring);
+diff --git a/video/out/gpu/video_shaders.h b/video/out/gpu/video_shaders.h
+index caa50d2..16321a9 100644
+--- a/video/out/gpu/video_shaders.h
++++ b/video/out/gpu/video_shaders.h
+@@ -33,9 +33,17 @@ struct deband_opts {
+ extern const struct deband_opts deband_opts_def;
+ extern const struct m_sub_options deband_conf;
+ 
++// GLSL expression turning a raw (lo0, hi0, lo1, hi1) sample of an emulated
++// 16-bit unorm texture (ra_format.emulated_unorm16) into (v0, v1, 0, 1),
++// normalized like a real unorm16. Linear, so it is valid on the result of any
++// linear filter/scaler as well; not on a min/max of raw samples.
++#define EMULATED16_UNPACK(t) \
++    "vec4(dot((" t ").rg, vec2(255.0/65535.0, 65280.0/65535.0)), " \
++         "dot((" t ").ba, vec2(255.0/65535.0, 65280.0/65535.0)), 0.0, 1.0)"
++
+ void sampler_prelude(struct gl_shader_cache *sc, int tex_num);
+ void pass_sample_separated_gen(struct gl_shader_cache *sc, struct scaler *scaler,
+-                               int d_x, int d_y);
++                               int d_x, int d_y, bool emulated16);
+ void pass_sample_polar(struct gl_shader_cache *sc, struct scaler *scaler,
+                        int components, bool sup_gather);
+ void pass_compute_polar(struct gl_shader_cache *sc, struct scaler *scaler,

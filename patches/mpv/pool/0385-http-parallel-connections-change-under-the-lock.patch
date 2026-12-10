@@ -1,0 +1,88 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:20:42 -0700
+Subject: [PATCH] http_parallel: open and close a connection under the lock
+
+Each worker of http_parallel.c (patch 0318) opened, moved and closed its
+connection without the lock: connect_at() stored the new AVIOContext
+and its position, and close_connection() cleared both (and the adopted
+and open-ended flags) with no lock held. The other workers read those
+fields under the lock to pick a chunk (pick(): which connection is open,
+where it stands, whether its reply is open-ended, and the counting of
+working connections after a refusal), and a seek reads where a fetch's
+connection stands (mp_http_parallel_seek()). Those reads raced with the
+writes: a worker could see a connection as open while it was being freed,
+or a position half updated, and decide on it.
+
+The connection is still opened, moved and closed outside the lock, which
+the network can hold up, by its own thread, the only one that uses it.
+What the others read of it now changes under the lock: an opened
+connection and its position are stored under it, a moved one's position
+too, and a closed one is taken out under it before it is closed.
+
+test_http_parallel.sh now also builds its harness with ThreadSanitizer
+and runs a walk of seeks over connections that open, are cut, are
+refused by a server that takes two and are closed ("races" mode). It
+reported these races before; it reports none now. The interrupt flags
+FFmpeg's I/O polls through its callbacks are left out of that check.
+---
+ stream/http_parallel.c | 24 ++++++++++++++++++------
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/stream/http_parallel.c b/stream/http_parallel.c
+index 7f16955..054150a 100644
+--- a/stream/http_parallel.c
++++ b/stream/http_parallel.c
+@@ -349,13 +349,20 @@ static struct chunk *pick(struct worker *w)
+     return c;
+ }
+ 
++// Called without the lock. Other threads read whether a connection is open
++// and where it stands (pick(), mp_http_parallel_seek()) with the lock held,
++// so its state changes under the lock; only its own thread uses the avio.
+ static void close_connection(struct worker *w)
+ {
+-    if (w->avio)
+-        avio_closep(&w->avio);
++    pthread_mutex_lock(&w->p->lock);
++    AVIOContext *avio = w->avio;
++    w->avio = NULL;
+     w->pos = -1;
+     w->adopted = false;
+     w->open_ended = false;
++    pthread_mutex_unlock(&w->p->lock);
++    if (avio)
++        avio_closep(&avio);
+ }
+ 
+ // A connection whose next bytes are `start`, asking for no more than `end`
+@@ -374,7 +381,9 @@ static int connect_at(struct worker *w, int64_t start, int64_t end)
+         p->stats.requests++;
+         pthread_mutex_unlock(&p->lock);
+         if (avio_seek(w->avio, start, SEEK_SET) == start) {
++            pthread_mutex_lock(&p->lock);
+             w->pos = start;
++            pthread_mutex_unlock(&p->lock);
+             return 0;
+         }
+         close_connection(w);
+@@ -393,13 +402,16 @@ static int connect_at(struct worker *w, int64_t start, int64_t end)
+     p->stats.requests++;
+     p->stats.opens++;
+     pthread_mutex_unlock(&p->lock);
+-    int err = avio_open2(&w->avio, p->url, AVIO_FLAG_READ, &cb, &options);
++    // Opened outside the lock, and shown to the others under it.
++    AVIOContext *avio = NULL;
++    int err = avio_open2(&avio, p->url, AVIO_FLAG_READ, &cb, &options);
+     av_dict_free(&options);
+-    if (err < 0) {
+-        w->avio = NULL;
++    if (err < 0)
+         return err;
+-    }
++    pthread_mutex_lock(&p->lock);
++    w->avio = avio;
+     w->pos = start;
++    pthread_mutex_unlock(&p->lock);
+     return 0;
+ }
+ 

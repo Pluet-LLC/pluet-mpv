@@ -1,0 +1,218 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:10:30 -0700
+Subject: [PATCH] sd_lavc: read picture subtitles as text off the playloop,
+ from the options
+
+Patch 0321 handed each decoded subtitle picture to the app's function from
+decode(). decode() runs on the playloop with dec_sub's lock held, so every
+picture was hashed whole there, and the app's function ran under that lock:
+anything it did that needed the player (or a slow function) stalled the
+playloop and every thread waiting on the lock. The function and its context
+were also copied out of the options once, when the track started. The
+options are UPDATE_SUB_HARD, which does not recreate the decoder, so after
+the app cleared or replaced them (and freed its context) the old function
+was still called with the freed context.
+
+decode() now only queues the picture. get_bitmaps, which dec_sub runs with
+its lock released on the thread that draws, first hands every picture not
+yet handed over to the app (read_pictures), oldest first so a repeated
+Blu-ray acquisition point still finds the text of the one before. The
+function and context are read from the options at each call; options only
+change while no render runs, so once the app changes them the old pair is
+never called again. A function given after the track started now gets the
+text renderer it needs. The options documentation says on which thread the
+function runs.
+
+Test: scripts/test_sd_lavc_picture_text.sh (new).
+---
+ DOCS/man/options.rst |  5 +++-
+ sub/sd_lavc.c        | 67 +++++++++++++++++++++++++++++++++-----------
+ 2 files changed, 55 insertions(+), 17 deletions(-)
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index 700b720..01a7a0d 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -3108,7 +3108,10 @@ Subtitles
+     subtitle, with every option a text subtitle file takes. A picture without
+     text is drawn as the picture, and one drawn as a picture stays one until
+     it ends. The function's signature is ``sub_picture_text_fn`` in
+-    ``sub/sd_lavc.c``. Default: 0 (pictures stay pictures).
++    ``sub/sd_lavc.c``. It is called on the thread that draws subtitles, with
++    no player lock held, and must not wait for the player. Once either option
++    is changed, the old function and context are not called again. Default: 0
++    (pictures stay pictures).
+ 
+ ``--sub-fps=<rate>``
+     Specify the framerate of the subtitle file (default: video fps). Affects
+diff --git a/sub/sd_lavc.c b/sub/sd_lavc.c
+index 7d97771..3317c09 100644
+--- a/sub/sd_lavc.c
++++ b/sub/sd_lavc.c
+@@ -58,7 +58,9 @@
+ // looks like a text subtitle: font, size, colours, position (the top of the
+ // screen for a picture in the canvas's top half). A picture without text is
+ // drawn as the picture, and one drawn as a picture once stays one until it
+-// ends: a line never changes its look while it is on screen.
++// ends: a line never changes its look while it is on screen. The function is
++// called from get_bitmaps (read_pictures), on the thread that draws, with
++// dec_sub's lock released; it must not wait for the player.
+ typedef int (*sub_picture_text_fn)(void *ctx, double pts, uint64_t hash,
+                                    const char *lang, const char *codec,
+                                    int canvas_w, int canvas_h,
+@@ -86,6 +88,7 @@ struct sub {
+     bool picture_shown;  // drawn as a picture: stays one
+     bool fed;            // its text is in text_sd's track
+     double fed_end;      // with this end
++    bool read;           // hashed and handed to the app's function
+ };
+ 
+ struct seekpoint {
+@@ -115,15 +118,21 @@ struct sd_lavc_priv {
+     struct mp_dvdnav_highlight hl;  // focused button rect + palette
+     uint32_t hli_change_id;
+ 
+-    // Picture text (see above): how many decoded subtitles are kept, the
+-    // app's function, and the renderer of recognised text.
++    // Picture text (see above): how many decoded subtitles are kept, and the
++    // renderer of recognised text. The app's function is read from the
++    // options each time it is called, never kept: once the app clears or
++    // replaces it, the old one is not called again.
+     int queue_len;
+-    sub_picture_text_fn text_fn;
+-    void *text_ctx;
+     struct sd *text_sd;
+     bool showing_text;   // the last get_bitmaps drew text
+ };
+ 
++// The codecs whose pictures the app may read as text.
++static bool picture_codec(enum AVCodecID cid)
++{
++    return cid == AV_CODEC_ID_HDMV_PGS_SUBTITLE || cid == AV_CODEC_ID_DVD_SUBTITLE;
++}
++
+ // The renderer of recognised text: an sd_ass decoding SubRip lines, so it
+ // takes every option a text subtitle file takes.
+ static void init_text(struct sd *sd)
+@@ -152,8 +161,6 @@ static void init_text(struct sd *sd)
+         return;
+     }
+     priv->text_sd = t;
+-    priv->text_fn = (sub_picture_text_fn)(intptr_t)sd->opts->sub_picture_text_cb;
+-    priv->text_ctx = (void *)(intptr_t)sd->opts->sub_picture_text_ctx;
+     priv->queue_len = QUEUE_TEXT;
+     MP_VERBOSE(sd, "Pictures shown as text where recognised.\n");
+ }
+@@ -224,8 +231,7 @@ static int init(struct sd *sd)
+     priv->current_pts = MP_NOPTS_VALUE;
+     priv->packer = talloc_zero(priv, struct bitmap_packer);
+     priv->queue_len = QUEUE_PLAIN;
+-    if (sd->opts->sub_picture_text_cb &&
+-        (cid == AV_CODEC_ID_HDMV_PGS_SUBTITLE || cid == AV_CODEC_ID_DVD_SUBTITLE))
++    if (sd->opts->sub_picture_text_cb && picture_codec(cid))
+         init_text(sd);
+     return 0;
+ 
+@@ -252,6 +258,7 @@ static void clear_sub(struct sub *sub)
+     sub->picture_shown = false;
+     sub->fed = false;
+     sub->fed_end = MP_NOPTS_VALUE;
++    sub->read = false;
+ }
+ 
+ static void alloc_sub(struct sd_lavc_priv *priv)
+@@ -508,10 +515,12 @@ static uint64_t hash_pixels(const uint32_t *px, int w, int h)
+     return hash;
+ }
+ 
+-// A picture was decoded: its hash, and its text if the app has it (or will).
+-static void picture_ready(struct sd *sd, struct sub *cur)
++// A decoded picture: its hash, and its text if the app has it (or will).
++// prev is the picture decoded just before it, or NULL.
++static void picture_ready(struct sd *sd, struct sub *cur, struct sub *prev)
+ {
+     struct sd_lavc_priv *priv = sd->priv;
++    cur->read = true;
+     if (!priv->text_sd || !cur->count || priv->menu_active)
+         return;
+ 
+@@ -553,19 +562,23 @@ static void picture_ready(struct sd *sd, struct sub *cur)
+     // The display set before showed the same picture and ran up to this one
+     // (a Blu-ray acquisition point repeats it): the same line goes on, as it
+     // was drawn.
+-    struct sub *prev = &priv->subs[1];
+-    if (prev->valid && prev->count && prev->hash == cur->hash &&
++    if (prev && prev->valid && prev->count && prev->hash == cur->hash &&
+         prev->endpts == cur->pts)
+     {
+         cur->picture_shown = prev->picture_shown;
+         text_set(priv, cur, prev->text);
+     }
+ 
+-    if (!cur->text && !cur->picture_shown && priv->text_fn) {
++    // From the options as they are now (they only change while no render
++    // runs, see dec_sub.c), never a copy kept from an earlier call.
++    sub_picture_text_fn text_fn =
++        (sub_picture_text_fn)(intptr_t)sd->opts->sub_picture_text_cb;
++    void *text_ctx = (void *)(intptr_t)sd->opts->sub_picture_text_ctx;
++    if (!cur->text && !cur->picture_shown && text_fn) {
+         char text[4096] = {0};
+         const char *codec = priv->avctx->codec_id == AV_CODEC_ID_DVD_SUBTITLE ?
+                             "dvd_subtitle" : "hdmv_pgs_subtitle";
+-        if (priv->text_fn(priv->text_ctx, cur->pts, cur->hash,
++        if (text_fn(text_ctx, cur->pts, cur->hash,
+                           sd->lang ? sd->lang : "", codec, canvas_w, canvas_h,
+                           x0, y0, w, h, w * 4, (const uint8_t *)img,
+                           text, sizeof(text) - 1) == 1)
+@@ -576,6 +589,23 @@ static void picture_ready(struct sd *sd, struct sub *cur)
+     talloc_free(img);
+ }
+ 
++// Every decoded picture not yet handed to the app, oldest first (so a repeat
++// finds the text of the one before). Called from get_bitmaps, which dec_sub
++// runs with its lock released and off the playloop: hashing a whole picture
++// and the app's function cost neither the playloop nor anyone waiting on the
++// lock. decode() only queues; it runs on the playloop, under the lock.
++static void read_pictures(struct sd *sd)
++{
++    struct sd_lavc_priv *priv = sd->priv;
++    if (!priv->text_sd)
++        return;
++    for (int n = MAX_QUEUE - 1; n >= 0; n--) {
++        struct sub *sub = &priv->subs[n];
++        if (sub->valid && !sub->read)
++            picture_ready(sd, sub, n + 1 < MAX_QUEUE ? &priv->subs[n + 1] : NULL);
++    }
++}
++
+ // Draws a recognised line, putting it in text_sd's track first if it is not
+ // there (with its end as known now; text_forget when that changes).
+ static struct sub_bitmaps *text_draw(struct sd *sd, struct sub *cur,
+@@ -688,7 +718,6 @@ static void decode(struct sd *sd, struct demux_packet *packet)
+     current->avsub = sub;
+ 
+     read_sub_bitmaps(sd, current);
+-    picture_ready(sd, current);
+ 
+     if (pts != MP_NOPTS_VALUE) {
+         for (int n = 0; n < priv->num_seekpoints; n++) {
+@@ -734,6 +763,8 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res d,
+ 
+     priv->current_pts = pts;
+ 
++    read_pictures(sd);
++
+     struct sub *current = get_current(priv, pts);
+ 
+     if (!current)
+@@ -1019,6 +1050,10 @@ static double step_sub(struct sd *sd, double now, int movement)
+ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
+ {
+     struct sd_lavc_priv *priv = sd->priv;
++    // A function given after the track started: the text renderer it needs.
++    if (cmd == SD_CTRL_UPDATE_OPTS && !priv->text_sd &&
++        sd->opts->sub_picture_text_cb && picture_codec(priv->avctx->codec_id))
++        init_text(sd);
+     // The text renderer follows the video and the options as a text track.
+     if (priv->text_sd) {
+         struct sd *t = priv->text_sd;

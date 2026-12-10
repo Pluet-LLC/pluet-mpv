@@ -25,7 +25,8 @@
 struct mp_log;
 struct mp_async_queue;
 struct mp_pin { int disconnects; };
-struct mp_decoder_wrapper { bool spdif; int reinits; bool fail_reinit; };
+struct mp_filter { int resets, wakeups; };
+struct mp_decoder_wrapper { bool spdif; int reinits; bool fail_reinit; struct mp_filter *f; };
 struct mp_codec_params { const char *codec; };
 struct sh_stream { struct mp_codec_params *codec; };
 struct ao_chain;
@@ -37,7 +38,6 @@ struct track {
     bool dec_failed;
 };
 struct MPOpts { bool audio_spdif_backoff; double audio_spdif_backoff_expiry; };
-struct mp_filter { int resets, wakeups; };
 struct mp_output_chain { int resets; };
 struct ao { int events; int resets; bool closed; int format; };
 struct mp_chmap { int num; };
@@ -156,6 +156,16 @@ static void error_on_track(struct MPContext *mpctx, struct track *t)
     mpctx->ao_chain = NULL;
 }
 
+// Since patch 0376 a reload has the decoder given the stream again from where
+// playback is, with no seek (test_ao_hold.sh has the place it is read from).
+static int rereads;
+static double audio_reread_pts(struct MPContext *mpctx) { (void)mpctx; return -1; }
+static void reread_demux_stream(struct MPContext *mpctx, struct track *t, double pts)
+{
+    (void)mpctx; (void)t; (void)pts;
+    rereads++;
+}
+
 static int refresh_seeks;
 static enum seek_precision refresh_precision;
 static void issue_refresh_seek(struct MPContext *mpctx, enum seek_precision min_prec)
@@ -186,6 +196,7 @@ struct rig {
     struct track track;
     struct mp_decoder_wrapper dec;
     struct mp_filter ao_filter;
+    struct mp_filter dec_filter;
     struct mp_output_chain chain;
 };
 
@@ -193,11 +204,12 @@ struct rig {
 static void rig_init(struct rig *r)
 {
     memset(r, 0, sizeof(*r));
-    track_errors = refresh_seeks = 0;
+    track_errors = refresh_seeks = rereads = 0;
     errored_track = NULL;
     refresh_precision = MPSEEK_DEFAULT;
     r->dec.spdif = true;
     r->track.dec = &r->dec;
+    r->dec.f = &r->dec_filter;
     // The 0040 cases run without the back-off (--audio-spdif-backoff=no).
     r->mpctx.opts = &r->opts;
     r->codec.codec = "eac3";
@@ -273,6 +285,11 @@ int main(void)
     CHECK(r.ao.closed && still_passthrough(&r) && r.dec.reinits == 0 && refresh_seeks == 0,
           "plain reload: the passthrough track was touched (spdif %d, reinits %d, seeks %d)",
           r.dec.spdif, r.dec.reinits, refresh_seeks);
+    // (0376: what the closed output held is read again for the same decoder,
+    // which is flushed for it; no seek.)
+    CHECK(rereads == 1 && r.dec_filter.resets == 1,
+          "plain reload: the sound the output held is not read again (%d rereads, %d flushes)",
+          rereads, r.dec_filter.resets);
 
     // No event: the output stays, as on every playloop iteration.
     rig_init(&r);

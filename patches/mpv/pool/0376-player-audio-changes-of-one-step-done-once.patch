@@ -1,0 +1,266 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:00:00 +0000
+Subject: [PATCH] player: audio changes of one step done once; a reload loses
+ no sound
+
+Two things about the audio chain and its output being made again.
+
+Option changes and ao-reload did their work one by one as they came: an
+output reload closed the output, another --audio-spdif made a new decoder and
+chain and had the stream read again, a new filter list could add an exact
+seek, each for itself, also when a client sent them together. They now only
+ask (audio_request_update()), and what was asked for in one step of the core
+(the commands and option changes it took in together) is done once after them
+(audio_run_updates()): one new chain on one new output, and no refresh seek
+for the filters when the sound is read again anyway.
+
+ao-reload, and every other reload of the output (an audio option, a device
+that changed), dropped the sound the output and the chain held and had not
+played, and the decoder went on after it. The new output then started that
+far behind the picture and stayed silent until the picture got there; before
+the first play the first seconds (up to two of a bitstream) were never heard,
+and clients sent an exact seek after ao-reload to get them back. The decoder
+is now flushed and given the stream again from where playback is (the picture
+that is shown, when nothing has played yet), from the demuxer's cache where it
+reaches (0375). The picture is not touched and nothing is sought.
+
+test_audio_decoder_change.sh (the updates of one step), test_ao_hold.sh (the
+reload and where it reads from), test_audio_passthrough_fallback.sh and
+test_audio_reload_held_frame.sh with the new calls.
+---
+ DOCS/man/input.rst | 13 +++++++-
+ player/audio.c     | 75 +++++++++++++++++++++++++++++++++++++++++++++-
+ player/command.c   | 14 ++++-----
+ player/core.h      |  8 +++++
+ player/playloop.c  |  2 ++
+ 5 files changed, 101 insertions(+), 11 deletions(-)
+
+diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
+index e357f92..becb1be 100644
+--- a/DOCS/man/input.rst
++++ b/DOCS/man/input.rst
+@@ -1836,7 +1836,18 @@ Miscellaneous Commands
+     This command can be asynchronously aborted via API. See `Asynchronous
+     command details`_.
+ 
+-Undocumented commands: ``ao-reload`` (experimental/internal).
++``ao-reload``
++    Close the audio output and open it again (on the route as it is now, with
++    passthrough tried again if it had failed). The sound the old output and
++    the audio chain held and had not played is read again from where playback
++    is, so none of it is lost and the new output starts with the picture;
++    this needs no seek, before the first play or while playing.
++
++    The reload is done once after the commands and option changes the player
++    took in together: with ``--audio-spdif``, ``--af``, ``--audio-channels``
++    or other audio options changed in the same step (one ``mpv_command_string``
++    with ``;`` between the commands, or asynchronous calls sent one after the
++    other), the audio chain and its output are made once for all of them.
+ 
+ List of events
+ --------------
+diff --git a/player/audio.c b/player/audio.c
+index 69c769a..2268410 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -119,8 +119,10 @@ int reinit_audio_filters(struct MPContext *mpctx)
+ 
+     // Only force refresh if the amount of dropped buffered data is going to
+     // cause "issues" for the A/V sync logic.
++    // (Not if the chain or its output is made anew in the same step: the
++    // sound is read again for that anyway, audio_run_updates().)
+     if (mpctx->audio_status == STATUS_PLAYING && delay - ndelay >= 0.2)
+-        issue_refresh_seek(mpctx, MPSEEK_EXACT);
++        audio_request_update(mpctx, AUDIO_UPDATE_REFRESH);
+     return 1;
+ }
+ 
+@@ -972,11 +974,25 @@ static void ao_process(struct mp_filter *f)
+     }
+ }
+ 
++// Where sound that is read again starts (reread_demux_stream()).
++static double audio_reread_pts(struct MPContext *mpctx)
++{
++    // Nothing has played since the start or a seek: at the picture that's
++    // shown, which the sound starts with.
++    if (!mpctx->restart_complete && mpctx->vo_chain &&
++        !mpctx->vo_chain->is_sparse && mpctx->video_status >= STATUS_READY &&
++        mpctx->video_status < STATUS_EOF && mpctx->video_pts != MP_NOPTS_VALUE)
++        return mpctx->video_pts - mpctx->opts->audio_delay;
++    return MP_NOPTS_VALUE; // where playback is
++}
++
+ void reload_audio_output(struct MPContext *mpctx)
+ {
+     if (!mpctx->ao)
+         return;
+ 
++    double reread_pts = audio_reread_pts(mpctx);
++
+     ao_reset(mpctx->ao);
+     uninit_audio_out(mpctx);
+     reinit_audio_filters(mpctx); // mostly to issue refresh seek
+@@ -991,6 +1007,17 @@ void reload_audio_output(struct MPContext *mpctx)
+         // it, so no request reaches the chain and the next AO never opens.
+         mp_filter_reset(ao_c->ao_filter);
+         mp_filter_wakeup(ao_c->ao_filter);
++
++        // The output and the chain held sound that was not played, and the
++        // decoder would go on after it: the new output started that much
++        // behind the picture, silent until the picture reached it (before
++        // the first play, the first seconds were never heard). The decoder
++        // is given the stream again from where playback is; the picture is
++        // not touched, and there is no seek.
++        if (ao_c->track && ao_c->track->dec) {
++            mp_filter_reset(ao_c->track->dec->f);
++            reread_demux_stream(mpctx, ao_c->track, reread_pts);
++        }
+     }
+ 
+     // Whether we can use spdif might have changed. If we failed to use spdif
+@@ -1012,6 +1039,52 @@ void reload_audio_output(struct MPContext *mpctx)
+     mp_wakeup_core(mpctx);
+ }
+ 
++// --- audio updates
++// Option changes that rebuild the output or the chain ask for it here, and
++// what was asked for in one step of the core (the commands and option changes
++// it took in together) is done once after them: a new filter list, another
++// --audio-spdif and an ao-reload sent together are one new chain on one new
++// output, not one after the other; and the refresh seek a new filter list
++// can ask for (reinit_audio_filters()) is left out when the sound is read
++// again for a new chain or output anyway.
++void audio_request_update(struct MPContext *mpctx, int what)
++{
++    mpctx->audio_updates |= what;
++    mp_wakeup_core(mpctx);
++}
++
++void audio_run_updates(struct MPContext *mpctx)
++{
++    int what = mpctx->audio_updates;
++    mpctx->audio_updates = 0;
++    if (!what)
++        return;
++
++    if ((what & AUDIO_UPDATE_CHAIN) && mpctx->ao_chain) {
++        // As when the track is switched: the sound that's queued is not waited
++        // for (an output with another format would be drained first, which
++        // holds this thread, and so the picture, up until then), and what of
++        // it wasn't heard is read again for the new decoder.
++        struct track *track = mpctx->ao_chain->track;
++        if ((what & AUDIO_UPDATE_OUTPUT) && mpctx->ao) {
++            // The new chain opens the new output.
++            ao_reset(mpctx->ao);
++            uninit_audio_out(mpctx);
++        } else {
++            clear_audio_output_buffers(mpctx);
++        }
++        uninit_audio_chain(mpctx);
++        if (track)
++            reread_demux_stream(mpctx, track, MP_NOPTS_VALUE);
++        reinit_audio_chain(mpctx);
++    } else if (what & AUDIO_UPDATE_OUTPUT) {
++        reload_audio_output(mpctx);
++    } else if (what & AUDIO_UPDATE_REFRESH) {
++        issue_refresh_seek(mpctx, MPSEEK_EXACT);
++    }
++}
++// --- end audio updates
++
+ // Returns audio start pts for seeking or video sync.
+ // Returns false if PTS is not known yet.
+ static bool get_sync_pts(struct MPContext *mpctx, double *pts)
+diff --git a/player/command.c b/player/command.c
+index 7378f4d..a8074fd 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -7186,7 +7186,7 @@ static void cmd_ao_reload(void *p)
+ {
+     struct mp_cmd_ctx *cmd = p;
+     struct MPContext *mpctx = cmd->mpctx;
+-    reload_audio_output(mpctx);
++    audio_request_update(mpctx, AUDIO_UPDATE_OUTPUT);
+ }
+ 
+ static void cmd_filter(void *p)
+@@ -8577,7 +8577,7 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+     }
+ 
+     if (flags & UPDATE_AUDIO)
+-        reload_audio_output(mpctx);
++        audio_request_update(mpctx, AUDIO_UPDATE_OUTPUT);
+ 
+     if (flags & UPDATE_PRIORITY)
+         update_priority(mpctx);
+@@ -8637,13 +8637,9 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+         // As when the track is switched: the sound that's queued is not waited
+         // for (an output with another format would be drained first, which
+         // holds this thread, and so the picture, up until then), and what of
+-        // it wasn't heard is read again for the new decoder.
+-        struct track *track = mpctx->ao_chain->track;
+-        clear_audio_output_buffers(mpctx);
+-        uninit_audio_chain(mpctx);
+-        if (track)
+-            reread_demux_stream(mpctx, track, MP_NOPTS_VALUE);
+-        reinit_audio_chain(mpctx);
++        // it wasn't heard is read again for the new decoder. Done once after
++        // the commands of this step (audio_run_updates()).
++        audio_request_update(mpctx, AUDIO_UPDATE_CHAIN);
+     }
+ 
+     if (flags & UPDATE_VD && mpctx->vo_chain) {
+diff --git a/player/core.h b/player/core.h
+index 46d5668..4ccf92f 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -237,6 +237,11 @@ struct ao_chain {
+  * The main purpose of distinguishing these states is proper reinitialization
+  * of A/V sync.
+  */
++// audio_request_update()
++#define AUDIO_UPDATE_OUTPUT 1   // the output is closed and opened again
++#define AUDIO_UPDATE_CHAIN 2    // a new decoder and filter chain
++#define AUDIO_UPDATE_REFRESH 4  // a refresh seek, unless one of the above is done
++
+ enum playback_status {
+     // code may compare status values numerically
+     STATUS_SYNCING,     // seeking for a position to resume
+@@ -357,6 +362,7 @@ typedef struct MPContext {
+     struct mp_image *saved_frame;   // for hrseek_lastframe and hrseek_backstep
+ 
+     enum playback_status video_status, audio_status;
++    int audio_updates; // AUDIO_UPDATE_* asked for, see audio_request_update()
+     bool restart_complete;
+     int play_dir;
+     // Factors to multiply with opts->playback_speed to get the total audio or
+@@ -529,6 +535,8 @@ struct mp_abort_entry {
+ #define BLACK_CIRCLE "\xe2\x97\x8f"
+ 
+ // audio.c
++void audio_request_update(struct MPContext *mpctx, int what);
++void audio_run_updates(struct MPContext *mpctx);
+ void reset_audio_state(struct MPContext *mpctx);
+ bool audio_resync_at_jump(struct MPContext *mpctx, double v_pts);
+ void reinit_audio_chain(struct MPContext *mpctx);
+diff --git a/player/playloop.c b/player/playloop.c
+index cf1ba4a..88dd2af 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -1419,6 +1419,7 @@ void run_playloop(struct MPContext *mpctx)
+     mp_process_input(mpctx);
+ 
+     handle_option_callbacks(mpctx);
++    audio_run_updates(mpctx);
+ 
+     handle_chapter_change(mpctx);
+ 
+@@ -1432,6 +1433,7 @@ void mp_idle(struct MPContext *mpctx)
+     mp_wait_events(mpctx);
+     mp_process_input(mpctx);
+     handle_option_callbacks(mpctx);
++    audio_run_updates(mpctx);
+     handle_command_updates(mpctx);
+     handle_update_cache(mpctx);
+     handle_cursor_autohide(mpctx);

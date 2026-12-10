@@ -151,6 +151,10 @@ static struct { const AVClass *av_class; } http = {&url_class};
 
 #include "av_log_routing.inc"
 
+// stream_lavf.c's start of a connection thread of http_parallel.c.
+struct stream { struct mpv_global *global; };
+#include "parallel_thread.inc"
+
 // --- harness
 
 static int failures;
@@ -170,6 +174,8 @@ struct job {
     struct mpv_global *owner; // NULL: a thread no instance owns
     const char *text;
     int level;
+    // Instead of owner: a connection thread of this stream (http_parallel.c).
+    struct stream *stream;
 };
 
 static void *log_on_thread(void *arg)
@@ -177,6 +183,8 @@ static void *log_on_thread(void *arg)
     struct job *job = arg;
     if (job->owner)
         mp_av_log_set_thread(job->owner);
+    if (job->stream)
+        parallel_thread_start(job->stream);
     av_log(&http, job->level, "%s", job->text);
     return NULL;
 }
@@ -187,7 +195,7 @@ static struct mpv_global *globals[2];
 static struct mpv_global *log_level_from(struct mpv_global *owner, int level, const char *text)
 {
     int before = num_lines;
-    struct job job = {owner, text, level};
+    struct job job = {owner, text, level, NULL};
     pthread_t thread;
     if (pthread_create(&thread, NULL, log_on_thread, &job) || pthread_join(thread, NULL))
         abort();
@@ -206,6 +214,27 @@ static struct mpv_global *log_level_from(struct mpv_global *owner, int level, co
 static struct mpv_global *log_from(struct mpv_global *owner, const char *text)
 {
     return log_level_from(owner, AV_LOG_WARNING, text);
+}
+
+// Logs one line on a new connection thread of `stream`'s several http
+// connections.
+static struct mpv_global *log_from_connection(struct stream *stream, const char *text)
+{
+    int before = num_lines;
+    struct job job = {NULL, text, AV_LOG_WARNING, stream};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, log_on_thread, &job) || pthread_join(thread, NULL))
+        abort();
+    if (num_lines == before)
+        return NULL;
+    struct mp_log *log = lines[num_lines - 1].log;
+    while (log->parent)
+        log = log->parent;
+    for (int n = 0; n < 2; n++) {
+        if (globals[n]->log == log)
+            return globals[n];
+    }
+    return NULL;
 }
 
 // What msg.c does when an instance's levels change.
@@ -249,6 +278,12 @@ int main(void)
     CHECK(got == a, "a line logged on A's thread with B alive reached %s, not A", name(got));
     got = log_from(NULL, "a line from FFmpeg's own thread\n");
     CHECK(got == a, "a line from a thread no instance owns reached %s, not the oldest (A)",
+          name(got));
+    // B reads a large http file through several connections, each on its
+    // own thread: their 404 is B's too. Before, it went to A.
+    struct stream stream_b = {b};
+    got = log_from_connection(&stream_b, "HTTP error 404 Not Found\n");
+    CHECK(got == b, "a line logged on a connection thread of B's stream with A alive reached %s, not B",
           name(got));
 
     // A partial line of A doesn't take the prefix off B's next line, and A's

@@ -24,6 +24,9 @@
 //   - Tags read after opening reach the global metadata once, with a metadata
 //     change, and leave track, chapter and edition tags untouched; read on
 //     opening they go where they always went;
+//   - when the Tags that waited cannot be read, the Tags read on opening (a
+//     file with Tags in front of the clusters too) are not added to the
+//     metadata a second time, and nothing is announced;
 //   - on a network stream a seek to a header element that fails is tried once
 //     more (a dropped connection must not cost the index, without which a seek
 //     reads the file from its start); a local file is asked once, as before.
@@ -185,6 +188,8 @@ static uint32_t ebml_read_id(stream_t *s)
 }
 
 static struct ebml_tags file_tags;
+// Tags in front of the clusters, read before read_trailing_headers() runs.
+static struct ebml_tags *tags_in_front;
 
 // demux_mkv.c's read_header_element(): marks the element read and parses it.
 static int read_header_element(struct demuxer *demuxer, uint32_t id, int64_t start_filepos)
@@ -262,6 +267,7 @@ static struct file *open_file(const uint32_t *ids, int n, bool network, bool def
     f->mkv.num_tracks = 1;
     f->mkv.headers = f->headers;
     f->mkv.index_complete = index_in_front;
+    f->mkv.tags = tags_in_front;
     f->demuxer = (struct demuxer){
         .priv = &f->mkv, .stream = &f->stream, .opts = &f->opts, .is_network = network,
         .metadata = &f->global, .chapters = &f->chapter, .num_chapters = 1,
@@ -431,6 +437,20 @@ int main(void)
     f = open_file(cues_tags, 2, false, true, false, false, true);
     expect_reads("opening", tags, 1, 2);
     CHECK(failing_seeks == 0 && warnings == 1, "the failed seek was repeated");
+
+    scenario = "Tags in front and behind, the ones behind cannot be reached, network";
+    static struct ebml_tags front;
+    front = (struct ebml_tags){.tag = tag_list, .n_tag = 4};
+    tags_in_front = &front;
+    f = open_file(tags_cues, 2, true, true, false, false, true);
+    tags_in_front = NULL;
+    expect_reads("opening", NULL, 0, 0);
+    expect_tags_complete(f);
+    failing_seeks = 2;
+    read_deferred_cues(&f->demuxer);
+    expect_reads("the first seek", cues, 1, 1);
+    expect_tags_complete(f);
+    CHECK(f->mkv.tags == &front, "the tags read on opening were replaced");
 
     scenario = "stream that cannot seek";
     f = open_file(cues_tags, 2, true, true, false, false, false);

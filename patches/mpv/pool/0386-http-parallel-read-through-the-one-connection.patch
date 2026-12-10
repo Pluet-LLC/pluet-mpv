@@ -1,0 +1,109 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:22:20 -0700
+Subject: [PATCH] http_parallel: read through the one connection when several
+ cannot be had
+
+stream_lavf.c hands the connection it opened to http_parallel.c (patch
+0318), which took it also when it could not start: its chunk buffers
+(up to eleven of --stream-http-chunk-size, 704 MiB at the most) could
+not be had, or a thread could not be started. It closed the connection
+then, and the stream did not open ("cannot read through several
+connections"), though the file reads fine through one.
+
+A reader that cannot be made now gives the connection back unread: no
+worker does anything before all have started, and the one that would
+have taken the connection over is cleared before they are stopped.
+stream_lavf.c warns and plays the file through that connection alone,
+as without the option.
+
+test_http_parallel.sh (case 12) makes a reader whose chunk buffers
+cannot be had and checks that the connection stays open at the server
+and the file reads right through it, with no other connection; case 13
+measures a server that takes one connection at a time against a plain
+connection.
+---
+ stream/http_parallel.c | 13 +++++++++----
+ stream/http_parallel.h |  9 +++++----
+ stream/stream_lavf.c   | 13 +++++++------
+ 3 files changed, 21 insertions(+), 14 deletions(-)
+
+diff --git a/stream/http_parallel.c b/stream/http_parallel.c
+index 054150a..2a9ce34 100644
+--- a/stream/http_parallel.c
++++ b/stream/http_parallel.c
+@@ -606,22 +606,27 @@ struct mp_http_parallel *mp_http_parallel_create(const struct mp_http_parallel_p
+         p->workers[0].adopted = true;
+         p->workers[0].open_ended = true;
+     }
++    // No worker does anything before all have started: if one cannot be,
++    // the open connection goes back to the caller unread.
++    pthread_mutex_lock(&p->lock);
+     for (int n = 0; n < p->num_workers; n++) {
+         if (pthread_create(&p->workers[n].thread, NULL, worker_thread, &p->workers[n])) {
++            p->workers[0].avio = NULL;
++            p->workers[0].adopted = false;
++            p->closing = true;
++            pthread_mutex_unlock(&p->lock);
+             mp_http_parallel_destroy(p);
+             return NULL;
+         }
+         p->threads_started[n] = true;
+     }
++    pthread_mutex_unlock(&p->lock);
+     logf_(p, AV_LOG_VERBOSE, "%d connections, %lld KiB chunks, %lld bytes\n", p->num_workers,
+           (long long)(p->chunk_size / 1024), (long long)params->size);
+     return p;
+ 
+ fail:
+-    if (params->adopt) {
+-        AVIOContext *adopt = params->adopt;
+-        avio_closep(&adopt);
+-    }
++    // The caller reads on through the connection it opened.
+     if (p) {
+         if (p->chunks) {
+             for (int n = 0; n < p->num_chunks; n++)
+diff --git a/stream/http_parallel.h b/stream/http_parallel.h
+index 9990633..e95ad15 100644
+--- a/stream/http_parallel.h
++++ b/stream/http_parallel.h
+@@ -40,10 +40,11 @@ struct mp_http_parallel_params {
+     // Bytes read on from one position before chunks ahead are fetched.
+     int64_t sequential_threshold;
+     // An open connection positioned at 0 that the first worker takes over
+-    // (its reply may be open-ended), or NULL. Owned by the reader after
+-    // mp_http_parallel_create(), also when that fails. Its interrupt callback
+-    // must also return non-zero while *adopt_abort is set, which the reader
+-    // does to stop its reply.
++    // (its reply may be open-ended), or NULL. Owned by the reader once
++    // mp_http_parallel_create() returned one; when that fails, it is the
++    // caller's still, unread, to read the resource through alone. Its
++    // interrupt callback must also return non-zero while *adopt_abort is set,
++    // which the reader does to stop its reply.
+     AVIOContext *adopt;
+     volatile int *adopt_abort;
+     // Called by every connection's I/O and by waiting readers; non-zero
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+index c378468..f784111 100644
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -559,12 +559,13 @@ static int open_f(stream_t *stream)
+             .thread_ctx = stream,
+         };
+         p->parallel = mp_http_parallel_create(&params);
+-        // The connection is the reader's now, also when that failed.
+-        p->avio = NULL;
+-        if (!p->parallel) {
+-            MP_ERR(stream, "cannot read through several connections\n");
+-            stream->priv = NULL;
+-            goto out;
++        if (p->parallel) {
++            // The connection is the reader's now.
++            p->avio = NULL;
++        } else {
++            // It is still ours, unread: the file plays through it alone, as
++            // it would without the option.
++            MP_WARN(stream, "cannot read through several connections, reading through one\n");
+         }
+     }
+     stream->seek = stream->seekable ? seek : NULL;

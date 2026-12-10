@@ -1,0 +1,98 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:19:25 -0700
+Subject: [PATCH] http_parallel: name the player on every connection's thread
+ for its log
+
+FFmpeg has one log callback per process, and common/av_log.c gives each
+line to the instance whose thread logged it (patch 0209): every mpv
+thread that calls into FFmpeg names its instance first. The threads of
+the several connections a large http(s) file is read through
+(http_parallel.c, patch 0318) did not. They open, seek and read with
+FFmpeg's http protocol, so what FFmpeg logs for them, the "HTTP error
+404 Not Found" of a link that has expired among it, went to the oldest
+player alive: with two players in the process, to the wrong one, and
+the player whose file it was never saw it.
+
+http_parallel.c depends on libavformat and pthreads only, so it gets a
+thread_start callback (with thread_ctx) that each connection's thread
+calls before anything else, and stream_lavf.c passes one that calls
+mp_av_log_set_thread() with the stream's instance, as the demuxer,
+decoder and opener threads do.
+
+test_http_parallel.sh (case 11) checks that every connection's thread
+calls thread_start before FFmpeg logs on it: all four are named, and the
+404 lines of a resource that went away all come from named threads.
+test_av_log_routing.sh compiles stream_lavf.c's thread start beside the
+routing of av_log.c and checks that a line logged on such a thread of
+the second of two players reaches that player, not the first.
+---
+ stream/http_parallel.c |  2 ++
+ stream/http_parallel.h |  5 +++++
+ stream/stream_lavf.c   | 11 +++++++++++
+ 3 files changed, 18 insertions(+)
+
+diff --git a/stream/http_parallel.c b/stream/http_parallel.c
+index d2656e4..7f16955 100644
+--- a/stream/http_parallel.c
++++ b/stream/http_parallel.c
+@@ -529,6 +529,8 @@ static void *worker_thread(void *arg)
+ {
+     struct worker *w = arg;
+     struct mp_http_parallel *p = w->p;
++    if (p->params.thread_start)
++        p->params.thread_start(p->params.thread_ctx);
+     pthread_mutex_lock(&p->lock);
+     while (!p->closing) {
+         struct chunk *c = pick(w);
+diff --git a/stream/http_parallel.h b/stream/http_parallel.h
+index e061561..9990633 100644
+--- a/stream/http_parallel.h
++++ b/stream/http_parallel.h
+@@ -53,6 +53,11 @@ struct mp_http_parallel_params {
+     // level: AV_LOG_*. Any thread.
+     void (*log)(void *ctx, int level, const char *msg);
+     void *log_ctx;
++    // Called first on every connection's thread, before it calls into
++    // FFmpeg, or NULL. mpv names its instance there, so that the lines
++    // FFmpeg logs for these connections reach it (common/av_log.c).
++    void (*thread_start)(void *ctx);
++    void *thread_ctx;
+ };
+ 
+ struct mp_http_parallel_stats {
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+index 588325a..c378468 100644
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -23,6 +23,7 @@
+ #include "common/common.h"
+ #include "common/msg.h"
+ #include "common/av_common.h"
++#include "common/av_log.h"
+ #include "misc/thread_tools.h"
+ #include "stream.h"
+ #include "network.h"
+@@ -202,6 +203,14 @@ static int parallel_interrupt(void *ctx)
+     return mp_cancel_test(stream->cancel);
+ }
+ 
++// A connection's thread: what FFmpeg logs on it (an "HTTP error 404" among
++// them) goes to this player, not to whichever instance is the oldest.
++static void parallel_thread_start(void *ctx)
++{
++    struct stream *stream = ctx;
++    mp_av_log_set_thread(stream->global);
++}
++
+ static void parallel_log(void *ctx, int level, const char *msg)
+ {
+     struct stream *stream = ctx;
+@@ -546,6 +555,8 @@ static int open_f(stream_t *stream)
+             .interrupt_ctx = stream,
+             .log = parallel_log,
+             .log_ctx = stream,
++            .thread_start = parallel_thread_start,
++            .thread_ctx = stream,
+         };
+         p->parallel = mp_http_parallel_create(&params);
+         // The connection is the reader's now, also when that failed.

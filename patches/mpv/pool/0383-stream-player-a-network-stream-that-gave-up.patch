@@ -1,0 +1,211 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:00:00 +0000
+Subject: [PATCH] stream, player: a network stream that gave up ends the file
+ as failed
+
+A stream whose read or seek fails gives the demuxer the end of the data, and
+nothing told the player that this end was not the file's. A seek that failed
+left the stream where it was: a demuxer read on from there, with the player
+waiting for the place it had asked for ("seeking" for as long as decoding up
+to it took, or for ever), or found nothing; with --keep-open, or paused, the
+player then stayed on the old picture, and otherwise it ended the file as if
+it were over, which a client could take for the film's end.
+
+For a network stream:
+- A seek that fails is asked once more. It is a new request, which a server
+  that dropped the first one may answer.
+- One that fails for good (short of the stream's size, not cancelled) marks
+  the stream failed (stream->io_failed), and nothing is read from where the
+  stream was left until a seek works: the demuxer finds the end.
+- A read that gives nothing short of the size marks it failed as well, until
+  one works again.
+- demux_stream_failed() asks, and handle_eof() ends playback as failed once
+  what was read has played out: end-file with reason "error" and
+  MPV_ERROR_LOADING_FAILED, also while paused or with --keep-open, and
+  "seeking" ends with it. A client reopens the file where it was, as for any
+  other failure; it needs no timer of its own to notice.
+
+The end of the data, a cancelled request, a stream of unknown size and every
+stream that is not a network one are as before. The place a seek asks for is
+unchanged.
+
+test_stream_failed.sh, test_player_stream_failed.sh.
+---
+ demux/demux.c     |  8 ++++++++
+ demux/demux.h     |  1 +
+ player/playloop.c | 15 +++++++++++++++
+ stream/stream.c   | 49 ++++++++++++++++++++++++++++++++++++++++++++---
+ stream/stream.h   |  9 +++++++++
+ 5 files changed, 79 insertions(+), 3 deletions(-)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 67a997d..b0da86c 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -4500,6 +4500,14 @@ bool demux_stream_rewind(struct demuxer *demuxer, struct sh_stream *stream,
+ // logical state, while this function returns the actual state (in case the
+ // demuxer attempts to cache even unselected packets for track switching - this
+ // will potentially be done in the future).
++// Whether the file's stream gave up on a read or a seek (stream->io_failed):
++// the end the demuxer reports is not the file's then.
++bool demux_stream_failed(struct demuxer *demuxer)
++{
++    struct stream *s = demuxer->in->d_thread->stream;
++    return s && atomic_load(&s->io_failed);
++}
++
+ bool demux_stream_is_selected(struct sh_stream *stream)
+ {
+     if (!stream)
+diff --git a/demux/demux.h b/demux/demux.h
+index a1efe03..214fa08 100644
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -312,6 +312,7 @@ void demuxer_feed_caption(struct sh_stream *stream, demux_packet_t *dp);
+ int demux_read_packet_async(struct sh_stream *sh, struct demux_packet **out_pkt);
+ int demux_read_packet_async_until(struct sh_stream *sh, double min_pts,
+                                   struct demux_packet **out_pkt);
++bool demux_stream_failed(struct demuxer *demuxer);
+ bool demux_stream_is_selected(struct sh_stream *stream);
+ bool demux_stream_eof_is_lazy(struct sh_stream *stream);
+ bool demux_stream_has_packets(struct sh_stream *stream);
+diff --git a/player/playloop.c b/player/playloop.c
+index 88dd2af..31de671 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -1310,6 +1310,21 @@ static void handle_eof(struct MPContext *mpctx)
+     if (mpctx->seek.type)
+         return; // for proper keep-open operation
+ 
++    // The file's stream failed (a read or a seek it gave up on): what the
++    // decoders reached is not the end of the file. Playback ends as failed,
++    // which a client is told (end-file with reason "error"), where it ended
++    // as if the file were over, or stayed on a picture with --keep-open or
++    // while paused, after a seek whose data never came.
++    if ((mpctx->ao_chain || mpctx->vo_chain) && !mpctx->stop_play &&
++        mpctx->audio_status == STATUS_EOF && mpctx->video_status == STATUS_EOF &&
++        mpctx->demuxer && demux_stream_failed(mpctx->demuxer))
++    {
++        MP_ERR(mpctx, "Reading the file failed; ending playback.\n");
++        mpctx->error_playing = MPV_ERROR_LOADING_FAILED;
++        mpctx->stop_play = PT_ERROR;
++        return;
++    }
++
+     /* Don't quit while paused and we're displaying the last video frame. On the
+      * other hand, if we don't have a video frame, then the user probably seeked
+      * outside of the video, and we do want to quit. */
+diff --git a/stream/stream.c b/stream/stream.c
+index 75ba916..f9b7034 100644
+--- a/stream/stream.c
++++ b/stream/stream.c
+@@ -517,6 +517,17 @@ stream_t *open_output_stream(const char *filename, struct mpv_global *global)
+ // s->buffer, but into buf[0..len] instead.
+ // Returns 0 on error or EOF, and length of bytes read on success.
+ // Partial reads are possible, even if EOF is not reached.
++// Whether a network stream that gives nothing at pos has failed: the place is
++// short of its size and nobody cancelled. (A read reports its end and an
++// error alike.)
++static bool stream_gave_up(stream_t *s, int64_t pos)
++{
++    if (!s->is_network || mp_cancel_test(s->cancel))
++        return false;
++    int64_t size = stream_get_size(s);
++    return pos >= 0 && pos < size;
++}
++
+ static int stream_read_unbuffered(stream_t *s, void *buf, int len)
+ {
+     mp_assert(len >= 0);
+@@ -525,13 +536,23 @@ static int stream_read_unbuffered(stream_t *s, void *buf, int len)
+ 
+     int res = 0;
+     // we will retry even if we already reached EOF previously.
+-    if (s->fill_buffer && !mp_cancel_test(s->cancel))
++    // (Not after a seek that failed: the stream still stands where it was,
++    // and what is there is not what was asked for.)
++    if (s->fill_buffer && !s->seek_failed && !mp_cancel_test(s->cancel)) {
+         res = s->fill_buffer(s, buf, len);
++        if (res <= 0 && stream_gave_up(s, s->pos)) {
++            if (!atomic_exchange(&s->io_failed, true)) {
++                MP_ERR(s, "Reading failed at %lld of %lld.\n",
++                       (long long)s->pos, (long long)stream_get_size(s));
++            }
++        }
++    }
+     if (res <= 0) {
+         s->eof = 1;
+         return 0;
+     }
+     mp_assert(res <= len);
++    atomic_store(&s->io_failed, false);
+     // When reading succeeded we are obviously not at eof.
+     s->eof = 0;
+     s->pos += res;
+@@ -744,14 +765,35 @@ static bool stream_seek_unbuffered(stream_t *s, int64_t newpos)
+             MP_ERR(s, "Cannot seek backward in linear streams!\n");
+             return false;
+         }
+-        if (s->seek(s, newpos) <= 0) {
++        bool ok = s->seek(s, newpos) > 0;
++        // A network stream's seek is a new request: ask once more, which a
++        // server that dropped or never answered the first one may answer.
++        if (!ok && stream_gave_up(s, newpos)) {
++            MP_WARN(s, "Seek to %lld failed, trying once more.\n",
++                    (long long)newpos);
++            ok = s->seek(s, newpos) > 0;
++        }
++        if (!ok) {
+             int level = mp_cancel_test(s->cancel) ? MSGL_V : MSGL_ERR;
+             MP_MSG(s, level, "Seek failed (to %lld, size %lld)\n",
+                    (long long)newpos, (long long)stream_get_size(s));
++            if (stream_gave_up(s, newpos)) {
++                // The stream still stands where it was. A demuxer that read
++                // on would play from there, with the player waiting for the
++                // place it asked for; it finds the end instead, and the
++                // player what it was (demux_stream_failed()).
++                s->seek_failed = true;
++                atomic_store(&s->io_failed, true);
++                s->buf_cur = s->buf_end;
++            }
+             return false;
+         }
+         stream_drop_buffers(s);
+         s->pos = newpos;
++        if (s->seek_failed) {
++            s->seek_failed = false;
++            atomic_store(&s->io_failed, false);
++        }
+     }
+     return true;
+ }
+@@ -782,7 +824,8 @@ bool stream_seek(stream_t *s, int64_t pos)
+         return s->seekable && s->seek(s, pos);
+ 
+     // Skip data instead of performing a seek in some cases.
+-    if (pos >= s->pos &&
++    // (After a failed seek nothing is read there: only a seek gets on.)
++    if (pos >= s->pos && !s->seek_failed &&
+         ((!s->seekable && s->fast_skip) ||
+          pos - s->pos <= s->requested_buffer_size))
+     {
+diff --git a/stream/stream.h b/stream/stream.h
+index ce2b3f3..695acde 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -338,6 +338,15 @@ typedef struct stream {
+ 
+     struct mp_cancel *cancel;   // cancellation notification
+ 
++    // Set when a read or a seek of a network stream failed for good (short
++    // of the stream's size, not cancelled), and cleared when one works
++    // again. What the demuxer then sees is the end of the data; the player
++    // asks (demux_stream_failed()) and ends the file as failed. Any thread.
++    atomic_bool io_failed;
++    // A seek failed for good: nothing is read from where the stream was
++    // left, until a seek works.
++    bool seek_failed;
++
+     // Read statistic for fill_buffer calls. All bytes read by fill_buffer() are
+     // added to this. The user can reset this as needed.
+     uint64_t total_unbuffered_read_bytes;

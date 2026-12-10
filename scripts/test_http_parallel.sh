@@ -3,6 +3,11 @@
 # connections. Builds the patched FFmpeg's http and tcp protocols for the host
 # (as test_http_persistent.sh does) and runs test_http_parallel.c against
 # rate-limited HTTP/1.1 servers on loopback; prints the measured speedup.
+# Then builds it again with ThreadSanitizer and runs a walk of seeks with it:
+# a worker's connection and where it stands, which the other workers and a
+# seek read under the lock, must change under it too. The flags interrupt
+# callbacks poll without the lock (volatile, as FFmpeg's interrupt callbacks
+# are everywhere in mpv) are left out of that check.
 # Usage: test_http_parallel.sh [patched-mpv] [patched-ffmpeg]
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,3 +39,17 @@ cc -O2 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compa
     "$build/libavformat/libavformat.a" "$build/libavcodec/libavcodec.a" "$build/libavutil/libavutil.a" \
     -lm -lpthread
 "$workdir/test"
+cc -O1 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -pthread \
+    -fsanitize=thread -I"$build" -I"$ffmpeg_dir" -I"$mpv_dir" -o "$workdir/test-tsan" \
+    "$root/scripts/test_http_parallel.c" "$mpv_dir/stream/http_parallel.c" \
+    "$build/libavformat/libavformat.a" "$build/libavcodec/libavcodec.a" "$build/libavutil/libavutil.a" \
+    -lm -lpthread
+cat > "$workdir/tsan.supp" <<'SUPP'
+# Interrupt flags, polled by FFmpeg's I/O through these callbacks.
+race:worker_interrupt
+race:primary_interrupt
+race:cancelled_cb
+SUPP
+TSAN_OPTIONS="suppressions=$workdir/tsan.supp exitcode=66" "$workdir/test-tsan" races \
+    || { echo "FAIL: ThreadSanitizer found a race (or the walk failed)"; exit 1; }
+echo "http parallel: no races"
