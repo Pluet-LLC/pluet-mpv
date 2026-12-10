@@ -1,0 +1,165 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:30:00 +0000
+Subject: [PATCH] avfoundation: a passthrough resume set for a time
+
+0364 for the compressed (AVPlayer) sink, where a resume is a bare rate of 1
+on the paused player. It is not known whether the film that crackled after a
+resume (0363) played as PCM or passed through, so this is there to compare on
+a device, and off unless asked for: nothing changes for passthrough by
+default.
+
+--ao-avfoundation-compressed-resume-ahead=<seconds> (0: as before) sets the
+rate for a host time that far ahead, at the item's own time
+(setRate:time:atHostTime:, as avp_schedule_start() starts an item). mpv's
+clock counts down to it and is the playhead again shortly after, as at a
+scheduled start. Only for an item that was playing; one whose start is still
+watched is resumed as before. If the playhead has not moved 0.25 s after the
+time, the rate is set plainly, so a player that does not take the time is
+where it was before.
+
+test_ao_avfoundation_resume_at.sh.
+---
+ audio/out/ao_avfoundation.m | 60 +++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 58 insertions(+), 2 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 058821c..07054f3 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -229,6 +229,11 @@ - (void)handleRouteChange:(NSNotification *)notification;
+                                  // time 0 is due; while paused, how far it is
+     int64_t avp_sched_at;        // mp_time_ns() of the scheduled start, or 0
+     int64_t avp_sched_item;      // the item's time then
++    // A resume set for a time (opt_compressed_resume_ahead): the
++    // mp_time_ns() by which the playhead has to have moved, or 0, and where
++    // it was.
++    int64_t avp_resume_check;
++    int64_t avp_resume_item;
+     bool avp_eof;
+     bool avp_ended;              // the player was told of the end
+     // After EOF: where the playhead last moved to, and when (mp_time_ns()).
+@@ -272,6 +277,8 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     // before the output does, where that stood idle through a pause, and the
+     // sound due first reaches it late.
+     double opt_start_ahead;
++    // The same for a resume of the compressed sink; 0 leaves it to AVPlayer.
++    double opt_compressed_resume_ahead;
+ #if TARGET_OS_OSX
+     // Player volume last applied by avp_apply_volume(); only touched on
+     // p->queue. The --ao-volume share is set from control() off the queue.
+@@ -316,6 +323,8 @@ - (void)handleRouteChange:(NSNotification *)notification;
+ #define AVP_FAST_TICK_NS    MP_TIME_MS_TO_NS(5)
+ // How far ahead a start is scheduled.
+ #define AVP_SCHEDULE_NS     MP_TIME_MS_TO_NS(50)
++// How long after a resume set for a time the playhead has to have moved.
++#define AVP_RESUME_CHECK_NS MP_TIME_MS_TO_NS(250)
+ // Startup allowance while the playhead has not moved yet: preroll consumes
+ // several seconds before the transport engages, and capping it at the
+ // steady-state lead deadlocks the start against a frozen playhead.
+@@ -761,6 +770,21 @@ static bool avp_schedule_start(struct ao *ao, int64_t now)
+     return true;
+ }
+ 
++// A resume set for a time (avp_resume()) that has not moved the playhead: set
++// the rate plainly, as a resume always was.
++static void avp_check_resume(struct ao *ao, int64_t now)
++{
++    struct priv *p = ao->priv;
++
++    if (!p->avp_resume_check || now < p->avp_resume_check)
++        return;
++    p->avp_resume_check = 0;
++    if (avp_current_time_ns(ao) > p->avp_resume_item || p->avp_interrupted)
++        return;
++    MP_VERBOSE(ao, "the resume set for a time did not start; left to the player\n");
++    [p->player setRate:1];
++}
++
+ // Apply the desired transport state, with the startup workaround: prime the
+ // player, and when the playhead refuses to move, first seek to the stream
+ // start, then give up and fall back to PCM.
+@@ -793,6 +817,7 @@ static void avp_update_transport(struct ao *ao)
+         p->avp_fast = false;
+         avp_timer_arm(p);
+     }
++    avp_check_resume(ao, now);
+     if (p->avp_start_deadline < 0)
+         return;
+     if (avp_current_time_ns(ao) > 0) {
+@@ -1014,6 +1039,7 @@ static void avp_create_item(struct ao *ao)
+     p->avp_start_seeked = false;
+     p->avp_start_plain = false;
+     p->avp_sched_at = 0;
++    p->avp_resume_check = 0;
+     p->avp_clock0 = 0;
+     p->avp_fast = p->opt_compressed_start != AVP_START_PLAYER;
+     p->avp_primed_pts = 0;
+@@ -1497,6 +1523,33 @@ static int64_t cut(struct ao *ao, int64_t keep_min_ns, int64_t keep_max_ns,
+     return dropped;
+ }
+ 
++// Resume the paused player. With opt_compressed_resume_ahead, at a time that
++// far ahead, as avp_schedule_start() starts an item, and mpv's clock counts
++// down to it (avp_clock_position_ns()); avp_update_transport() sets the rate
++// plainly if the playhead has not moved soon after.
++static void avp_resume(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    int64_t ahead = p->opt_compressed_resume_ahead * 1e9;
++
++    p->avp_resume_check = 0;
++    if (ahead <= 0 || p->avp_start_deadline >= 0 ||
++        p->item.status != AVPlayerItemStatusReadyToPlay ||
++        p->player.status != AVPlayerStatusReadyToPlay)
++    {
++        [p->player setRate:1];
++        return;
++    }
++    int64_t at = mp_time_ns() + ahead;
++    p->avp_resume_item = avp_current_time_ns(ao);
++    [p->player setRate:1 time:kCMTimeInvalid
++            atHostTime:CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()),
++                                 CMTimeFromNanoseconds(at - mp_time_ns()))];
++    p->avp_sched_at = at;
++    p->avp_sched_item = p->avp_resume_item;
++    p->avp_resume_check = at + AVP_RESUME_CHECK_NS;
++}
++
+ // The desired transport state. A start that is not scheduled yet waits with a
+ // pause.
+ static void avp_set_playing(struct priv *p, bool playing)
+@@ -1521,7 +1574,7 @@ static void start(struct ao *ao)
+                 avp_create_item(ao);
+                 p->avp_clock0 = mp_time_ns();
+             } else if (p->avp_rate_applied)
+-                [p->player setRate:1];
++                avp_resume(ao);
+             avp_timer_arm(p);
+             feed_avp(ao);
+         };
+@@ -1620,6 +1673,7 @@ static bool set_pause(struct ao *ao, bool paused)
+             if (paused) {
+                 avp_timer_idle(p);
+                 [p->player setRate:0];
++                p->avp_resume_check = 0;
+             } else {
+                 // A resume ends an interruption the session never reported
+                 // the end of.
+@@ -1627,7 +1681,7 @@ static bool set_pause(struct ao *ao, bool paused)
+                 if (p->avp_rate_applied) {
+                     p->avp_sched_at = 0;
+                     p->avp_clock0 = 0;
+-                    [p->player setRate:1];
++                    avp_resume(ao);
+                     if (p->avp_start_deadline >= 0)
+                         p->avp_start_deadline = mp_time_ns() + AVP_START_GRACE_NS;
+                 }
+@@ -2450,6 +2504,8 @@ void ao_avfoundation_route_watch_destroy(struct ao_route_watch *w) {}
+         {"compressed-stall-timeout", OPT_DOUBLE(opt_compressed_stall_timeout),
+          M_RANGE(0, 60)},
+         {"start-ahead", OPT_DOUBLE(opt_start_ahead), M_RANGE(0, 1)},
++        {"compressed-resume-ahead", OPT_DOUBLE(opt_compressed_resume_ahead),
++         M_RANGE(0, 1)},
+         {0}
+     },
+     .options_prefix = "ao-avfoundation",

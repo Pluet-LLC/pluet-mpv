@@ -180,3 +180,6 @@
 # what the renderer holds; the two notifications of one change are one break
 # (test_ao_avfoundation_resume.sh).
 0364-avfoundation-start-the-clock-ahead-at-a-start-and-a-resume.patch
+# The same for a resume of the passthrough sink, off unless asked for with
+# --ao-avfoundation-compressed-resume-ahead (test_ao_avfoundation_resume_at.sh).
+0365-avfoundation-a-passthrough-resume-set-for-a-time.patch
