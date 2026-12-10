@@ -1,0 +1,622 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:00:00 +0000
+Subject: [PATCH] vo_avfoundation: host mode's clock stops with a pause, and
+ moves past a seek
+
+Three things the host-mode layer (tvOS) did with its clock left running on
+mp_time_ns() whatever the player did:
+
+- A pause did nothing to it. The frames already handed over (up to
+  queue-lead-ms, 128 ms, of them) went on being shown after the pause, and
+  the sound stopped at once: the picture ran on for up to three frames, and
+  the resume started with those frames gone. The clock now stops at the
+  pause (rate 0), on the frame that is up, and a resume starts it from there:
+  the stamps of new frames carry the time the pauses took (a shift), so the
+  frames that were queued follow at their own times and the new ones after
+  them, to the nanosecond.
+- After a seek the frames were stamped one nanosecond apart until their
+  planned times had passed the last stamp of before it (avf_host_present_ns()
+  keeps stamps from going back): up to queue-lead-ms of frames collapsed onto
+  one instant, of which the layer showed one. The clock now goes past
+  everything stamped before the reset (a forward step of at most the queue
+  lead), and the frames after it are stamped at their planned times.
+- A frame shown at once (a seek or a frame step while paused, a redraw) had
+  its draw time for a deadline when the layer was not ready, which is none:
+  right after a flush it was dropped and the old picture stayed. It now
+  waits up to 100 ms for the layer.
+
+While the clock stands: the frame after a seek, and a frame step's, are
+shown at once (the clock is put on them); a redraw draws the frame that is
+on screen again, in its place, and leaves the queued frames queued; a late
+subtitle goes with the frame it belongs to. The VO keeps references to the
+frames it handed over and has not seen replaced (at most 16; the layer holds
+their buffers that long anyway) to know which is up.
+
+vo.c tells the VO of a pause or a resume before the frame it draws
+(pause_with_frame, 0313's hook) in host mode too; --avfoundation-restart-frames
+itself stays off.
+
+The log says what cannot be checked without a device ("host clock: ..."):
+how many ms of frames were queued at a pause, and how far the first frame
+after a resume is stamped from the end of those frames (the sound's restart
+against the picture's).
+
+scripts/test_avf_host_clock.sh drives the marked "avf host clock" region
+against a model of the layer: a pause, a resume, a seek within the queue
+lead, and paused seeks, redraws, late subtitles and frame steps.
+---
+ video/out/vo_avfoundation.m | 403 +++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 370 insertions(+), 33 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 40e93cd..30eb3d1 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -2167,6 +2167,146 @@ static double avf_av_servo_update(struct avf_av_servo *v, double av_ms,
+ }
+ // --- end avf vsync snap ---
+ 
++// --- avf host clock (host-testable; keep freestanding) ---
++// Host mode's timebase is mp_time_ns() plus a shift, and it stands still while
++// playback is paused. It ran on through a pause before: the frames handed over
++// up to queue-lead-ms ahead were still shown after the sound had stopped, and
++// the picture then waited that long for the sound after the resume. Stopped,
++// the picture stops with the sound, the frames handed over stay queued, and
++// a resume shows them from where they stopped: the shift is what the pause
++// took. A frame's stamp is its planned time plus the shift.
++//
++// The shift also takes what a seek leaves behind. A flush drops the samples a
++// layer still holds, but not the ones CoreMedia already took for display, which
++// keep stamps up to queue-lead-ms ahead (avf_host_present_ns()). The frames
++// after a seek were stamped just after the last of those, one ns apart, until
++// their planned times had passed it: the layer showed the last of them only. A
++// reset moves the clock past the last stamp instead, so every frame after it
++// is stamped at its own planned time.
++struct avf_host_clock {
++    int64_t shift_ns;       // timebase minus mp_time_ns(), while it runs
++    bool stopped;
++    int64_t stopped_ns;     // where it stands (timebase time)
++    int64_t last_stamp_ns;  // the latest stamp handed over (timebase time; 0: none)
++    bool fresh;             // no timed frame handed over since the start or a reset
++};
++
++// How a frame is stamped.
++enum avf_host_frame {
++    AVF_HOST_TIMED = 0, // at its planned time
++    AVF_HOST_AFTER,     // after everything handed over
++    AVF_HOST_SCREEN,    // now, in place of the frame on screen: the queue stays
++    AVF_HOST_NEWEST,    // now, as the newest frame: after everything handed over
++};
++
++// While the clock runs nothing changes: a redraw or a still frame goes after
++// the last frame handed over (avf_host_present_ns()). While it stands:
++//   - a redraw (something changed while paused) draws the frame on screen
++//     again, in its place: the frames queued behind it are not skipped;
++//   - a late subtitle (replay) belongs to the newest frame handed over, and
++//     goes with it: now if that is the frame on screen, else after it;
++//   - a frame step, a frame without a time and the first frame after a reset
++//     (a seek while paused) are shown now, past what was queued;
++//   - any other timed frame was on its way when the pause came, and is queued
++//     behind the others.
++static enum avf_host_frame avf_host_frame_kind(const struct avf_host_clock *c,
++                                               bool timed, bool redraw, bool still,
++                                               bool replay)
++{
++    if (!c->stopped)
++        return timed && !redraw && !still ? AVF_HOST_TIMED : AVF_HOST_AFTER;
++    if (replay)
++        return c->last_stamp_ns <= c->stopped_ns ? AVF_HOST_SCREEN : AVF_HOST_AFTER;
++    if (redraw)
++        return AVF_HOST_SCREEN;
++    return still || !timed || c->fresh ? AVF_HOST_NEWEST : AVF_HOST_TIMED;
++}
++
++// The clock stops where it is (now_ns, timebase time), or, after a frame step,
++// on that frame's stamp: it was handed over ahead and is what the step asked
++// to see. Returns where it stands.
++static int64_t avf_host_clock_stop(struct avf_host_clock *c, int64_t now_ns,
++                                   bool show_last)
++{
++    if (!c->stopped) {
++        c->stopped = true;
++        c->stopped_ns = show_last && c->last_stamp_ns > now_ns ? c->last_stamp_ns : now_ns;
++    }
++    return c->stopped_ns;
++}
++
++// It runs again from where it stood, at host_now_ns (mp_time_ns()).
++static void avf_host_clock_start(struct avf_host_clock *c, int64_t host_now_ns)
++{
++    if (!c->stopped)
++        return;
++    c->stopped = false;
++    c->shift_ns = c->stopped_ns - host_now_ns;
++}
++
++// A reset (now_ns: timebase time): the clock goes past the last stamp handed
++// over, if it is not there yet. Returns where it was moved to, 0: nowhere.
++static int64_t avf_host_clock_reset(struct avf_host_clock *c, int64_t now_ns)
++{
++    c->fresh = true;
++    if (c->stopped)
++        now_ns = c->stopped_ns;
++    if (c->last_stamp_ns < now_ns)
++        return 0;
++    int64_t to = c->last_stamp_ns + 1;
++    if (c->stopped) {
++        c->stopped_ns = to;
++    } else {
++        c->shift_ns += to - now_ns;
++    }
++    return to;
++}
++
++// A frame shown now while the clock stands (AVF_HOST_SCREEN, AVF_HOST_NEWEST):
++// where the clock moves to, which is the frame's stamp. A layer shows the
++// frame with the latest stamp its clock has reached.
++static int64_t avf_host_clock_show(struct avf_host_clock *c, enum avf_host_frame kind)
++{
++    int64_t to = c->stopped_ns;
++    if (kind == AVF_HOST_NEWEST && c->last_stamp_ns > to)
++        to = c->last_stamp_ns;
++    to += 1;
++    c->stopped_ns = to;
++    if (to > c->last_stamp_ns)
++        c->last_stamp_ns = to;
++    return to;
++}
++
++// Of the n stamps handed over (in that order), the frame on screen when the
++// clock reads now_ns: the latest stamp it has reached, the later hand-over of
++// two alike; -1: none.
++#define AVF_HOST_RING 16
++static int avf_host_ring_shown(const int64_t *stamps, int n, int64_t now_ns)
++{
++    int at = -1;
++    for (int i = 0; i < n; i++) {
++        if (stamps[i] <= now_ns && (at < 0 || stamps[i] >= stamps[at]))
++            at = i;
++    }
++    return at;
++}
++
++// A frame shown at once (a seek or a frame step while paused, a redraw) has
++// no time to be ready by. A flush leaves a layer refusing samples for a
++// moment, and such a frame was given up 4 ms before a time it does not have:
++// the picture of before the seek stayed. It waits for the layer instead, this
++// long at most.
++#define AVF_UNTIMED_READY_WAIT_NS INT64_C(100000000)
++static int64_t avf_ready_give_up_ns(int64_t start_ns, int64_t present_host_ns,
++                                    bool untimed)
++{
++    if (untimed)
++        return start_ns + AVF_UNTIMED_READY_WAIT_NS;
++    return present_host_ns > 0 ? present_host_ns - INT64_C(4000000)
++                               : start_ns + INT64_C(2000000);
++}
++// --- end avf host clock ---
++
+ // Where in the refresh a set of instants fell: their mean offset past the
+ // refresh instant and their spread around it, taken against the window's
+ // first one so that a phase near the instant does not wrap.
+@@ -2499,8 +2639,24 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     double next_pts;
+     CMTimebaseRef timebase;
+     int64_t next_present_host_ns;
+-    // Latest host stamp given to a video frame; see avf_host_present_ns().
+-    int64_t last_host_present_ns;
++    // Host mode's clock ("avf host clock"), the frames handed over that are
++    // not yet replaced on screen (the frame on screen is one of them), and the
++    // stamp of a frame shown at once while the clock stands.
++    struct avf_host_clock host_clock;
++    struct {
++        struct mp_image *img;
++        int64_t stamp_ns;
++    } host_ring[AVF_HOST_RING];
++    int host_ring_n;
++    bool next_host_stamp_valid;
++    int64_t next_host_stamp_ns;
++    // The frame flip_page has is shown at once (no time to be ready by).
++    bool next_untimed;
++    // The last frame drawn was a frame step's: a pause shows it.
++    bool host_step_pending;
++    // Where the frames handed over end (the last stamp plus its duration),
++    // and that at the last resume, for the log.
++    int64_t host_queue_end_ns, host_resume_end_ns;
+     // Host mode: frames stamped inside their refresh ("avf vsync snap"). The
+     // refresh clock is an MPVDisplayRefreshClock (iOS/tvOS), made on the
+     // first frame that wants it.
+@@ -3322,9 +3478,12 @@ static int64_t current_media_time_ns(struct priv *p)
+ // host mode, container media PTS in media mode.
+ static int64_t sample_presentation_pts_ns(struct priv *p)
+ {
+-    if (p->presentation_host)
+-        return p->next_present_host_ns > 0 ? p->next_present_host_ns
+-                                           : mp_time_ns();
++    if (p->presentation_host) {
++        if (p->next_host_stamp_valid)
++            return p->next_host_stamp_ns;
++        return (p->next_present_host_ns > 0 ? p->next_present_host_ns : mp_time_ns()) +
++               p->host_clock.shift_ns;
++    }
+     if (p->next_media_stamp_valid)
+         return p->next_media_stamp_ns;
+     return current_media_time_ns(p);
+@@ -3372,16 +3531,20 @@ static bool avf_host_timebase_drifted(int64_t before_ns, int64_t timebase_ns,
+ }
+ // --- end avf host timebase drift ---
+ 
+-// Host mode keeps timebase time equal to mp_time_ns(). Re-seed it only when
+-// it has left that clock: every timebase write retimes the layers' image
+-// queues, and on macOS 27 a retime behind frames the display has already
+-// taken stops the whole screen until the timebase reaches them (plezy#2823).
+-// The re-seed anchors mp_time_ns() to the timebase's own source clock in one
+-// call, so it lands on the current time rather than one read earlier.
++// Host mode keeps timebase time equal to mp_time_ns() plus the clock's shift
++// ("avf host clock"). Re-seed it only when it has left that: every timebase
++// write retimes the layers' image queues, and on macOS 27 a retime behind
++// frames the display has already taken stops the whole screen until the
++// timebase reaches them (plezy#2823). The re-seed anchors the time to the
++// timebase's own source clock in one call, so it lands on the current time
++// rather than one read earlier. A clock that stands is where the VO put it.
+ static void reseed_host_timebase_if_drifted(struct priv *p)
+ {
++    struct avf_host_clock *c = &p->host_clock;
++    if (c->stopped)
++        return;
+     int64_t before_ns = mp_time_ns();
+-    int64_t timebase_ns = cm_time_to_ns(CMTimebaseGetTime(p->timebase));
++    int64_t timebase_ns = cm_time_to_ns(CMTimebaseGetTime(p->timebase)) - c->shift_ns;
+     double rate = CMTimebaseGetRate(p->timebase);
+     int64_t after_ns = mp_time_ns();
+     if (!avf_host_timebase_drifted(before_ns, timebase_ns, after_ns, rate,
+@@ -3389,8 +3552,120 @@ static void reseed_host_timebase_if_drifted(struct priv *p)
+         return;
+ 
+     int64_t now = mp_time_ns();
+-    CMTimebaseSetRateAndAnchorTime(p->timebase, 1.0, cm_time_from_ns(now),
++    CMTimebaseSetRateAndAnchorTime(p->timebase, 1.0, cm_time_from_ns(now + c->shift_ns),
++                                   source_time_for_mp_time(p, now));
++}
++
++// The timebase as the host clock has it: running from mp_time_ns() plus the
++// shift, or standing. Every write is forward or a stop, never behind what a
++// layer has shown.
++static void host_clock_apply(struct priv *p)
++{
++    struct avf_host_clock *c = &p->host_clock;
++    if (!p->timebase)
++        return;
++    int64_t now = mp_time_ns();
++    CMTimebaseSetRateAndAnchorTime(p->timebase, c->stopped ? 0.0 : 1.0,
++                                   cm_time_from_ns(c->stopped ? c->stopped_ns
++                                                              : now + c->shift_ns),
+                                    source_time_for_mp_time(p, now));
++    p->vsync_tb_checked_ns = 0;
++}
++
++static int64_t host_clock_now(struct priv *p)
++{
++    struct avf_host_clock *c = &p->host_clock;
++    return c->stopped ? c->stopped_ns : mp_time_ns() + c->shift_ns;
++}
++
++static void host_ring_clear(struct priv *p)
++{
++    for (int i = 0; i < p->host_ring_n; i++)
++        mp_image_unrefp(&p->host_ring[i].img);
++    p->host_ring_n = 0;
++}
++
++// The frame on screen among those handed over (-1: none of them).
++static int host_ring_shown(struct priv *p)
++{
++    int64_t stamps[AVF_HOST_RING];
++    for (int i = 0; i < p->host_ring_n; i++)
++        stamps[i] = p->host_ring[i].stamp_ns;
++    return avf_host_ring_shown(stamps, p->host_ring_n, host_clock_now(p));
++}
++
++// A frame went to the layer: kept until another has replaced it on screen
++// (the layer holds its buffer that long anyway).
++static void host_ring_push(struct priv *p, struct mp_image *img, int64_t stamp_ns)
++{
++    int64_t now = host_clock_now(p);
++    int shown = host_ring_shown(p), keep = 0;
++    for (int i = 0; i < p->host_ring_n; i++) {
++        if (p->host_ring[i].stamp_ns > now || i == shown) {
++            p->host_ring[keep++] = p->host_ring[i];
++        } else {
++            mp_image_unrefp(&p->host_ring[i].img);
++        }
++    }
++    if (keep == AVF_HOST_RING) {
++        mp_image_unrefp(&p->host_ring[0].img);
++        memmove(&p->host_ring[0], &p->host_ring[1],
++                (AVF_HOST_RING - 1) * sizeof(p->host_ring[0]));
++        keep--;
++    }
++    p->host_ring_n = keep;
++    struct mp_image *ref = img ? mp_image_new_ref(img) : NULL;
++    if (ref) {
++        p->host_ring[keep].img = ref;
++        p->host_ring[keep].stamp_ns = stamp_ns;
++        p->host_ring_n = keep + 1;
++    }
++}
++
++static void host_clock_pause(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct avf_host_clock *c = &p->host_clock;
++    if (c->stopped || !p->timebase)
++        return;
++    int64_t now = mp_time_ns() + c->shift_ns;
++    int64_t at = avf_host_clock_stop(c, now, p->host_step_pending);
++    host_clock_apply(p);
++    MP_VERBOSE(vo, "host clock: stopped, %.1f ms of frames queued%s\n",
++               (c->last_stamp_ns > at ? c->last_stamp_ns - at : 0) / 1e6,
++               at != now ? " (on the frame step's frame)" : "");
++    p->host_step_pending = false;
++}
++
++static void host_clock_resume(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct avf_host_clock *c = &p->host_clock;
++    if (!c->stopped || !p->timebase)
++        return;
++    avf_host_clock_start(c, mp_time_ns());
++    host_clock_apply(p);
++    p->host_resume_end_ns = c->fresh ? 0 : p->host_queue_end_ns;
++    MP_VERBOSE(vo, "host clock: running, shift %.1f ms\n", c->shift_ns / 1e6);
++}
++
++static void host_clock_reset(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct avf_host_clock *c = &p->host_clock;
++    host_ring_clear(p);
++    p->host_step_pending = false;
++    p->host_queue_end_ns = p->host_resume_end_ns = 0;
++    if (!p->timebase)
++        return;
++    reseed_host_timebase_if_drifted(p);
++    int64_t now = mp_time_ns() + c->shift_ns;
++    int64_t to = avf_host_clock_reset(c, now);
++    if (to) {
++        host_clock_apply(p);
++        MP_VERBOSE(vo, "host clock: moved %.1f ms past the frames of before the reset\n",
++                   (to - (c->stopped ? to - 1 : now)) / 1e6);
++    }
+ }
+ 
+ // --- avf host present stamp (host-testable; keep freestanding) ---
+@@ -4094,7 +4369,8 @@ static int64_t vsync_snap_frame(struct vo *vo, int64_t target_ns)
+         int64_t before = mp_time_ns();
+         int64_t tb = cm_time_to_ns(CMTimebaseGetTime(p->timebase));
+         int64_t after = mp_time_ns();
+-        p->vsync_tb_offset_ns = tb - (before + (after - before) / 2);
++        p->vsync_tb_offset_ns = tb - (before + (after - before) / 2) -
++                                p->host_clock.shift_ns;
+         p->vsync_tb_checked_ns = now;
+     }
+     avf_phase_add(&st->prep, vsync_mod(now - vsync, period), period);
+@@ -5286,7 +5562,7 @@ static void update_avfoundation_options(struct vo *vo)
+         old_after != p->opts->osd_after_video || old_ahead != p->opts->osd_slots_ahead ||
+         old_queue_lead_ms != p->opts->queue_lead_ms || old_restart != p->opts->restart_frames)
+         subref_switches(vo, "changed");
+-    vo->pause_with_frame = p->opts->restart_frames;
++    vo->pause_with_frame = p->opts->restart_frames || p->presentation_host;
+ 
+     if (old_queue_lead_ms != p->opts->queue_lead_ms)
+         vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1, 2);
+@@ -5415,7 +5691,8 @@ static void wait_for_renderer_ready(struct priv *p, AVSampleBufferDisplayLayer *
+     dispatch_release(ready);
+ }
+ 
+-static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_host_ns)
++static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_host_ns,
++                                                 bool untimed)
+ {
+     struct priv *p = vo->priv;
+     if (display_layer_needs_recovery(p->displayLayer))
+@@ -5433,9 +5710,7 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+     // rates the renderer's queue fills long before frames are due. Pace to
+     // the drain rate by waiting until shortly before the deadline (#1484).
+     int64_t start = mp_time_ns();
+-    int64_t give_up = present_host_ns > 0
+-        ? present_host_ns - MP_TIME_MS_TO_NS(4)
+-        : start + MP_TIME_MS_TO_NS(2);
++    int64_t give_up = avf_ready_give_up_ns(start, present_host_ns, untimed);
+ 
+     if (give_up <= start) {
+         MP_VERBOSE(vo, "Display layer not ready %.2f ms before PTS; dropping frame\n",
+@@ -8602,7 +8877,7 @@ static void restart_stamp(struct vo *vo)
+     if (moved == old)
+         return;
+     p->next_present_host_ns = moved;
+-    p->last_host_present_ns = moved;
++    p->host_clock.last_stamp_ns = moved + p->host_clock.shift_ns;
+     if (p->vsync_frame_snapped)
+         p->vsync_frame_stamp_ns += moved - old;
+     p->restart_moved++;
+@@ -9197,6 +9472,7 @@ static int preinit(struct vo *vo)
+ 
+     p->presentation_host = p->opts->presentation == AVF_PRESENTATION_HOST;
+     reset_media_timing(p);
++    p->host_clock = (struct avf_host_clock){.fresh = true};
+     if (p->presentation_host) {
+         // mp_time_ns() and the CoreMedia host clock advance together on
+         // Apple platforms, so a rate-1.0 timebase seeded with mp_time makes
+@@ -9286,7 +9562,10 @@ static int preinit(struct vo *vo)
+     });
+     vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1, 2);
+     vo_set_queue_slack(vo, MP_TIME_MS_TO_NS(p->opts->queue_slack_ms));
+-    vo->pause_with_frame = p->opts->restart_frames;
++    // Host mode stops its clock with a pause: the first frame after a
++    // resume must not be drawn as if still paused (shown at once, ahead of
++    // the frames queued).
++    vo->pause_with_frame = p->opts->restart_frames || p->presentation_host;
+     restart_window(vo, "start");
+     p->ready_queue = dispatch_queue_create("avfoundation ready",
+         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+@@ -9703,6 +9982,10 @@ static bool enqueue_video_sample(struct vo *vo, CMSampleBufferRef buf)
+ 
+     sample_buffer_renderer_enqueue(p->displayLayer, buf);
+     p->last_video_enqueue_ns = mp_time_ns();
++    if (p->presentation_host) {
++        host_ring_push(p, p->next_image,
++                       cm_time_to_ns(CMSampleBufferGetPresentationTimeStamp(buf)));
++    }
+     subref_note_video(vo, buf);
+     return true;
+ }
+@@ -9877,7 +10160,8 @@ static void flip_page(struct vo *vo)
+         int64_t ready_start = mp_time_ns();
+         bool snapped = p->vsync_frame_snapped, handed = false;
+         int64_t ready_wait = 0, hand_ns = 0;
+-        if (video_buf && wait_until_ready_for_more_media_data(vo, p->next_present_host_ns)) {
++        if (video_buf && wait_until_ready_for_more_media_data(vo, p->next_present_host_ns,
++                                                              p->next_untimed)) {
+             ready_wait = mp_time_ns() - ready_start;
+             if (!p->presentation_host)
+                 update_media_timebase_for_frame(vo);
+@@ -9959,6 +10243,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     mp_image_unrefp(&p->next_image);
+ 
+     p->next_restart = false;
++    p->next_host_stamp_valid = false;
++    p->next_untimed = false;
+     if (!frame->current || (frame->repeat && !frame->redraw)) {
+         p->next_pts = MP_NOPTS_VALUE;
+         p->next_present_host_ns = mp_time_ns();
+@@ -9967,6 +10253,20 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+         return true;
+     }
+ 
++    // Host mode: how the frame is stamped ("avf host clock"), and which
++    // picture a redraw draws while the clock stands: the one on screen.
++    struct vo_frame host_frame = *frame;
++    enum avf_host_frame host_kind = AVF_HOST_TIMED;
++    if (p->presentation_host) {
++        host_kind = avf_host_frame_kind(&p->host_clock, frame->pts > 0, frame->redraw,
++                                        frame->still, p->ahead_replay);
++        int shown = host_kind == AVF_HOST_SCREEN && !p->ahead_replay
++                  ? host_ring_shown(p) : -1;
++        if (shown >= 0)
++            host_frame.current = p->host_ring[shown].img;
++        frame = &host_frame;
++    }
++
+     p->next_image = mp_image_new_ref(frame->current);
+     if (!p->next_image)
+         return false;
+@@ -10025,16 +10325,45 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+             }
+             p->next_present_host_ns = vsync_snap_frame(vo, p->next_present_host_ns);
+         }
+-        // Queue slack lets a frame be stamped that much further ahead. A
+-        // frame a skip leaves out is not sent, so its stamp is not the last.
+-        if (!p->vsync_frame_unsent) {
++        struct avf_host_clock *c = &p->host_clock;
++        bool timed = frame->pts > 0 && !frame->redraw && !frame->still;
++        if (c->stopped && host_kind != AVF_HOST_TIMED) {
++            // Shown now, or (a late subtitle for a frame still queued) right
++            // after the newest frame.
++            if (host_kind == AVF_HOST_AFTER) {
++                p->next_host_stamp_ns = ++c->last_stamp_ns;
++            } else {
++                p->next_host_stamp_ns = avf_host_clock_show(c, host_kind);
++                host_clock_apply(p);
++            }
++            p->next_host_stamp_valid = true;
++        } else if (!p->vsync_frame_unsent) {
++            // Queue slack lets a frame be stamped that much further ahead. A
++            // frame a skip leaves out is not sent, so its stamp is not the last.
+             p->next_present_host_ns = avf_host_present_ns(
+-                p->last_host_present_ns, p->next_present_host_ns,
++                c->last_stamp_ns ? c->last_stamp_ns - c->shift_ns : 0,
++                p->next_present_host_ns,
+                 MP_TIME_MS_TO_NS(p->opts->queue_lead_ms + p->opts->queue_slack_ms) +
+                 AVF_HOST_PRESENT_SLACK_NS);
+-            p->last_host_present_ns = p->next_present_host_ns;
++            c->last_stamp_ns = p->next_present_host_ns + c->shift_ns;
++            if (timed) {
++                c->fresh = false;
++                // 0 when the sound and the picture resumed as one; the time
++                // the sound took to start otherwise.
++                if (p->host_resume_end_ns) {
++                    MP_VERBOSE(vo, "host clock: the first frame after the resume is stamped "
++                               "%+.1f ms from the end of the frames queued\n",
++                               (c->last_stamp_ns - p->host_resume_end_ns) / 1e6);
++                    p->host_resume_end_ns = 0;
++                }
++                p->host_queue_end_ns = c->last_stamp_ns +
++                                       (frame->duration > 0 ? frame->duration : 0);
++            }
+         }
++        p->host_step_pending = !c->stopped && frame->still && !frame->redraw;
+     }
++    p->next_untimed = !(frame->pts > 0) || frame->redraw || frame->still ||
++                      p->next_host_stamp_valid || p->vsync_paused;
+     p->next_media_pts_valid = media_pts_is_valid(pts);
+     // A redraw shows the frame already up again, whose stamp it keeps.
+     bool restamp = p->next_media_pts_valid && !p->presentation_host &&
+@@ -10123,6 +10452,7 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
+     p->ahead_last_pts = MP_NOPTS_VALUE;
+     osd_cadence_reset(&p->ahead_cadence);
+     mp_image_unrefp(&p->ahead_shown_image);
++    host_ring_clear(p);
+     clear_subtitle_state(vo);
+     sync_osd_layer_frame(vo);
+ 
+@@ -10145,6 +10475,7 @@ static void uninit(struct vo *vo)
+ 
+     mp_image_unrefp(&p->next_image);
+     mp_image_unrefp(&p->ahead_shown_image);
++    host_ring_clear(p);
+     // Drop what is queued but keep the displayed images; clear_osd_layer
+     // explains why. The host hides the display layer before it leaves the
+     // tree, and release_osd_layer below does the same for the OSD layer.
+@@ -10308,10 +10639,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         p->vsync_last_lead_ns = 0;
+         p->rec_prev_shown = 0;
+         p->rec_flip_return_ns = 0;
+-        if (p->presentation_host && p->timebase) {
+-            // Fresh host-time samples arrive with future timestamps; the
+-            // free-running timebase needs no correction.
+-            reseed_host_timebase_if_drifted(p);
++        if (p->presentation_host) {
++            // The clock goes past what was stamped before the reset, so the
++            // frames after it are stamped at their planned times.
++            host_clock_reset(vo);
+         } else if (p->timebase) {
+             CMTimebaseSetTime(p->timebase, cm_time_from_ns(0));
+             CMTimebaseSetRate(p->timebase, 0.0);
+@@ -10325,8 +10656,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     case VOCTRL_PAUSE:
+         subref_end_stretch(vo, mp_time_ns(), " (paused)");
+         p->vsync_paused = true;
+-        if (!p->presentation_host)
++        if (p->presentation_host) {
++            host_clock_pause(vo);
++        } else {
+             set_media_timebase_paused(vo, true);
++        }
+         ahead_set_paused(p, true);
+         return VO_TRUE;
+     case VOCTRL_RESUME:
+@@ -10336,8 +10670,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         p->vsync_paused = false;
+         avf_vsync_snap_unlock(&p->vsync_snap);
+         p->vsync_stats.have_prev = false;
+-        if (!p->presentation_host)
++        if (p->presentation_host) {
++            host_clock_resume(vo);
++        } else {
+             set_media_timebase_paused(vo, false);
++        }
+         ahead_set_paused(p, false);
+         return VO_TRUE;
+     case VOCTRL_UPDATE_RENDER_OPTS:

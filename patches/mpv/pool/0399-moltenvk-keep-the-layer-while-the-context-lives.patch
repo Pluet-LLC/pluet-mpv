@@ -1,0 +1,43 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:20:00 +0000
+Subject: [PATCH] vulkan/moltenvk: keep the embedder's layer for as long as
+ the context lives
+
+The CAMetalLayer comes as a bare pointer (--wid) and is read on the VO
+thread for every frame: its size, whether it is hidden, its headroom. An
+embedder that let go of its view while the player was still closing left
+those reads on a freed object. The context retains it and releases it in
+uninit.
+---
+ video/out/vulkan/context_moltenvk.m | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/video/out/vulkan/context_moltenvk.m b/video/out/vulkan/context_moltenvk.m
+index 89cb643..3de7944 100644
+--- a/video/out/vulkan/context_moltenvk.m
++++ b/video/out/vulkan/context_moltenvk.m
+@@ -62,6 +62,10 @@ static void moltenvk_uninit(struct ra_ctx *ctx)
+     struct priv *p = ctx->priv;
+     ra_vk_ctx_uninit(ctx);
+     mpvk_uninit(&p->vk);
++    if (p->layer) {
++        CFRelease((__bridge CFTypeRef)p->layer);
++        p->layer = nil;
++    }
+ }
+ 
+ // Presentation gate: the embedding app hides the CAMetalLayer while the
+@@ -120,7 +124,13 @@ static bool moltenvk_init(struct ra_ctx *ctx)
+     if (!mpvk_init(vk, ctx, VK_EXT_METAL_SURFACE_EXTENSION_NAME))
+         goto fail;
+ 
++    // The layer is the embedder's, handed over as a bare pointer (--wid), and
++    // read on the VO thread for every frame (its size, whether it is hidden,
++    // its headroom): kept for as long as this context lives, so an embedder
++    // that lets go of its view while the player is still closing does not
++    // leave those reads on a freed object.
+     p->layer = (__bridge CAMetalLayer *)(intptr_t)ctx->vo->opts->WinID;
++    CFRetain((__bridge CFTypeRef)p->layer);
+     p->was_hidden = p->layer.hidden;
+ 
+     VkMetalSurfaceCreateInfoEXT info = {

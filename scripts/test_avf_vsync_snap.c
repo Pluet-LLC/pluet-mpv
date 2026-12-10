@@ -644,8 +644,13 @@ static int pace_cases(void)
     } cases[] = {
         // name, map, start, most moves, most windows with 4+ drops in all
         // and in a row, most frames dropped in four hours (of 345,600)
-        {"1st gen from its default", map_lr, 0.05, 1, 0, 0, 0, 40},
-        {"2nd gen from the default", map_master, 0.42, -1, 0, 0, 0, 2},
+        {"1st gen from 0.05", map_lr, 0.05, 1, 0, 0, 0, 40},
+        {"2nd gen from 0.42", map_master, 0.42, -1, 0, 0, 0, 2},
+        // Where every device starts at 23.976 Hz (avf_vsync_pace_first()):
+        // 6.5 ms before the 1st generation's band, which this model's late
+        // enqueues (a frame in 200, up to 8 ms late) reach now and then.
+        {"1st gen from the common start", map_lr, 0.30, -1, 2, 0, 0, 40},
+        {"2nd gen from the common start", map_master, 0.30, -1, 0, 0, 0, 2},
         {"1st gen from the middle (0.42)", map_lr, 0.42, -1, 14, 2, 1, 250},
         {"1st gen from inside its band (0.57)", map_lr, 0.57, -1, 14, 3, 2, 250},
         {"2nd gen from inside its band (0.05)", map_master, 0.05, -1, 14, 3, 2, 300},
@@ -653,6 +658,7 @@ static int pace_cases(void)
     };
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
         struct avf_vsync_pace s = {0};
+        uint64_t rng = rng_state;
         avf_vsync_pace_start(&s, cases[c].start, cases[c].dir);
         struct pace_run r = pace_run(&s, cases[c].map, 2880);
         double left = cases[c].map(r.final_ms);
@@ -676,6 +682,9 @@ static int pace_cases(void)
         struct pace_run r2 = pace_run(&again, cases[c].map, 720);
         snprintf(what, sizeof(what), "pace %s: the saved point holds", cases[c].name);
         check(r2.moves == 0 && again.held, what);
+        // The cases after the added ones see the same noise as without them.
+        if (strstr(cases[c].name, "common start"))
+            rng_state = rng;
     }
 
     // With build 48's late tail (a frame in 50, 4 to 20 ms late) no point
@@ -913,68 +922,75 @@ static int pace_cases(void)
                sum[1] / 300.0, first[1] / 300.0, over[1]);
         check(sum[1] * 3 < sum[0] * 2 && over[1] * 3 < over[0], "pace 59.94: the search leaves the bad point "
               "though a frame is late in nearly every window");
-        // From where it starts there (0352).
+        // From where every device starts there (one start for a display mode,
+        // no table by model): clean on this TV at 59.94 and at 50 Hz, as it
+        // was measured.
         {
             long d = 0;
             int m = 0, minute = 0, dir = 0, early = 0;
             for (int k = 0; k < 300; k++) {
                 struct avf_vsync_pace t = {0};
-                avf_vsync_pace_start(&t, avf_vsync_pace_first(true, 16683000, &dir), dir);
+                avf_vsync_pace_start(&t, avf_vsync_pace_first(16683000, &dir), dir);
                 d += pace_run60(&t, 60, 4, true, &m, &minute);
                 early += minute;
             }
-            printf("59.94 on the 1st generation from its own start: %.1f a run (%.1f), all beside "
+            printf("59.94 on the 1st generation from the common start: %.1f a run (%.1f), all beside "
                    "late frames\n", d / 300.0, early / 300.0);
-            check(dir == 1 && m == 0 && d * 4 < sum[0], "pace 59.94: the 1st generation's start is clean");
-            check(avf_vsync_pace_first(true, 41709000, &dir) == 0.05 && dir == 1 &&
-                  avf_vsync_pace_first(true, 20000000, &dir) == 0.42 && dir == 1 &&
-                  avf_vsync_pace_first(false, 16683000, &dir) == 0.42 && dir == -1 &&
-                  avf_vsync_pace_first(false, 41709000, &dir) == 0.42 && dir == -1,
-                  "pace: every other start as it was");
-            // At 50 Hz: the old start, and what is saved inside and outside of
-            // what was measured clean.
+            check(dir == -1 && m == 0 && d * 4 < sum[0], "pace 59.94: the common start is clean on "
+                  "the 1st generation");
+            check(avf_vsync_pace_first(41709000, &dir) == 0.30 && dir == -1 &&
+                  avf_vsync_pace_first(41666667, &dir) == 0.30 &&
+                  avf_vsync_pace_first(40000000, &dir) == 0.30 &&
+                  avf_vsync_pace_first(33366667, &dir) == 0.30 &&
+                  avf_vsync_pace_first(20000000, &dir) == 0.42 && dir == -1 &&
+                  avf_vsync_pace_first(16683000, &dir) == 0.42 &&
+                  avf_vsync_pace_first(16666667, &dir) == 0.42 &&
+                  avf_vsync_pace_first(8333333, &dir) == 0.42,
+                  "pace: one start for a display mode, whatever the device");
+            // At 50 Hz: from the 1st generation's band, and from the start.
             {
                 long m[2] = {0}, f[2] = {0};
                 int kept = 0;
                 for (int k = 0; k < 400; k++) {
                     struct avf_vsync_pace t = {0};
-                    double at = k & 1 ? avf_vsync_pace_first(true, 20000000, &dir) : 0.05;
+                    double at = k & 1 ? avf_vsync_pace_first(20000000, &dir) : 0.05;
                     avf_vsync_pace_start(&t, at, 1);
                     pace_run50(&t, &m[k & 1], &f[k & 1]);
                     kept += (k & 1) && t.phase == at;
                 }
                 printf("50 on the 1st generation, 200 runs of 5 min: drops a run from 0.05 %.1f (first "
-                       "minute %.1f), from its start %.1f (%.1f), kept %d\n", f[0] / 200.0,
+                       "minute %.1f), from the common start %.1f (%.1f), kept %d\n", f[0] / 200.0,
                        m[0] / 200.0, f[1] / 200.0, m[1] / 200.0, kept);
                 check(f[1] == 0 && kept == 200 && m[0] > 200 * 20,
-                      "pace 50: the 1st generation's start is clean");
-                check(!avf_vsync_pace_saved(true, 20000000, 0) &&
-                      !avf_vsync_pace_saved(true, 20000000, 7 / 24.0) &&
-                      !avf_vsync_pace_saved(true, 20000000, 0.30) &&
-                      !avf_vsync_pace_saved(true, 20000000, 19 / 24.0) &&
-                      !avf_vsync_pace_saved(true, 20000000, 23 / 24.0) &&
-                      avf_vsync_pace_saved(true, 20000000, 8 / 24.0) &&
-                      avf_vsync_pace_saved(true, 20000000, 0.42) &&
-                      avf_vsync_pace_saved(true, 20000000, 18 / 24.0) &&
-                      avf_vsync_pace_saved(false, 20000000, 0.05) &&
-                      avf_vsync_pace_first(false, 20000000, &dir) == 0.42 && dir == -1 &&
-                      avf_vsync_pace_first(true, 20833333, &dir) == 0.05 &&
-                      avf_vsync_pace_first(true, 33366667, &dir) == 0.05,
-                      "pace 50: only what was measured to drop is left out, there and on that TV");
+                      "pace 50: the common start is clean on the 1st generation");
             }
-            // 29.97 and 25 fps on 59.94 and 60 Hz too: it is the refresh that
-            // says. What was held or left at the points that drop there is not
-            // taken up again; everything else that was saved is.
-            check(avf_vsync_pace_first(true, 16666667, &dir) == 0.25 &&
-                  !avf_vsync_pace_saved(true, 16683000, 0.05) &&
-                  !avf_vsync_pace_saved(true, 16666667, 4 / 24.0) &&
-                  avf_vsync_pace_saved(true, 16683000, 5 / 24.0) &&
-                  avf_vsync_pace_saved(true, 16683000, 0.25) &&
-                  avf_vsync_pace_saved(true, 16683000, 0) &&
-                  !avf_vsync_pace_saved(true, 20000000, 0.05) &&
-                  avf_vsync_pace_saved(true, 41709000, 0.05) &&
-                  avf_vsync_pace_saved(false, 16683000, 0.05),
-                  "pace: a saved point that drops on the 1st generation at 60 Hz is not taken up");
+        }
+        // A window at another cadence than one frame per refresh (29.97 on
+        // 59.94): a frame that comes a refresh early there is no drop, so a
+        // clean one says nothing of the point; one with drops still does.
+        {
+            struct avf_vsync_pace t = {0};
+            avf_vsync_pace_start(&t, 0.05, -1);
+            struct avf_pace_window w = {.steady = true, .len_s = 5, .shown = 150,
+                                        .off_cadence = true};
+            int ex;
+            for (int k = 0; k < 400; k++)
+                avf_vsync_pace_judge(&t, &w, &ex);
+            check(!t.held && t.frames == 0 && t.rate[avf_vsync_pace_bin(0.05)] < 0,
+                  "pace: clean windows at two refreshes a frame do not make a point held");
+            w.off_cadence = false;
+            for (int k = 0; k < 400; k++)
+                avf_vsync_pace_judge(&t, &w, &ex);
+            check(t.held, "pace: (at one frame per refresh they do)");
+            struct avf_vsync_pace bad = {0};
+            avf_vsync_pace_start(&bad, 0.05, -1);
+            w = (struct avf_pace_window){.steady = true, .len_s = 5, .shown = 140, .dropped = 10,
+                                         .drop_marks = 1, .drop_at_s = {2}, .drop_n = {10},
+                                         .off_cadence = true};
+            int moved = 0;
+            for (int k = 0; k < 4 && !moved; k++)
+                moved = avf_vsync_pace_judge(&bad, &w, &ex) == 1;
+            check(moved && bad.phase != 0.05, "pace: drops at two refreshes a frame still move the point");
         }
         // A clean device whose leads change as often keeps its point.
         int kept = 0, moved = 0, minute = 0;
@@ -989,9 +1005,10 @@ static int pace_cases(void)
         rng_state = rng;
     }
 
-    // The pace file: only "pace2" lines are read; a save keeps the other
-    // modes' pace2 lines, replaces this mode's and drops pace1 lines (next4's
-    // points, walked off clean ones on subtitle drops).
+    // The pace file: only "pace3" lines are read; a save keeps the other
+    // modes' pace3 lines, replaces this mode's and drops pace1 lines (next4's
+    // points, walked off clean ones on subtitle drops) and pace2 lines (points
+    // taken as clean at two refreshes a frame).
     {
         const int64_t p24 = 41709000;
         struct avf_vsync_pace held = {0};
@@ -1004,41 +1021,44 @@ static int pace_cases(void)
         snprintf(line, sizeof(line), "pace1 41709 %s\n", state);
         check(!avf_vsync_pace_file_line(line, &us, &st), "pace file: a pace1 line is refused");
         snprintf(line, sizeof(line), "pace2 41709 %s\n", state);
+        check(!avf_vsync_pace_file_line(line, &us, &st), "pace file: a pace2 line is refused");
+        snprintf(line, sizeof(line), "pace3 41709 %s\n", state);
         check(avf_vsync_pace_file_line(line, &us, &st) && us == 41709 &&
               avf_vsync_pace_file_same_mode(us, p24) &&
               !avf_vsync_pace_file_same_mode(us, 16666667),
-              "pace file: a pace2 line is read, for its own mode");
+              "pace file: a pace3 line is read, for its own mode");
 
         FILE *in = tmpfile(), *out = tmpfile();
         check(in && out, "pace file: temporary files");
         if (in && out) {
             fprintf(in, "pace1 41709 %s\n", state);
             fprintf(in, "pace1 16667 %s\n", state);
-            fprintf(in, "pace2 16667 %s\n", state);
+            fprintf(in, "pace2 41709 %s\n", state);
+            fprintf(in, "pace3 16667 %s\n", state);
             fprintf(in, "something else\n");
             rewind(in);
             struct avf_vsync_pace got = {0};
             check(!avf_vsync_pace_file_read(in, p24, &got),
-                  "pace file: a file with only a pace1 line for the mode gives nothing");
+                  "pace file: a file with only pace1 and pace2 lines for the mode gives nothing");
             rewind(in);
             struct avf_vsync_pace now = {0};
             avf_vsync_pace_start(&now, 0.42, -1);
             avf_vsync_pace_file_write(in, out, p24, &now);
             rewind(out);
-            int pace1 = 0, pace2 = 0, other = 0;
+            int old = 0, pace3 = 0, other = 0;
             while (fgets(line, sizeof(line), out)) {
-                pace1 += strncmp(line, "pace1 ", 6) == 0;
-                pace2 += strncmp(line, "pace2 ", 6) == 0;
+                old += strncmp(line, "pace1 ", 6) == 0 || strncmp(line, "pace2 ", 6) == 0;
+                pace3 += strncmp(line, "pace3 ", 6) == 0;
                 other += strncmp(line, "pace", 4) != 0;
             }
-            check(pace1 == 0 && pace2 == 2 && other == 0,
-                  "pace file: a save keeps only pace2 lines, one per mode");
+            check(old == 0 && pace3 == 2 && other == 0,
+                  "pace file: a save keeps only pace3 lines, one per mode");
             rewind(out);
             check(avf_vsync_pace_file_read(out, p24, &got) && fabs(got.phase - 0.42) < 1e-9 &&
                   !got.held, "pace file: the saved line reads back");
             rewind(out);
             check(avf_vsync_pace_file_read(out, 16666667, &got) && got.held,
-                  "pace file: the other mode's pace2 line is kept");
+                  "pace file: the other mode's pace3 line is kept");
         }
         if (in)
             fclose(in);
@@ -2514,6 +2534,7 @@ int main(void)
                 .make_us = 2000000000, .wait_ms = (float)v, .over_us = (float)v,
                 .enq_ms = (float)v, .lead_ms = (float)v, .ready_ms = (float)v,
                 .slot = 1000000, .step = -1000000, .osd_ms = (float)v, .flags = 15,
+                .call_us = 2000000000,
             };
             int n = avf_rec_format(&f, 1 << 30, line, sizeof(line));
             longest = n > longest ? n : longest;
@@ -2525,11 +2546,19 @@ int main(void)
             };
             n = avf_rec_format_header(&h, line, sizeof(line));
             longest = n > longest ? n : longest;
+            struct avf_rec_layer l = {
+                .delay_ms = v, .shown = INT64_MAX, .optimized = INT64_MAX, .corrupted = INT64_MAX,
+                .link_avg_ms = v, .link_max_ms = v, .link_n = 1 << 30, .call_avg_us = v,
+                .call_max_us = v, .promise = k & 1,
+            };
+            n = avf_rec_format_layer(&l, line, sizeof(line));
+            longest = n > longest ? n : longest;
         }
         struct avf_rec_frame typical = {
             .serial = 131201, .w = 1920, .h = 1080, .pos_ms = 5529612, .type = 2,
             .gap_ms = 2.1f, .start_ms = 19.6f, .luma_us = 80, .make_us = 240, .wait_ms = 39.2f,
             .over_us = 30, .enq_ms = 17.52f, .lead_ms = 55.5f, .slot = 1, .step = 1,
+            .call_us = 85,
         };
         avf_rec_format(&typical, 7, line, sizeof(line));
         printf("recorder: longest line %d characters; a typical one:\n  %s\n", longest, line);

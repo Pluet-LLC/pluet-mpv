@@ -23,7 +23,7 @@ enum { AVQueuedSampleBufferRenderingStatusFailed = 2 };
 @implementation AVSampleBufferDisplayLayer
 @end
 
-struct vo { struct priv *priv; };
+struct vo { struct priv *priv; bool want_redraw; };
 static void __attribute__((format(printf, 2, 3))) MP_WARN(struct vo *vo, const char *f, ...) { (void)vo; (void)f; }
 static void __attribute__((format(printf, 2, 3))) MP_VERBOSE(struct vo *vo, const char *f, ...) { (void)vo; (void)f; }
 struct priv {
@@ -50,6 +50,8 @@ static void sample_buffer_renderer_flush(AVSampleBufferDisplayLayer *l)
 static void sample_buffer_renderer_enqueue(AVSampleBufferDisplayLayer *l, CMSampleBufferRef b)
 { l->queued[l->n++] = (int)(intptr_t)b; }
 static bool subref_on(struct vo *vo) { (void)vo; return false; }
+// 0397: a media-mode speed change still to come is dropped by a recovery.
+static void rate_switch_cancel(struct priv *p) { (void)p; }
 static void subref_note_osd(struct vo *vo, CMSampleBufferRef b, bool e, bool f)
 { (void)vo; (void)b; (void)e; (void)f; }
 static bool should_use_inline_osd_layer(struct priv *p) { return !p->composite; }
@@ -106,7 +108,7 @@ int main(void)
         for (int why = 0; why < 2; why++) {
             struct priv p = {.displayLayer = [AVSampleBufferDisplayLayer new],
                              .osdLayer = [AVSampleBufferDisplayLayer new]};
-            struct vo vo = {&p};
+            struct vo vo = {.priv = &p};
             check(frame(&vo) == 0, "no subtitle yet: nothing for the OSD layer");
             recover_display_layer(&vo, "test", true);
             check(frame(&vo) == 0, "a recovery before the first subtitle: still nothing");
@@ -115,8 +117,11 @@ int main(void)
             // Both ways in: the app active again, and a failed video layer.
             now_ns += 1000000000;
             p.displayLayer->failed = why == 1;
+            vo.want_redraw = false;
             recover_display_layer(&vo, "test", why == 0);
             check(p.osdLayer->n == 0, "the flush took it");
+            // 0396: nothing else would fill the layer again while paused.
+            check(vo.want_redraw, "a recovery asks for the picture again");
             check(frame(&vo) == 1 && p.osdLayer->n == 1, "the next frame carries it again");
             check(frame(&vo) == 0, "once");
             post(&p, 0);

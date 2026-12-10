@@ -1,0 +1,152 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:10:00 +0000
+Subject: [PATCH] vo_avfoundation: a frame the snap leaves out is a dropped
+ frame, and is not drawn again
+
+When the picture has to step a refresh (the drift between the sound and the
+display) the snap leaves a frame out. It was not counted: the player's
+dropped-frame count stayed at zero through every step. And it became the
+frame a redraw or a late subtitle draws on, so anything that redrew within
+that frame's time (a subtitle arriving late, the OSD, a pause) put the frame
+that had been left out on screen after all, after the one that followed it
+in the queue was already stamped.
+
+The frame is counted (vo_increment_drop_count()), and a redraw of it draws
+the last frame that was sent.
+
+scripts/test_avf_host_clock.sh: which picture a draw uses.
+---
+ video/out/vo_avfoundation.m | 59 ++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 51 insertions(+), 8 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 30eb3d1..c8f8dd4 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -2291,6 +2291,25 @@ static int avf_host_ring_shown(const int64_t *stamps, int n, int64_t now_ns)
+     return at;
+ }
+ 
++// Which picture a draw uses. A frame a skip left out (left_out: the core
++// has it as its current frame, and asks for it again on a redraw or after a
++// pause) was never sent, and sending it then would undo the skip: the last
++// frame sent is drawn in its place. A redraw while the clock stands draws
++// the frame on screen (avf_host_frame_kind()).
++enum {
++    AVF_HOST_PICTURE_OWN = 0,
++    AVF_HOST_PICTURE_SHOWN,     // the frame on screen
++    AVF_HOST_PICTURE_SENT,      // the last frame sent
++};
++
++static int avf_host_frame_picture(enum avf_host_frame kind, bool replay, bool left_out,
++                                  bool have_shown, bool have_sent)
++{
++    if (kind == AVF_HOST_SCREEN && !replay && have_shown)
++        return AVF_HOST_PICTURE_SHOWN;
++    return left_out && have_sent ? AVF_HOST_PICTURE_SENT : AVF_HOST_PICTURE_OWN;
++}
++
+ // A frame shown at once (a seek or a frame step while paused, a redraw) has
+ // no time to be ready by. A flush leaves a layer refusing samples for a
+ // moment, and such a frame was given up 4 ms before a time it does not have:
+@@ -2654,6 +2673,8 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     bool next_untimed;
+     // The last frame drawn was a frame step's: a pause shows it.
+     bool host_step_pending;
++    // The frame a skip left out last (vo_frame.frame_id; 0: none).
++    uint64_t unsent_frame_id;
+     // Where the frames handed over end (the last stamp plus its duration),
+     // and that at the last resume, for the log.
+     int64_t host_queue_end_ns, host_resume_end_ns;
+@@ -3655,6 +3676,7 @@ static void host_clock_reset(struct vo *vo)
+     struct avf_host_clock *c = &p->host_clock;
+     host_ring_clear(p);
+     p->host_step_pending = false;
++    p->unsent_frame_id = 0;
+     p->host_queue_end_ns = p->host_resume_end_ns = 0;
+     if (!p->timebase)
+         return;
+@@ -10092,8 +10114,10 @@ static void flip_page(struct vo *vo)
+     // enqueued, the pacing slot left as the frame before set it. Its
+     // subtitles are still taken from the renderer (so the ahead renderer's
+     // requests and releases stay in step), and a change due on it stays
+-    // pending (osd_needs_enqueue) for the next frame. It stays the frame
+-    // shown for a redraw (a pause straight after has a picture).
++    // pending (osd_needs_enqueue) for the next frame. It is a frame the
++    // viewer did not see, and counts as dropped; a redraw draws the last
++    // frame sent (draw_frame()).
++    bool sent = false;
+     if (p->next_image && p->vsync_frame_unsent) {
+         if (p->ahead.started) {
+             ahead_present(vo);
+@@ -10102,6 +10126,7 @@ static void flip_page(struct vo *vo)
+         }
+         p->vsync_frame_unsent = false;
+         p->vsync_frame_snapped = false;
++        vo_increment_drop_count(vo, 1);
+     } else if (p->next_image) {
+         CMSampleBufferRef osd_buf = NULL;
+         bool osd_needed = false;
+@@ -10181,6 +10206,7 @@ static void flip_page(struct vo *vo)
+             }
+             handed = true;
+         }
++        sent = handed;
+         if (p->rec_cur && snapped) {
+             if (p->vsync_pace_until_ns) {
+                 p->rec_cur->wait_ms = (p->vsync_pace_until_ns - p->vsync_pace_planned_at_ns) / 1e6;
+@@ -10227,11 +10253,13 @@ static void flip_page(struct vo *vo)
+         report_ahead_perf(vo);
+     }
+ 
+-    if (p->next_image) {
++    // The frame a late subtitle is drawn on again: the last one sent.
++    if (p->next_image && sent) {
+         mp_image_unrefp(&p->ahead_shown_image);
+         p->ahead_shown_image = p->next_image;
+         p->next_image = NULL;
+     }
++    mp_image_unrefp(&p->next_image);
+     p->rec_cur = NULL;
+     p->rec_flip_return_ns = mp_time_ns();
+ }
+@@ -10258,12 +10286,25 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     struct vo_frame host_frame = *frame;
+     enum avf_host_frame host_kind = AVF_HOST_TIMED;
+     if (p->presentation_host) {
+-        host_kind = avf_host_frame_kind(&p->host_clock, frame->pts > 0, frame->redraw,
+-                                        frame->still, p->ahead_replay);
+-        int shown = host_kind == AVF_HOST_SCREEN && !p->ahead_replay
+-                  ? host_ring_shown(p) : -1;
+-        if (shown >= 0)
++        // The frame a skip left out is not drawn again: the last one sent is.
++        bool left_out = frame->frame_id && frame->frame_id == p->unsent_frame_id;
++        if (left_out && p->host_ring_n) {
++            host_frame.redraw = host_frame.still = true;
++            host_frame.pts = 0;
++        }
++        host_kind = avf_host_frame_kind(&p->host_clock, host_frame.pts > 0,
++                                        host_frame.redraw, host_frame.still,
++                                        p->ahead_replay);
++        int shown = host_ring_shown(p);
++        switch (avf_host_frame_picture(host_kind, p->ahead_replay, left_out, shown >= 0,
++                                       p->host_ring_n > 0)) {
++        case AVF_HOST_PICTURE_SHOWN:
+             host_frame.current = p->host_ring[shown].img;
++            break;
++        case AVF_HOST_PICTURE_SENT:
++            host_frame.current = p->host_ring[p->host_ring_n - 1].img;
++            break;
++        }
+         frame = &host_frame;
+     }
+ 
+@@ -10324,6 +10365,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+                 p->vsync_snap.cand = vsync_frame_candidate(vo, NULL);
+             }
+             p->next_present_host_ns = vsync_snap_frame(vo, p->next_present_host_ns);
++            if (p->vsync_frame_unsent)
++                p->unsent_frame_id = frame->frame_id;
+         }
+         struct avf_host_clock *c = &p->host_clock;
+         bool timed = frame->pts > 0 && !frame->redraw && !frame->still;

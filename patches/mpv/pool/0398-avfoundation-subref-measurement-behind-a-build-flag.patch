@@ -1,0 +1,156 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:10:00 +0000
+Subject: [PATCH] vo_avfoundation: the subtitle refresh measurement only in
+ builds that ask for it
+
+--avfoundation-subref-look and -subref-report (0312, 0322: a probe that
+reads on a background queue which surface each layer shows, with its
+tallies and log lines) are field instrumentation. Their code is compiled
+only with -DMPV_AVF_SUBREF=1; without it every entry point returns at once
+(the compiler drops the rest) and the two options are still accepted, so a
+configuration that names them keeps loading, and do nothing.
+
+A build with the flag should know that the measurement compares stamps with
+mp_time_ns(), which since 0391 differ by the host clock's shift after a
+pause or a seek.
+---
+ video/out/vo_avfoundation.m | 35 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 8a1f64d..abf2599 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -50,6 +50,16 @@
+ #import <TargetConditionals.h>
+ #include <os/lock.h>
+ #include <dispatch/dispatch.h>
++
++// The subtitle/frame refresh measurement (--avfoundation-subref-look and
++// -subref-report: a probe that reads on a background queue which surface
++// each layer shows, and its tallies and log lines) is field instrumentation,
++// not part of playback. It is compiled only into builds that ask for it
++// (-DMPV_AVF_SUBREF=1 in c_args/objc_args); elsewhere the two options are
++// still accepted, and do nothing.
++#ifndef MPV_AVF_SUBREF
++#define MPV_AVF_SUBREF 0
++#endif
+ #include <unistd.h>
+ #include <pthread/qos.h>
+ #import <IOSurface/IOSurfaceRef.h>
+@@ -8242,7 +8252,7 @@ - (instancetype)init
+ static bool subref_on(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+-    return p->opts->subref_look && mp_msg_test(vo->log, MSGL_V) &&
++    return MPV_AVF_SUBREF && p->opts->subref_look && mp_msg_test(vo->log, MSGL_V) &&
+            p->displayLayer && p->osdLayer;
+ }
+ 
+@@ -8288,6 +8298,8 @@ static int64_t subref_stamp(CMSampleBufferRef buf)
+ static void subref_model(struct vo *vo, const struct avf_subref_entry *v,
+                          struct avf_subref_entry *o)
+ {
++    if (!MPV_AVF_SUBREF)
++        return;
+     struct priv *p = vo->priv;
+     o->modeled = true;
+     int64_t vsync = 0;
+@@ -8325,6 +8337,8 @@ static void subref_model(struct vo *vo, const struct avf_subref_entry *v,
+ // The video layer was handed buf.
+ static void subref_note_video(struct vo *vo, CMSampleBufferRef buf)
+ {
++    if (!MPV_AVF_SUBREF)
++        return;
+     struct priv *p = vo->priv;
+     struct avf_subref *sr = &p->subref;
+     if (!subref_on(vo))
+@@ -8364,6 +8378,8 @@ static void subref_note_video(struct vo *vo, CMSampleBufferRef buf)
+ static void subref_note_osd(struct vo *vo, CMSampleBufferRef buf, bool enqueued,
+                             bool wants_flush)
+ {
++    if (!MPV_AVF_SUBREF)
++        return;
+     struct priv *p = vo->priv;
+     struct avf_subref *sr = &p->subref;
+     if (!subref_on(vo))
+@@ -8395,6 +8411,8 @@ static void subref_note_osd(struct vo *vo, CMSampleBufferRef buf, bool enqueued,
+ // Judge what a look saw: which frame and which subtitle the layers showed.
+ static void subref_judge_look(struct vo *vo, const struct avf_subref_seen *seen)
+ {
++    if (!MPV_AVF_SUBREF)
++        return;
+     struct priv *p = vo->priv;
+     struct avf_subref *sr = &p->subref;
+     const int64_t now = seen->at_ns;
+@@ -8473,6 +8491,8 @@ static void subref_judge_look(struct vo *vo, const struct avf_subref_seen *seen)
+ // is done, and ask for the next (one at a time).
+ static void subref_look(struct vo *vo)
+ {
++    if (!MPV_AVF_SUBREF)
++        return;
+     struct priv *p = vo->priv;
+     struct avf_subref *sr = &p->subref;
+     if (!subref_on(vo))
+@@ -8551,6 +8571,8 @@ static void subref_tag(struct priv *p, char *buf, size_t size)
+ // The switches, in words: at a VO's first frame and whenever one changes.
+ static void subref_switches(struct vo *vo, const char *why)
+ {
++    if (!MPV_AVF_SUBREF)
++        return;
+     struct priv *p = vo->priv;
+     if (!mp_msg_test(vo->log, MSGL_V))
+         return;
+@@ -8621,6 +8643,8 @@ static void subref_fmt_video(const struct avf_subref_tally *t, char *buf, size_t
+ // session's worst.
+ static void subref_end_stretch(struct vo *vo, int64_t now, const char *why)
+ {
++    if (!MPV_AVF_SUBREF)
++        return;
+     struct priv *p = vo->priv;
+     struct avf_subref *sr = &p->subref;
+     if (!sr->stretch_on)
+@@ -8674,6 +8698,8 @@ static void subref_end_stretch(struct vo *vo, int64_t now, const char *why)
+ // A start, a seek or an unpause: a stretch begins (and the one before ends).
+ static void subref_start_stretch(struct vo *vo, const char *kind)
+ {
++    if (!MPV_AVF_SUBREF)
++        return;
+     struct priv *p = vo->priv;
+     struct avf_subref *sr = &p->subref;
+     if (!subref_on(vo))
+@@ -8690,6 +8716,8 @@ static void subref_start_stretch(struct vo *vo, const char *kind)
+ // A flush (seek, stop): what was queued and not yet shown never shows.
+ static void subref_flushed(struct vo *vo)
+ {
++    if (!MPV_AVF_SUBREF)
++        return;
+     struct priv *p = vo->priv;
+     struct avf_subref *sr = &p->subref;
+     if (!p->timebase)
+@@ -8704,6 +8732,8 @@ static void subref_flushed(struct vo *vo)
+ // After each hand-over: the window's lines, and a stretch's end.
+ static void subref_tick(struct vo *vo)
+ {
++    if (!MPV_AVF_SUBREF)
++        return;
+     struct priv *p = vo->priv;
+     struct avf_subref *sr = &p->subref;
+     if (!subref_on(vo))
+@@ -8747,6 +8777,8 @@ static void subref_tick(struct vo *vo)
+ // the same counts.
+ static void subref_session(struct vo *vo, const char *when)
+ {
++    if (!MPV_AVF_SUBREF)
++        return;
+     struct priv *p = vo->priv;
+     struct avf_subref *sr = &p->subref;
+     if (!mp_msg_test(vo->log, MSGL_V))
+@@ -11147,6 +11179,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     // the video and subtitle layers show, and log how often they were on
+     // different refreshes (subref lines). -report: any change logs the session's line now (the
+     // app sets it before closing the player).
++    // (Both subref options: only in builds with MPV_AVF_SUBREF.)
+     {"subref-look", OPT_BOOL(subref_look)},
+     // Upstream 0056 ported onto 0307 (default no: as before): the first
+     // timed frames after the start, a seek or a resume wait for their own
