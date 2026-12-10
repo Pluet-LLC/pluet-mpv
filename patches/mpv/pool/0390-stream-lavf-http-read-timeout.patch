@@ -20,11 +20,11 @@ limit. The bytes and the place asked for are the same.
 
 test_http_parallel.sh (case 14).
 ---
- DOCS/man/options.rst   | 13 ++++++++++
- stream/http_parallel.c | 59 +++++++++++++++++++++++++++++++++++++++---
- stream/http_parallel.h |  5 ++++
- stream/stream_lavf.c   | 43 +++++++++++++++++++++++++-----
- 4 files changed, 111 insertions(+), 9 deletions(-)
+ DOCS/man/options.rst   | 13 ++++++++
+ stream/http_parallel.c | 69 ++++++++++++++++++++++++++++++++++++++++--
+ stream/http_parallel.h |  5 +++
+ stream/stream_lavf.c   | 43 ++++++++++++++++++++++----
+ 4 files changed, 121 insertions(+), 9 deletions(-)
 
 diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
 index 01a7a0d..1182d40 100644
@@ -51,7 +51,7 @@ index 01a7a0d..1182d40 100644
      Set AVOptions on streams opened with libavformat. Unknown or misspelled
      options are silently ignored. (They are mentioned in the terminal output
 diff --git a/stream/http_parallel.c b/stream/http_parallel.c
-index 2a9ce34..dbf0109 100644
+index 2a9ce34..c34c00b 100644
 --- a/stream/http_parallel.c
 +++ b/stream/http_parallel.c
 @@ -71,6 +71,7 @@ struct chunk {
@@ -155,23 +155,33 @@ index 2a9ce34..dbf0109 100644
          if (c->filled == c->length || w->abort || p->closing) {
              if ((w->abort || p->closing) && c->filled < c->length) {
                  // An interrupted reply is unusable. One that got all its
-@@ -490,6 +530,15 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -490,6 +530,25 @@ static void fetch(struct worker *w, struct chunk *c)
          if (p->params.interrupt && p->params.interrupt(p->params.interrupt_ctx))
              break;
          back_off(w);
 +        // Silent twice in a row, the second time on a new connection: the
 +        // reader is told, rather than kept waiting for as long as connections
 +        // can be had.
-+        if (stalled && ++c->stalls >= 2) {
-+            logf_(p, AV_LOG_ERROR, "chunk at %lld failed: no bytes for %lld ms, twice\n",
-+                  (long long)start, (long long)p->params.read_timeout_ms);
-+            c->failed = true;
-+            break;
++        if (stalled) {
++            if (++c->stalls >= 2) {
++                logf_(p, AV_LOG_ERROR, "chunk at %lld failed: no bytes for %lld ms, twice\n",
++                      (long long)start, (long long)p->params.read_timeout_ms);
++                c->failed = true;
++                break;
++            }
++            // (Not a connection the server turned down: its limit stays.)
++            p->stats.retries++;
++            logf_(p, AV_LOG_WARNING, "connection %d was sent nothing at %lld for %lld ms, "
++                  "asking again\n", w->id + 1, (long long)(start + got),
++                  (long long)p->params.read_timeout_ms);
++            while (backing_off(w) && !p->closing && !w->abort)
++                timed_wait(p, 20);
++            continue;
 +        }
          if (server_busy(err) && !p->busy_since)
              p->busy_since = asked;
          int working = 0;
-@@ -529,6 +578,7 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -529,6 +588,7 @@ static void fetch(struct worker *w, struct chunk *c)
      c->fetcher = -1;
      w->chunk = -1;
      w->abort = 0;
@@ -179,7 +189,7 @@ index 2a9ce34..dbf0109 100644
      // A stop that came after the last bytes left the connection usable,
      // also the one taken over from the stream layer, whose interrupt flag
      // the stop raised.
-@@ -678,6 +728,7 @@ int mp_http_parallel_read(struct mp_http_parallel *p, void *buffer, int size)
+@@ -678,6 +738,7 @@ int mp_http_parallel_read(struct mp_http_parallel *p, void *buffer, int size)
              r = AVERROR_EXIT;
              break;
          }
@@ -187,7 +197,7 @@ index 2a9ce34..dbf0109 100644
          timed_wait(p, 20);
      }
      pthread_mutex_unlock(&p->lock);
-@@ -696,8 +747,10 @@ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos)
+@@ -696,8 +757,10 @@ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos)
          for (int n = 0; n < p->num_chunks; n++) {
              struct chunk *c = &p->chunks[n];
              // A failed chunk gets another try once asked for again.

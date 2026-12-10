@@ -229,8 +229,8 @@
 # 0321's text of picture subtitles: off the playloop, from the options, no
 # hashing of whole pictures (test_sd_lavc_picture_text.sh).
 0387-sd-lavc-picture-subtitle-text-off-the-playloop.patch
-# 0362's speed splice reads the sound again from the demuxer's cache (0375)
-# (test_speed_splice.sh).
+# 0362's speed splice reads the sound again from the demuxer's cache (0375;
+# the reading itself: test_demux_stream_rewind.sh).
 0388-player-a-speed-change-rereads-from-the-cache.patch
 # One cache limit (0320): a stream with nothing queued reads on into the back
 # buffer's room before the queues count as overflowing

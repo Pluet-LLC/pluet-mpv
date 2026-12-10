@@ -38,18 +38,36 @@ cc -O2 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compa
     "$mpv_dir/stream/http_parallel.c" \
     "$build/libavformat/libavformat.a" "$build/libavcodec/libavcodec.a" "$build/libavutil/libavutil.a" \
     -lm -lpthread
-"$workdir/test"
-cc -O1 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -pthread \
-    -fsanitize=thread -I"$build" -I"$ffmpeg_dir" -I"$mpv_dir" -o "$workdir/test-tsan" \
-    "$root/scripts/test_http_parallel.c" "$mpv_dir/stream/http_parallel.c" \
-    "$build/libavformat/libavformat.a" "$build/libavcodec/libavcodec.a" "$build/libavutil/libavutil.a" \
-    -lm -lpthread
+perl -e 'alarm 900; exec @ARGV' "$workdir/test"
+# The interrupt flags FFmpeg's I/O polls through these callbacks are left out
+# of the check. clang leaves the callbacks uninstrumented and reports without
+# symbols: on macOS the runtime symbolizes through atos, which can hang where
+# it may not start one (it hung this run for good), and a suppression by
+# function name needs the symbols. Elsewhere a suppression file does it.
+tsan_flags=()
+tsan_options="exitcode=66"
 cat > "$workdir/tsan.supp" <<'SUPP'
-# Interrupt flags, polled by FFmpeg's I/O through these callbacks.
 race:worker_interrupt
 race:primary_interrupt
 race:cancelled_cb
 SUPP
-TSAN_OPTIONS="suppressions=$workdir/tsan.supp exitcode=66" "$workdir/test-tsan" races \
-    || { echo "FAIL: ThreadSanitizer found a race (or the walk failed)"; exit 1; }
+if cc --version 2>/dev/null | grep -qi clang; then
+    cat > "$workdir/tsan.ignore" <<'IGNORE'
+fun:worker_interrupt
+fun:primary_interrupt
+fun:cancelled_cb
+IGNORE
+    tsan_flags+=("-fsanitize-ignorelist=$workdir/tsan.ignore")
+    tsan_options+=" symbolize=0"
+else
+    tsan_options+=" suppressions=$workdir/tsan.supp"
+fi
+cc -O1 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -pthread \
+    -fsanitize=thread "${tsan_flags[@]}" -I"$build" -I"$ffmpeg_dir" -I"$mpv_dir" -o "$workdir/test-tsan" \
+    "$root/scripts/test_http_parallel.c" "$mpv_dir/stream/http_parallel.c" \
+    "$build/libavformat/libavformat.a" "$build/libavcodec/libavcodec.a" "$build/libavutil/libavutil.a" \
+    -lm -lpthread
+# Never without an end: a run that does not finish in ten minutes has failed.
+TSAN_OPTIONS="$tsan_options" perl -e 'alarm 600; exec @ARGV' "$workdir/test-tsan" races \
+    || { echo "FAIL: ThreadSanitizer found a race (or the walk failed or did not end)"; exit 1; }
 echo "http parallel: no races"
