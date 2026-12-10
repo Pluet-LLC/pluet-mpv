@@ -17,9 +17,12 @@ truncated RPU now never reaches its parser. The 64 KiB cap is a sanity
 bound, not a spec one: real RPUs are a few hundred bytes.
 
 VideoToolbox calls it before converting a profile 7 RPU. A refused RPU is
-dropped like one libdovi rejects (the frame decodes through its base
-layer), logged as a warning once per decoder and at verbose level after
-that, and libdovi is not called. The conversion itself and the Android
+dropped like one libdovi rejects, logged as a warning once per decoder and
+at verbose level after that, and libdovi is not called. The picture takes
+the last RPU converted instead, as does one whose RPU libdovi cannot
+convert: a Dolby Vision session may refuse a picture without an RPU, and
+then the pictures after it up to the next keyframe. Before any RPU was
+converted the picture decodes through its base layer, as before. The conversion itself and the Android
 MediaCodec path are unchanged.
 
 What this cannot do: a crafted RPU with a correct CRC32 still reaches
@@ -167,10 +170,35 @@ index 3517718..0b22e48 100644
 +
  #endif /* AVCODEC_DOVI_CONVERT_H */
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
-index a0411be..ae43a98 100644
+index 5977050..6f2cd61 100644
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
-@@ -1591,10 +1591,23 @@ static int videotoolbox_hevc_decode_dovi_p81_rpu(AVCodecContext *avctx,
+@@ -541,6 +541,7 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx)
+         return 0;
+ 
+     av_freep(&vtctx->bitstream);
++    av_freep(&vtctx->dovi_last_rpu);
+     if (vtctx->frame)
+         CVPixelBufferRelease(vtctx->frame);
+ 
+@@ -1588,17 +1589,53 @@ static int videotoolbox_hevc_start_frame(AVCodecContext *avctx,
+     return videotoolbox_hevc_append_prefix_seis(avctx);
+ }
+ 
++// The last RPU converted, in place of one that is refused or cannot be
++// converted: a Dolby Vision session may refuse a picture without one, and
++// then the pictures after it up to the next keyframe.
++static int videotoolbox_hevc_reuse_dovi_p81_rpu(AVCodecContext *avctx)
++{
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++
++    if (!vtctx->dovi_last_rpu_size)
++        return 0;
++    return videotoolbox_common_decode_slice(avctx, vtctx->dovi_last_rpu,
++                                            vtctx->dovi_last_rpu_size);
++}
++
+ static int videotoolbox_hevc_decode_dovi_p81_rpu(AVCodecContext *avctx,
                                                   const uint8_t *buffer,
                                                   uint32_t size)
  {
@@ -181,24 +209,39 @@ index a0411be..ae43a98 100644
      int ret;
  
 +    // libdovi aborts the process on some malformed RPUs: only an intact one
-+    // reaches it. A refused RPU is dropped like one libdovi rejects, and
-+    // the frame decodes through its base layer.
++    // reaches it. A refused RPU is dropped like one libdovi rejects, and the
++    // frame takes the last one converted, or decodes through its base layer.
 +    if (ff_dovi_p7_rpu_check(buffer, size, &why) < 0) {
 +        av_log(avctx, vtctx->dovi_rpus_refused++ ? AV_LOG_VERBOSE : AV_LOG_WARNING,
-+               "Dolby Vision RPU not converted (%s); dropping it, the frame "
-+               "decodes through its base layer%s\n", why,
++               "Dolby Vision RPU not converted (%s); the frame takes %s%s\n", why,
++               vtctx->dovi_last_rpu_size ? "the last one converted" : "its base layer",
 +               vtctx->dovi_rpus_refused > 1 ? "" : " (further ones at verbose level)");
-+        return 0;
++        return videotoolbox_hevc_reuse_dovi_p81_rpu(avctx);
 +    }
 +
      ret = ff_dovi_convert_p7_rpu_to_p81(buffer, size, &p81, &p81_size, avctx);
-     if (ret >= 0)
-         ret = videotoolbox_common_decode_slice(avctx, p81, p81_size);
+-    if (ret >= 0)
+-        ret = videotoolbox_common_decode_slice(avctx, p81, p81_size);
++    if (ret < 0) {
++        if (vtctx->dovi_last_rpu_size)
++            ret = videotoolbox_hevc_reuse_dovi_p81_rpu(avctx);
++        return ret;
++    }
++    if (p81_size <= UINT32_MAX) {
++        av_fast_malloc(&vtctx->dovi_last_rpu, &vtctx->dovi_last_rpu_allocated, p81_size);
++        vtctx->dovi_last_rpu_size = vtctx->dovi_last_rpu ? p81_size : 0;
++        if (vtctx->dovi_last_rpu)
++            memcpy(vtctx->dovi_last_rpu, p81, p81_size);
++    }
++    ret = videotoolbox_common_decode_slice(avctx, p81, p81_size);
+     av_free(p81);
+     return ret;
+ }
 diff --git a/libavcodec/vt_internal.h b/libavcodec/vt_internal.h
-index 5181aff..f62f750 100644
+index 5181aff..0f139bf 100644
 --- a/libavcodec/vt_internal.h
 +++ b/libavcodec/vt_internal.h
-@@ -52,6 +52,10 @@ typedef struct VTContext {
+@@ -52,6 +52,16 @@ typedef struct VTContext {
      // the HEVC decoder's dv_conversion_mode or, unset, the environment;
      // resolved once in ff_videotoolbox_common_init().
      int dovi_mode;
@@ -206,6 +249,12 @@ index 5181aff..f62f750 100644
 +    // Profile 7 RPUs refused before libdovi saw them; the first is logged
 +    // as a warning, the rest at verbose level.
 +    unsigned dovi_rpus_refused;
++
++    // The last profile 7 RPU converted to 8.1, which a picture whose own RPU
++    // is refused or cannot be converted takes instead.
++    uint8_t     *dovi_last_rpu;
++    unsigned int dovi_last_rpu_allocated;
++    size_t       dovi_last_rpu_size;
  } VTContext;
  
  int ff_videotoolbox_alloc_frame(AVCodecContext *avctx, AVFrame *frame);

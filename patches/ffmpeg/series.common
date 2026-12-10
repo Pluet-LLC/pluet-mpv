@@ -31,6 +31,10 @@
 # n9.0.2; drop it once the pin carries it. mpv patch 0026 recreates the muxer
 # on seek, which this fix relies on.
 0039-spdifenc-preserve-truehd-mat-padding-across-branches.patch
+# A DTS core size the packet does not hold is not sent alone in DTS-HD
+# passthrough: upstream 6f80e27654, in no release through n8.0.1; drop it
+# once the pin carries it.
+0044-spdifenc-bound-dts-core-size-against-the-packet-size.patch
 # NEON inverse MDCT for aarch64, which the float AAC, AC-3/E-AC-3, Opus and
 # Vorbis decoders run through: upstream a122b3c3b6 and 31d17a6cac (on
 # release/9.1); drop it once the pin carries them. Other architectures, and
@@ -59,6 +63,9 @@
 # test_hevc_padded_metadata.sh).
 0306-hdr10plus-tolerate-zero-padding-past-the-payload.patch
 0307-dovi-rpudec-strip-zero-padding.patch
+# Dolby Vision RPU partition counts kept in range: upstream 79e10e5196, in no
+# release through n8.0.1; drop it once the pin carries it.
+0045-dovi-rpudec-bound-num-x-y-partitions.patch
 # Retries at an even pace, for mpv 0333. Off by default.
 0308-http-retry-at-an-even-pace.patch
 # HLS segments are asked for again after a pause, for mpv 0342 (test
@@ -80,8 +87,9 @@
 0320-hls-place-the-segments-of-an-encoder-that-starts-again.patch
 # The last segment of a finished HLS playlist (fMP4) that a server never
 # serves (Emby lists one past the film's end): asked for once the one before
-# it is read, and an answer that does not come in 10 s ends the stream there
-# (test test_hls_last_segment.sh). After 0320.
+# it is read, and an answer that does not come in 10 s, or four times the
+# longest a segment's answer took, ends the stream there (test
+# test_hls_last_segment.sh). After 0320.
 0321-hls-end-at-a-last-segment-never-served.patch
 # The requests an HLS playlist or a DASH manifest leads to take its
 # certificate check options (test test_tls_certificate_checks.sh). After
@@ -93,3 +101,6 @@
 # test_index_buffer_size.sh). A 46-track film's open no longer spends seconds
 # (tens on 32-bit ARM) in it. 0322, the next of Pluet's own FFmpeg numbers.
 0322-seek-size-the-buffer-for-an-index-in-one-pass.patch
+# A full TrueHD MAT queue (0039) gives up its oldest frame instead of failing
+# every packet after it.
+0324-spdifenc-a-full-truehd-mat-queue-gives-up-its-oldest-frame.patch

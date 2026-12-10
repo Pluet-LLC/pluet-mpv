@@ -21,6 +21,10 @@ HEVC, and through the codec context with AV_OPT_SEARCH_CHILDREN, which
 descends into priv_data only when the codec has a priv_class. Other codecs
 resolve to auto without reading the environment.
 
+Without libdovi (CONFIG_LIBDOVI 0) profile 7 is never converted: auto and
+dv81 hand it to VideoToolbox as disabled does, instead of stripping every
+RPU the conversion could not make.
+
 scripts/test_vt_dovi_conversion_mode.sh compiles the resolution code and
 the option's table lines against stub FFmpeg types, then runs the resolution
 against a real minimal libavcodec with opened HEVC, H.264, VP9 and ProRes
@@ -29,10 +33,10 @@ lookup on priv_data dereferences.
 
 
 diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
-index e916a1a..651401b 100644
+index 783c827..128ef03 100644
 --- a/libavcodec/hevc/hevcdec.c
 +++ b/libavcodec/hevc/hevcdec.c
-@@ -4225,6 +4225,18 @@ static const AVOption options[] = {
+@@ -4237,6 +4237,18 @@ static const AVOption options[] = {
          { "unspecified", .type = AV_OPT_TYPE_CONST, .default_val = { .i64 = AV_STEREO3D_VIEW_UNSPEC }, .unit = "view_pos" },
          { "left",        .type = AV_OPT_TYPE_CONST, .default_val = { .i64 = AV_STEREO3D_VIEW_LEFT },   .unit = "view_pos" },
          { "right",       .type = AV_OPT_TYPE_CONST, .default_val = { .i64 = AV_STEREO3D_VIEW_RIGHT },  .unit = "view_pos" },
@@ -67,7 +71,7 @@ index 911d5c3..6a327d7 100644
      int         *view_ids;
      unsigned  nb_view_ids;
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
-index d2c10f9..a0411be 100644
+index d2c10f9..5977050 100644
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
 @@ -30,6 +30,7 @@
@@ -132,7 +136,7 @@ index d2c10f9..a0411be 100644
      if (!mode || !mode[0] || !strcmp(mode, "auto"))
          return PLEZY_DOVI_AUTO;
      if (!strcmp(mode, "dv81") || !strcmp(mode, "p8") ||
-@@ -978,45 +981,90 @@ static enum PlezyDoviConversionMode videotoolbox_dovi_conversion_mode(void)
+@@ -978,45 +981,91 @@ static enum PlezyDoviConversionMode videotoolbox_dovi_conversion_mode(void)
      return PLEZY_DOVI_AUTO;
  }
  
@@ -147,10 +151,12 @@ index d2c10f9..a0411be 100644
 +// with AV_OPT_SEARCH_CHILDREN, which descends into priv_data only when the
 +// codec has a priv_class (codec_child_next() in options.c).
 +static void videotoolbox_dovi_resolve_mode(AVCodecContext *avctx, VTContext *vtctx)
-+{
+ {
+-    enum PlezyDoviConversionMode mode = videotoolbox_dovi_conversion_mode();
 +    int64_t opt = -1;
 +    const char *name = NULL, *env = NULL;
-+
+ 
+-    return dovi && dovi->dv_profile == 7 &&
 +    vtctx->dovi_mode = PLEZY_DOVI_AUTO;
 +    if (avctx->codec_id != AV_CODEC_ID_HEVC)
 +        return;
@@ -180,11 +186,11 @@ index d2c10f9..a0411be 100644
 +
 +static int videotoolbox_dovi_needs_p81_conversion(AVCodecContext *avctx,
 +                                                  const AVDOVIDecoderConfigurationRecord *dovi)
- {
--    enum PlezyDoviConversionMode mode = videotoolbox_dovi_conversion_mode();
++{
 +    enum PlezyDoviConversionMode mode = videotoolbox_dovi_conversion_mode(avctx);
- 
-     return dovi && dovi->dv_profile == 7 &&
++
++    // (Converting takes libdovi: without it every RPU would be stripped.)
++    return CONFIG_LIBDOVI && dovi && dovi->dv_profile == 7 &&
             dovi->rpu_present_flag && dovi->bl_present_flag &&
             (mode == PLEZY_DOVI_AUTO || mode == PLEZY_DOVI_DV81);
  }
@@ -233,7 +239,7 @@ index d2c10f9..a0411be 100644
          el_present = 0;
          bl_compatibility_id = 1;
      }
-@@ -1162,10 +1210,10 @@ static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec
+@@ -1162,10 +1211,10 @@ static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec
              CFDictionarySetValue(avc_info, CFSTR("hvcC"), data);
          if (codec_type == kCMVideoCodecType_DolbyVisionHEVC_FF) {
              dovi = videotoolbox_dovi_get_conf(avctx);
@@ -246,7 +252,7 @@ index d2c10f9..a0411be 100644
                                       dovi_data);
          }
          break;
-@@ -1252,9 +1300,9 @@ static int videotoolbox_start(AVCodecContext *avctx)
+@@ -1252,9 +1301,9 @@ static int videotoolbox_start(AVCodecContext *avctx)
          {
              const AVDOVIDecoderConfigurationRecord *dovi = videotoolbox_dovi_get_conf(avctx);
  
@@ -258,7 +264,7 @@ index d2c10f9..a0411be 100644
                      av_log(avctx, AV_LOG_VERBOSE,
                             "Converting Dolby Vision profile 7 to profile 8.1 "
                             "for VideoToolbox.\n");
-@@ -1576,8 +1624,8 @@ static int videotoolbox_hevc_decode_slice(AVCodecContext *avctx,
+@@ -1576,8 +1625,8 @@ static int videotoolbox_hevc_decode_slice(AVCodecContext *avctx,
  {
      const AVDOVIDecoderConfigurationRecord *dovi = videotoolbox_dovi_get_conf(avctx);
  
@@ -269,7 +275,7 @@ index d2c10f9..a0411be 100644
          return videotoolbox_hevc_decode_dovi_slice(avctx, buffer, size);
  
      return videotoolbox_common_decode_slice(avctx, buffer, size);
-@@ -1587,12 +1635,12 @@ static int videotoolbox_hevc_append_dovi_rpus(AVCodecContext *avctx)
+@@ -1587,12 +1636,12 @@ static int videotoolbox_hevc_append_dovi_rpus(AVCodecContext *avctx)
  {
      HEVCContext *h = avctx->priv_data;
      const AVDOVIDecoderConfigurationRecord *dovi = videotoolbox_dovi_get_conf(avctx);
@@ -284,7 +290,7 @@ index d2c10f9..a0411be 100644
          return 0;
  
      for (int i = 0; i < h->pkt.nb_nals; i++) {
-@@ -1757,6 +1805,7 @@ int ff_videotoolbox_common_init(AVCodecContext *avctx)
+@@ -1757,6 +1806,7 @@ int ff_videotoolbox_common_init(AVCodecContext *avctx)
      bool full_range;
  
      vtctx->logctx = avctx;

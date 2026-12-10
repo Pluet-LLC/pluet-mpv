@@ -1,0 +1,33 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 +0000
+Subject: [PATCH] avformat/spdifenc: a full TrueHD MAT queue gives up its
+ oldest frame
+
+0039 queues the MAT frames a TrueHD packet completes and writes one per
+packet. With the queue full, the next completed frame was an error, and
+the error returned before the queue was written from, so every packet
+after it failed the same way: TrueHD passthrough stopped until the muxer
+was opened again (a seek).
+
+The oldest completed frame now gives way to the new one, with a warning,
+and the writer goes on. Upstream's 2db563fac2 (0039) has the same queue.
+---
+diff --git a/libavformat/spdifenc.c b/libavformat/spdifenc.c
+index 3d2ddb3..89d18e0 100644
+--- a/libavformat/spdifenc.c
++++ b/libavformat/spdifenc.c
+@@ -453,8 +453,12 @@ static int truehd_enqueue_mat(AVFormatContext *s)
+     IEC61937Context *ctx = s->priv_data;
+ 
+     if (ctx->hd_buf_ready_count >= HD_BUF_COUNT - 1) {
+-        av_log(s, AV_LOG_ERROR, "Too many completed TrueHD MAT frames pending\n");
+-        return AVERROR(EINVAL);
++        /* The oldest completed frame gives way, so that the ring always has
++         * room for the one being filled and the writer goes on. */
++        av_log(s, AV_LOG_WARNING, "Too many completed TrueHD MAT frames pending, "
++               "dropping the oldest\n");
++        ctx->hd_buf_next_ready_idx = truehd_next_mat_buffer(ctx->hd_buf_next_ready_idx);
++        ctx->hd_buf_ready_count--;
+     }
+ 
+     ctx->hd_buf_ready_count++;

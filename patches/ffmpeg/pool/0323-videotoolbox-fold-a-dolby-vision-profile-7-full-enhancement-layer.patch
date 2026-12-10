@@ -51,15 +51,19 @@ RPUs again.
 Tests: scripts/test_dovi_fold.sh (the fit and the 8.1 RPU, host),
 scripts/test_vt_dovi_fel.sh (end to end through VideoToolbox on a Mac).
 ---
-  configure                 |   2 +-
-  libavcodec/Makefile       |   3 +-
-  libavcodec/dovi_fold.c    | 333 +++++++++++++++++++++++++++++++++
-  libavcodec/dovi_fold.h    | 130 +++++++++++++
-  libavcodec/videotoolbox.c |  33 +++-
-  libavcodec/vt_dovi_fel.c  | 465 ++++++++++++++++++++++++++++++++++++++++++++++
-  libavcodec/vt_dovi_fel.h  |  63 +++++++
-  libavcodec/vt_internal.h  |   4 +
-  8 files changed, 1030 insertions(+), 3 deletions(-)
+ configure                 |   2 +-
+ libavcodec/Makefile       |   3 +-
+ libavcodec/dovi_fold.c    | 333 +++++++++++++++++++++++++++
+ libavcodec/dovi_fold.h    | 130 +++++++++++
+ libavcodec/videotoolbox.c |  33 ++-
+ libavcodec/vt_dovi_fel.c  | 465 ++++++++++++++++++++++++++++++++++++++
+ libavcodec/vt_dovi_fel.h  |  63 ++++++
+ libavcodec/vt_internal.h  |   4 +
+ 8 files changed, 1030 insertions(+), 3 deletions(-)
+ create mode 100644 libavcodec/dovi_fold.c
+ create mode 100644 libavcodec/dovi_fold.h
+ create mode 100644 libavcodec/vt_dovi_fel.c
+ create mode 100644 libavcodec/vt_dovi_fel.h
 
 diff --git a/configure b/configure
 index 78c1d45..5fb421a 100755
@@ -571,7 +575,7 @@ index 0000000..89d499b
 +
 +#endif /* AVCODEC_DOVI_FOLD_H */
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
-index 8de778a..3ff4526 100644
+index 6f3cdb8..67cc0db 100644
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
 @@ -27,6 +27,7 @@
@@ -582,8 +586,8 @@ index 8de778a..3ff4526 100644
  #include "libavutil/dovi_meta.h"
  #include "libavutil/mastering_display_metadata.h"
  #include "libavutil/mem.h"
-@@ -591,6 +592,9 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx)
-     av_freep(&vtctx->bitstream);
+@@ -592,6 +593,9 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx)
+     av_freep(&vtctx->dovi_last_rpu);
      videotoolbox_forget_pictures(vtctx);
      av_freep(&vtctx->kept);
 +#if CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL
@@ -592,7 +596,7 @@ index 8de778a..3ff4526 100644
      if (vtctx->frame)
          CVPixelBufferRelease(vtctx->frame);
  
-@@ -2401,6 +2405,30 @@ static int videotoolbox_hevc_decode_params(AVCodecContext *avctx,
+@@ -2430,6 +2434,30 @@ static int videotoolbox_hevc_decode_params(AVCodecContext *avctx,
      return videotoolbox_common_decode_slice(avctx, buffer, size);
  }
  
@@ -623,7 +627,7 @@ index 8de778a..3ff4526 100644
  static int videotoolbox_hevc_end_frame(AVCodecContext *avctx)
  {
      HEVCContext *h = avctx->priv_data;
-@@ -2434,7 +2462,10 @@ static int videotoolbox_hevc_end_frame(AVCodecContext *avctx)
+@@ -2463,7 +2491,10 @@ static int videotoolbox_hevc_end_frame(AVCodecContext *avctx)
          vtctx->bitstream_size = 0;
          return ret;
      }
@@ -1176,12 +1180,12 @@ index 0000000..dcccbc8
 +
 +#endif /* AVCODEC_VT_DOVI_FEL_H */
 diff --git a/libavcodec/vt_internal.h b/libavcodec/vt_internal.h
-index 4789cfc..ddbbb6f 100644
+index 79451a4..be56d70 100644
 --- a/libavcodec/vt_internal.h
 +++ b/libavcodec/vt_internal.h
-@@ -57,6 +57,10 @@ typedef struct VTContext {
-     // as a warning, the rest at verbose level.
-     unsigned dovi_rpus_refused;
+@@ -63,6 +63,10 @@ typedef struct VTContext {
+     unsigned int dovi_last_rpu_allocated;
+     size_t       dovi_last_rpu_size;
  
 +    // Profile 7 with a full enhancement layer: the layer decoded beside the
 +    // base layer and folded into each picture's 8.1 RPU (vt_dovi_fel.h).

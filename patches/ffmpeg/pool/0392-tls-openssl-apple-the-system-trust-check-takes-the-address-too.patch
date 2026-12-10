@@ -17,12 +17,12 @@ input").
  1 file changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
-index 8fce3db..3c11fda 100644
+index a0cab0a..d8e794a 100644
 --- a/libavformat/tls_openssl.c
 +++ b/libavformat/tls_openssl.c
-@@ -1011,7 +1011,10 @@ static int verify_with_sectrust_fallback(X509_STORE_CTX *store_ctx, void *arg)
+@@ -1018,7 +1018,10 @@ static int verify_with_sectrust_fallback(X509_STORE_CTX *store_ctx, void *arg)
      err = X509_STORE_CTX_get_error(store_ctx);
-     av_log(h, AV_LOG_VERBOSE, "TLS: %s not verified by the CA file (%s); asking the system\n",
+     av_log(h, AV_LOG_VERBOSE, "TLS: %s not verified by OpenSSL's store (%s); asking the system\n",
             c->host, X509_verify_cert_error_string(err));
 -    if (sectrust_accepts(h, store_ctx, c->numerichost ? NULL : c->host)) {
 +    // The name OpenSSL checked (0390): a host name, or the address of a

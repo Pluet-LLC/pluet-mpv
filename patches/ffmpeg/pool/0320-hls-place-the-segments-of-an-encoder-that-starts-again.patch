@@ -42,14 +42,20 @@ segment's start, and a seek clears the error the broken read left on the
 playlist's reader (the mov demuxer gave it for every read after, so the
 playback ended at the next segment of another run).
 
+What a server writes is read with bounds: boxes nested more than eight deep
+are not looked into, a box too short for its version is skipped, and the
+times taken from edit lists and fragments are kept within a range whose sums
+cannot overflow. A run that cannot be kept for want of memory leaves the
+ones kept before as they were.
+
 Upstream (master 2026-12) reads the section once. For the app's Emby streams
 (test_hls_encoder_runs.sh).
 ---
- libavformat/hls.c | 621 ++++++++++++++++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 607 insertions(+), 14 deletions(-)
+ libavformat/hls.c | 646 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 632 insertions(+), 14 deletions(-)
 
 diff --git a/libavformat/hls.c b/libavformat/hls.c
-index e3e9849..39277fb 100644
+index e3e9849..cd614e6 100644
 --- a/libavformat/hls.c
 +++ b/libavformat/hls.c
 @@ -96,6 +96,16 @@ struct discontinuity {
@@ -122,7 +128,7 @@ index e3e9849..39277fb 100644
      forget_discontinuity(pls);
  
      pls->is_id3_timestamped = -1;
-@@ -1593,14 +1628,539 @@ static int other_init_section(struct playlist *pls)
+@@ -1593,14 +1628,564 @@ static int other_init_section(struct playlist *pls)
          !memcmp(pls->opened_init, pls->init_sec_buf, pls->init_sec_data_len))
          return 0;
      if (pls->opened_init && pls->ctx && pls->ctx->iformat && pls->n_main_streams &&
@@ -158,6 +164,17 @@ index e3e9849..39277fb 100644
 + * after it, or at the keyframe before it when the picture is copied. */
 +#define JOB_EARLY (15 * AV_TIME_BASE)
 +#define JOB_LATE  (AV_TIME_BASE / 2)
++/* Boxes nested deeper than this are not looked into (a section's edit list
++ * is in moov/trak/edts, its media header in moov/trak/mdia). */
++#define JOB_MAX_DEPTH 8
++/* Times are kept within this, so that sums of a few of them never overflow
++ * whatever a server writes. */
++#define JOB_TIME_MAX (INT64_MAX / 8)
++
++static int64_t job_clip(int64_t t)
++{
++    return av_clip64(t, -JOB_TIME_MAX, JOB_TIME_MAX);
++}
 +
 +struct job_track {
 +    uint32_t id;
@@ -197,19 +214,21 @@ index e3e9849..39277fb 100644
 +    return 1;
 +}
 +
-+static void job_parse_trak(const uint8_t *p, int64_t len, struct job_track *t)
++static void job_parse_trak(const uint8_t *p, int64_t len, struct job_track *t, int depth)
 +{
 +    uint32_t type;
 +    int64_t size;
 +    int h;
 +
++    if (depth > JOB_MAX_DEPTH)
++        return;
 +    for (; job_box(p, len, &type, &size, &h); p += size, len -= size) {
 +        const uint8_t *b = p + h;
 +        int64_t n = size - h;
 +
-+        if (type == MKBETAG('t','k','h','d') && n >= (b[0] == 1 ? 24 : 16))
++        if (type == MKBETAG('t','k','h','d') && n >= 16 && n >= (b[0] == 1 ? 24 : 16))
 +            t->id = AV_RB32(b + (b[0] == 1 ? 20 : 12));
-+        else if (type == MKBETAG('m','d','h','d') && n >= (b[0] == 1 ? 24 : 16))
++        else if (type == MKBETAG('m','d','h','d') && n >= 16 && n >= (b[0] == 1 ? 24 : 16))
 +            t->timescale = AV_RB32(b + (b[0] == 1 ? 20 : 12));
 +        else if (type == MKBETAG('h','d','l','r') && n >= 12)
 +            t->handler = AV_RB32(b + 8);
@@ -223,7 +242,9 @@ index e3e9849..39277fb 100644
 +                int64_t time = v1 ? (int64_t)AV_RB64(e + 8) : (int32_t)AV_RB32(e + 4);
 +
 +                if (time == -1 && leading) {
-+                    t->empty += duration;
++                    if (duration > 0)
++                        t->empty = duration > JOB_TIME_MAX - t->empty ? JOB_TIME_MAX :
++                                   t->empty + duration;
 +                } else if (leading) {
 +                    t->media_time = time;
 +                    leading = 0;
@@ -231,7 +252,7 @@ index e3e9849..39277fb 100644
 +            }
 +        } else if (type == MKBETAG('m','d','i','a') || type == MKBETAG('m','i','n','f') ||
 +                   type == MKBETAG('e','d','t','s'))
-+            job_parse_trak(b, n, t);
++            job_parse_trak(b, n, t, depth + 1);
 +    }
 +}
 +
@@ -255,7 +276,7 @@ index e3e9849..39277fb 100644
 +            if (t == MKBETAG('m','v','h','d') && sub - hh >= 24)
 +                init->timescale = AV_RB32(q + hh + (q[hh] == 1 ? 20 : 12));
 +            else if (t == MKBETAG('t','r','a','k') && init->nb_tracks < JOB_MAX_TRACKS)
-+                job_parse_trak(q + hh, sub - hh, &init->tracks[init->nb_tracks++]);
++                job_parse_trak(q + hh, sub - hh, &init->tracks[init->nb_tracks++], 0);
 +        }
 +    }
 +    return init->nb_tracks && init->timescale;
@@ -279,8 +300,10 @@ index e3e9849..39277fb 100644
 +        if (ids[i] == t->id)
 +            d = tfdt[i];
 +    }
-+    return av_rescale(t->empty, AV_TIME_BASE, init->timescale) +
-+           (t->timescale ? av_rescale((int64_t)d - FFMAX(t->media_time, 0), AV_TIME_BASE, t->timescale) : 0);
++    /* (d and the media time are both at least 0.) */
++    return job_clip(av_rescale(t->empty, AV_TIME_BASE, init->timescale)) +
++           (t->timescale ? job_clip(av_rescale((int64_t)d - FFMAX(t->media_time, 0), AV_TIME_BASE,
++                                               t->timescale)) : 0);
 +}
 +
 +/* How much of its picture track's media the edit list skips at the start (an
@@ -291,7 +314,7 @@ index e3e9849..39277fb 100644
 +        const struct job_track *t = &init->tracks[i];
 +
 +        if (t->handler == MKBETAG('v','i','d','e'))
-+            return t->timescale ? av_rescale(FFMAX(t->media_time, 0), AV_TIME_BASE, t->timescale) : 0;
++            return t->timescale ? job_clip(av_rescale(FFMAX(t->media_time, 0), AV_TIME_BASE, t->timescale)) : 0;
 +    }
 +    return 0;
 +}
@@ -299,12 +322,14 @@ index e3e9849..39277fb 100644
 +/* The section again with the leading empty edits of its tracks' edit lists
 + * moved by shift (AV_TIME_BASE), never below 0, or without them (clear). */
 +static int job_shift_boxes(AVIOContext *pb, const uint8_t *p, int64_t len, const struct job_init *init,
-+                           int64_t shift, int clear, int *trak)
++                           int64_t shift, int clear, int *trak, int depth)
 +{
 +    uint32_t type;
 +    int64_t size;
 +    int h, ret;
 +
++    if (depth > JOB_MAX_DEPTH)
++        return AVERROR_INVALIDDATA;
 +    for (; job_box(p, len, &type, &size, &h); p += size, len -= size) {
 +        const uint8_t *b = p + h;
 +        int64_t n = size - h;
@@ -319,7 +344,7 @@ index e3e9849..39277fb 100644
 +                return ret;
 +            if (type == MKBETAG('t','r','a','k'))
 +                (*trak)++;
-+            ret = job_shift_boxes(sub, b, n, init, shift, clear, trak);
++            ret = job_shift_boxes(sub, b, n, init, shift, clear, trak, depth + 1);
 +            sub_len = avio_close_dyn_buf(sub, &buf);
 +            if (ret < 0 || sub_len < 0) {
 +                av_free(buf);
@@ -334,7 +359,7 @@ index e3e9849..39277fb 100644
 +            const struct job_track *t = &init->tracks[*trak - 1];
 +            int v1 = b[0] == 1, entry = v1 ? 20 : 12, kept = 0, leading = 1;
 +            uint32_t count = AV_RB32(b + 4);
-+            int64_t empty = t->empty + av_rescale(shift, init->timescale, AV_TIME_BASE);
++            int64_t empty = t->empty + job_clip(av_rescale(shift, init->timescale, AV_TIME_BASE));
 +
 +            if (empty < 0 || clear)
 +                empty = 0;
@@ -389,7 +414,7 @@ index e3e9849..39277fb 100644
 +
 +    if ((ret = avio_open_dyn_buf(&pb)) < 0)
 +        return ret;
-+    ret = job_shift_boxes(pb, in, len, init, shift, clear, &trak);
++    ret = job_shift_boxes(pb, in, len, init, shift, clear, &trak, 0);
 +    *out_len = avio_close_dyn_buf(pb, out);
 +    if (ret < 0 || *out_len < 0) {
 +        av_freep(out);
@@ -508,8 +533,11 @@ index e3e9849..39277fb 100644
 +
 +static int job_add(struct playlist *v, int64_t first, const uint8_t *init, int len)
 +{
++    uint8_t *copy = av_memdup(init, len);
 +    struct job *j;
 +
++    if (!copy)
++        return AVERROR(ENOMEM);
 +    for (int i = 0; i < v->n_jobs; i++) {
 +        if (v->jobs[i].first == first) {
 +            av_freep(&v->jobs[i].init);
@@ -523,16 +551,18 @@ index e3e9849..39277fb 100644
 +        v->n_jobs--;
 +        memmove(&v->jobs[0], &v->jobs[1], v->n_jobs * sizeof(*v->jobs));
 +    }
-+    j = av_dynarray2_add((void **)&v->jobs, &v->n_jobs, sizeof(*v->jobs), NULL);
-+    if (!j)
-+        return AVERROR(ENOMEM);
-+    j->first    = j->last = first;
-+    j->init     = av_memdup(init, len);
-+    j->init_len = len;
-+    if (!j->init) {
-+        v->n_jobs--;
++    /* (Not av_dynarray2_add(), which frees the runs kept when it fails.) */
++    j = av_realloc_array(v->jobs, v->n_jobs + 1, sizeof(*v->jobs));
++    if (!j) {
++        av_free(copy);
++        v->cur_job = -1;
 +        return AVERROR(ENOMEM);
 +    }
++    v->jobs     = j;
++    j           = &v->jobs[v->n_jobs++];
++    j->first    = j->last = first;
++    j->init     = copy;
++    j->init_len = len;
 +    v->cur_job = v->n_jobs - 1;
 +    return 0;
 +}
@@ -575,7 +605,8 @@ index e3e9849..39277fb 100644
 +    for (int i = 0; i < nb; i++)
 +        zero &= !tfdt[i];
 +    for (int64_t i = 0; i < idx; i++)
-+        place += v->segments[i]->duration;
++        place = av_sat_add64(place, v->segments[i]->duration);
++    place = job_clip(place);
 +
 +    if (!zero && (!v->job_relative || !after_seek)) {
 +        /* Its own time, or the run before it going on. */
@@ -663,7 +694,7 @@ index e3e9849..39277fb 100644
  static int64_t default_reload_interval(struct playlist *pls)
  {
      return pls->n_segments > 0 ?
-@@ -1803,13 +2363,6 @@ restart:
+@@ -1803,13 +2388,6 @@ restart:
  
          /* load/update Media Initialization Section, if any */
          ret = update_init_section(v, seg);
@@ -677,7 +708,7 @@ index e3e9849..39277fb 100644
          if (ret) {
              if (segment_retries < max_segment_retries(c, ret)) {
                  segment_retries++;
-@@ -1849,8 +2402,21 @@ restart:
+@@ -1849,8 +2427,21 @@ restart:
          }
          segment_retries = 0;
          just_opened = 1;
@@ -699,7 +730,7 @@ index e3e9849..39277fb 100644
      }
  
      if (c->http_multiple == -1) {
-@@ -1885,6 +2451,14 @@ restart:
+@@ -1885,6 +2476,14 @@ restart:
          return copy_size;
      }
  
@@ -714,7 +745,7 @@ index e3e9849..39277fb 100644
      seg = current_segment(v);
      ret = read_from_url(v, seg, buf, buf_size);
      if (ret > 0) {
-@@ -2460,6 +3034,7 @@ static int hls_read_header(AVFormatContext *s)
+@@ -2460,6 +3059,7 @@ static int hls_read_header(AVFormatContext *s)
              pls->input_next_requested = 0;
              pls->cur_seg_offset = 0;
              pls->cur_init_section = NULL;
@@ -722,7 +753,7 @@ index e3e9849..39277fb 100644
              /* Reset EOF flag */
              pls->pb.pub.eof_reached = 0;
              /* Clear any buffered data */
-@@ -2866,7 +3441,7 @@ static int join_discontinuity(HLSContext *c, struct playlist *pls)
+@@ -2866,7 +3466,7 @@ static int join_discontinuity(HLSContext *c, struct playlist *pls)
  static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
  {
      HLSContext *c = s->priv_data;
@@ -731,7 +762,7 @@ index e3e9849..39277fb 100644
      AVIOContext *const pb = &pls->pb.pub;
      struct segment *seg = current_segment(pls);
      AVDictionary *options = NULL;
-@@ -2877,10 +3452,13 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
+@@ -2877,10 +3477,13 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
      int ret;
  
      pls->other_init = 0;
@@ -748,7 +779,7 @@ index e3e9849..39277fb 100644
  
      pb->eof_reached = 0;
      pb->error       = 0;
-@@ -2908,9 +3486,19 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
+@@ -2908,9 +3511,19 @@ static int reopen_demuxer(AVFormatContext *s, struct playlist *pls)
      av_dict_copy(&options, c->seg_format_opts, 0);
      ret = avformat_open_input(&ctx, seg ? seg->url : pls->segments[0]->url, in_fmt, &options);
      av_dict_free(&options);
@@ -770,7 +801,7 @@ index e3e9849..39277fb 100644
  
      /* Its streams are the ones there were, in what order they come now. */
      memcpy(end, pls->stream_end, sizeof(end));
-@@ -2971,6 +3559,8 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+@@ -2971,6 +3584,8 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                  int64_t ts_diff;
                  AVRational tb;
                  struct segment *seg = NULL;
@@ -779,7 +810,7 @@ index e3e9849..39277fb 100644
                  if (pls->is_subtitle)
                      ret = read_subtitle_packet(pls, pls->pkt);
                  else
-@@ -3225,6 +3815,9 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+@@ -3225,6 +3840,9 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
          pls->input_next_requested = 0;
          av_packet_unref(pls->pkt);
          pb->eof_reached = 0;

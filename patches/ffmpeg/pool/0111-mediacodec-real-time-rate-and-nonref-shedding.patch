@@ -132,7 +132,7 @@ index 14e3e6f..4c67672 100644
   * at `surface` (an android.view.Surface jobject) without recreating it, and
 diff --git a/libavcodec/mediacodec_shed.c b/libavcodec/mediacodec_shed.c
 new file mode 100644
-index 0000000..9e6f7e6
+index 0000000..874e9fe
 --- /dev/null
 +++ b/libavcodec/mediacodec_shed.c
 @@ -0,0 +1,491 @@
@@ -382,7 +382,7 @@ index 0000000..9e6f7e6
 +        return 0;
 +    if (vp9_superframe_index(pkt->data, pkt->size, &frames, &mag, &index_size)) {
 +        const uint8_t *idx = pkt->data + pkt->size - index_size + 1;
-+        int total = 0;
++        int64_t total = 0; // (eight 32-bit sizes never overflow it)
 +        for (i = 0; i < frames; i++) {
 +            uint32_t sz = 0;
 +            for (int j = 0; j < mag; j++)
@@ -936,7 +936,7 @@ index c7a7c42..96a7f76 100644
  
      ff_mediacodec_dec_flush(avctx, s->ctx);
  }
-@@ -1147,6 +1202,8 @@ static const AVOption ff_mediacodec_vdec_options[] = {
+@@ -1136,6 +1191,8 @@ static const AVOption ff_mediacodec_vdec_options[] = {
                     OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
      { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",
              OFFSET(operating_rate), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
@@ -946,7 +946,7 @@ index c7a7c42..96a7f76 100644
                        OFFSET(dolby_vision), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
      { "dv_p7_mode", "Dolby Vision profile 7 handling",
 diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
-index 25fc2b8..549021e 100644
+index 0c6897b..ff66222 100644
 --- a/libavcodec/mediacodecdec_common.c
 +++ b/libavcodec/mediacodecdec_common.c
 @@ -778,6 +778,8 @@ static int mediacodec_dec_flush_codec(AVCodecContext *avctx, MediaCodecDecContex
@@ -958,7 +958,7 @@ index 25fc2b8..549021e 100644
  
      status = ff_AMediaCodec_flush(codec);
      if (status < 0) {
-@@ -1156,6 +1158,20 @@ int ff_mediacodec_dec_receive(AVCodecContext *avctx, MediaCodecDecContext *s,
+@@ -1163,6 +1165,20 @@ int ff_mediacodec_dec_receive(AVCodecContext *avctx, MediaCodecDecContext *s,
                  " flags=%" PRIu32 "\n", index, info.offset, info.size,
                  info.presentationTimeUs, info.flags);
  
@@ -979,7 +979,7 @@ index 25fc2b8..549021e 100644
          if (info.flags & ff_AMediaCodec_getBufferFlagEndOfStream(codec)) {
              s->eos = 1;
          }
-@@ -1289,3 +1303,30 @@ int ff_mediacodec_dec_is_flushing(AVCodecContext *avctx, MediaCodecDecContext *s
+@@ -1296,3 +1312,30 @@ int ff_mediacodec_dec_is_flushing(AVCodecContext *avctx, MediaCodecDecContext *s
  {
      return s->flushing;
  }

@@ -26,16 +26,16 @@ hevc8, hevc10, hevc10 60 fps, Dolby Vision 8.1 and one with four slices: holds o
 1.7 to 8.5 s -> none over 0.15 s; a lost keyframe 2.7 s (5 to 10 s where there is
 no other for long) -> 0.24 s (test_hevc_missing_ref.sh).
 ---
- libavcodec/hevc/hevcdec.c      |  11 ++-
+ libavcodec/hevc/hevcdec.c      |  11 +-
  libavcodec/hevc/hevcdec.h      |   3 +
- libavcodec/hevc/refs.c         |  50 +++++++++++
- libavcodec/hevc_skip_picture.h |  29 ++++++
- libavcodec/videotoolbox.c      | 197 ++++++++++++++++++++++++++++++++---------
+ libavcodec/hevc/refs.c         |  50 +++++++++
+ libavcodec/hevc_skip_picture.h |  29 +++++
+ libavcodec/videotoolbox.c      | 197 ++++++++++++++++++++++++++-------
  libavcodec/vt_internal.h       |   4 +
  6 files changed, 253 insertions(+), 41 deletions(-)
 
 diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
-index 1f1cd45..912e2d7 100644
+index 1fe31e5..73d1012 100644
 --- a/libavcodec/hevc/hevcdec.c
 +++ b/libavcodec/hevc/hevcdec.c
 @@ -3235,6 +3235,9 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
@@ -215,7 +215,7 @@ index 1890ecb..8b98efc 100644
  // start code or length) to buf. Returns its size, or -1.
  static inline int hevc_skip_picture(const HEVCSkipPicture *p, uint8_t *buf, int size)
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
-index badefcb..f38ab9c 100644
+index 89466bb..dc2a326 100644
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
 @@ -557,6 +557,9 @@ static void videotoolbox_stop(AVCodecContext *avctx)
@@ -228,7 +228,7 @@ index badefcb..f38ab9c 100644
  static void videotoolbox_forget_pictures(VTContext *vtctx)
  {
      for (int i = 0; i < vtctx->nb_kept; i++)
-@@ -1689,51 +1692,14 @@ static int videotoolbox_hevc_repeat_picture(AVCodecContext *avctx, const VTPictu
+@@ -1691,51 +1694,14 @@ static int videotoolbox_hevc_repeat_picture(AVCodecContext *avctx, const VTPictu
  {
      VTContext *vtctx = avctx->internal->hwaccel_priv_data;
      const HEVCContext *s = pic->hevc;
@@ -274,7 +274,7 @@ index badefcb..f38ab9c 100644
 -    };
 +    HEVCSkipPicture p;
      uint8_t *out, *nal;
-     int size, written = 0, offset;
+     int size, written = 0, offset, overflow = 0;
  
 -    if (s->nuh_layer_id || sps->scc_extension || pps->pps_scc_extension_flag ||
 -        pps->pps_multilayer_extension_flag || pps->pps_3d_extension_flag ||
@@ -283,7 +283,7 @@ index badefcb..f38ab9c 100644
          return AVERROR_PATCHWELCOME;
  
      // The session's POCs are the decoder's, or differ by a constant where an
-@@ -1808,6 +1774,157 @@ static int videotoolbox_hevc_repeat_picture(AVCodecContext *avctx, const VTPictu
+@@ -1814,6 +1780,157 @@ static int videotoolbox_hevc_repeat_picture(AVCodecContext *avctx, const VTPictu
      return 0;
  }
  
@@ -442,10 +442,10 @@ index badefcb..f38ab9c 100644
  static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
                                  VTPicture *pic, int ret)
 diff --git a/libavcodec/vt_internal.h b/libavcodec/vt_internal.h
-index 7402ae2..b5dee7d 100644
+index a7211cd..22d7ca9 100644
 --- a/libavcodec/vt_internal.h
 +++ b/libavcodec/vt_internal.h
-@@ -86,6 +86,10 @@ typedef struct VTContext {
+@@ -92,6 +92,10 @@ typedef struct VTContext {
      int                         poc_last_ref, poc_last_tid0, poc_offset;
  } VTContext;
  
