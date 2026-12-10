@@ -291,3 +291,8 @@
 # sink_note() reads nothing when verbose lines are not read; the player's
 # resume latency in the log; the thread of --sub-picture-text-callback.
 0412-avfoundation-sink-notes-resume-log-text-callback-thread.patch
+# A compressed stream's resume: the picture goes on when the sound is heard
+# to (the player's playhead seen to go on), from where the sound is then; the
+# watchdog's time bounds the wait (test_ao_avfoundation_sound_wait.sh,
+# test_ao_avfoundation_resume_heard.sh, test_avf_host_clock.sh).
+0413-avfoundation-a-passthrough-resume-waits-for-the-sound.patch

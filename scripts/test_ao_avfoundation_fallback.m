@@ -7,7 +7,9 @@
 // and of the mid-stream stall watchdog
 // (patches/mpv/pool/0302-avfoundation-supervise-the-passthrough-sink-mid-stream.patch),
 // and of what follows a stream that will not play again (0408: three new
-// items, then the output opened again, still compressed, with longer waits).
+// items, then the output opened again, still compressed, with longer waits),
+// and of a resume whose sound is waited for (0413), as far as a player that
+// never plays shows it: the wait, its end at a pause, a stop and its limit.
 // It drives the driver the way mpv does, against a real AVPlayer, in a process
 // whose main thread never services the main dispatch queue. AVPlayer attaches
 // an item there, so it never asks the resource loader for the stream and the
@@ -50,6 +52,14 @@ void ao_set_end_time_ns(struct ao *ao, int64_t out_time_ns)
 {
     anchors++;
     atomic_store(&end_time_ns, out_time_ns);
+}
+// (0413: whether the sound of a resume is waited for, and how often the
+// player was woken at the end of that.)
+static _Atomic int sound_waits, sound_wait_ends;
+void ao_set_sound_waits(struct ao *ao, bool waits)
+{
+    if (atomic_exchange(&sound_waits, waits) && !waits)
+        sound_wait_ends++;
 }
 bool af_fmt_is_spdif(int format) { return format >= AF_FORMAT_S_AAC && format < AF_FORMAT_COUNT; }
 int af_fmt_to_bytes(int format) { return 2; }
@@ -531,6 +541,112 @@ static void *run(void *unused)
                 free_ao(third);
             }
             t2 = t4;
+        }
+
+        // 0413: a resume whose sound is waited for. The core is told from
+        // the resume on that the sound has not gone on (the picture waits
+        // for that), the feed timer looks every 5 ms meanwhile, and mpv's
+        // clock stays anchored to the playhead. AVPlayer never plays here,
+        // so the wait ends at its limit, which is the watchdog's time: the
+        // picture is let go, and the watchdog does what it always did.
+        set_clock(t2 += 30 * GRACE);
+        struct ao *wait = open_ao(AF_FORMAT_S_EAC3);
+        CHECK(wait, "an E-AC-3 output opens for the resume");
+        if (wait) {
+            struct priv *q = wait->priv;
+            const int64_t timeout = q->avp_stall.timeout_ns;
+            audio_out_avfoundation.start(wait);
+            prime(wait);
+            dispatch_sync(q->queue, ^{ q->avp_start_deadline = -1; });
+            s = tick(wait);
+            CHECK(!sound_waits && !s.avp_sound_wait.waiting && s.avp_tick == AVP_TICK_NS,
+                  "nothing is waited for while it plays");
+            int ends = sound_wait_ends, wait_reloads = reloads;
+            audio_out_avfoundation.set_pause(wait, true);
+            s = on_queue(wait, false);
+            CHECK(!sound_waits && s.avp_tick == 0, "nor while paused");
+            set_clock(t2 += MP_TIME_S_TO_NS(30));
+            int warned = logged(MSGL_WARN, "playback stalled");
+            int anchored = anchors;
+            audio_out_avfoundation.set_pause(wait, false);
+            s = on_queue(wait, false);
+            CHECK(sound_waits && s.avp_sound_wait.waiting && s.avp_sound_wait.limit_ns == t2 + timeout,
+                  "a resume: the sound is waited for, for as long as the watchdog gives it (%.3f s)",
+                  (s.avp_sound_wait.limit_ns - t2) / 1e9);
+            CHECK(s.avp_tick == AVP_FAST_TICK_NS, "and looked for every 5 ms");
+            CHECK(anchors > anchored && atomic_load(&end_time_ns) == t2 + avp_written_ns(wait),
+                  "with mpv's clock standing at the playhead");
+            // The playhead stands: the wait goes on, the clock moves with the time.
+            set_clock(t2 + MP_TIME_MS_TO_NS(300));
+            s = tick(wait);
+            CHECK(sound_waits && s.avp_sound_wait.waiting && sound_wait_ends == ends &&
+                  atomic_load(&end_time_ns) == t2 + MP_TIME_MS_TO_NS(300) + avp_written_ns(wait),
+                  "a playhead that stands is waited for");
+            // A pause takes it back; the next resume waits anew, from then.
+            audio_out_avfoundation.set_pause(wait, true);
+            s = on_queue(wait, false);
+            CHECK(!sound_waits && !s.avp_sound_wait.waiting && s.avp_tick == 0 &&
+                  sound_wait_ends == ends + 1, "a pause ends the wait");
+            set_clock(t2 += MP_TIME_S_TO_NS(10));
+            audio_out_avfoundation.set_pause(wait, false);
+            s = on_queue(wait, false);
+            CHECK(sound_waits && s.avp_sound_wait.limit_ns == t2 + timeout,
+                  "the next resume waits again");
+            // The limit: the picture is let go, and the timer runs as usual.
+            set_clock(t2 + timeout - 1);
+            s = tick(wait);
+            CHECK(sound_waits && s.avp_tick == AVP_FAST_TICK_NS, "waited for until the limit");
+            set_clock(t2 + timeout);
+            s = tick(wait);
+            CHECK(!sound_waits && !s.avp_sound_wait.waiting && sound_wait_ends == ends + 2,
+                  "a sound that has not gone on by the limit is waited for no longer");
+            CHECK(s.avp_tick == AVP_TICK_NS, "and the timer runs at its own pace again");
+            CHECK(logged(MSGL_WARN, "playback stalled") == warned + 1 && s.avp_stall.restarts == 1 &&
+                  !s.spdif_reload_requested && reloads == wait_reloads,
+                  "the watchdog restarts the player as it always did");
+            // A stop (a seek) while it waits ends it too.
+            audio_out_avfoundation.set_pause(wait, true);
+            set_clock(t2 += MP_TIME_S_TO_NS(10));
+            audio_out_avfoundation.set_pause(wait, false);
+            CHECK(sound_waits, "(waited for again)");
+            audio_out_avfoundation.reset(wait);
+            s = on_queue(wait, false);
+            CHECK(!sound_waits && !s.avp_sound_wait.waiting && !s.item, "a stop ends the wait");
+            // An item whose start is still watched is given that time.
+            audio_out_avfoundation.start(wait);
+            s = prime(wait);
+            CHECK(s.avp_rate_applied && s.avp_start_deadline >= 0 && !sound_waits,
+                  "a new item's start is not a resume");
+            audio_out_avfoundation.set_pause(wait, true);
+            set_clock(t2 += MP_TIME_S_TO_NS(10));
+            audio_out_avfoundation.set_pause(wait, false);
+            s = on_queue(wait, false);
+            CHECK(sound_waits && s.avp_sound_wait.limit_ns == t2 + GRACE,
+                  "a resume of an item that has not started waits for its start's time");
+            audio_out_avfoundation.uninit(wait);
+            free_ao(wait);
+        }
+        // A resume set for a time says when the sound goes on: not waited for.
+        set_clock(t2 += 30 * GRACE);
+        struct ao *timed = open_ao(AF_FORMAT_S_EAC3);
+        if (timed) {
+            struct priv *q = timed->priv;
+            audio_out_avfoundation.start(timed);
+            prime(timed);
+            audio_out_avfoundation.set_pause(timed, true);
+            atomic_store(&sound_waits, 0);
+            // (As avp_resume() leaves it for an item that is ready, with
+            // --ao-avfoundation-compressed-resume-ahead: none is ready here.)
+            dispatch_sync(q->queue, ^{
+                q->avp_start_deadline = -1;
+                q->opt_compressed_resume_ahead = 0.1;
+            });
+            audio_out_avfoundation.set_pause(timed, false);
+            s = on_queue(timed, false);
+            CHECK(s.avp_resume_check ? !sound_waits : sound_waits,
+                  "a resume is waited for unless it was set for a time");
+            audio_out_avfoundation.uninit(timed);
+            free_ao(timed);
         }
 
         // With the watchdog off, a stalled player is left alone, as before.

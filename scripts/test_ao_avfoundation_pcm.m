@@ -47,6 +47,7 @@ void ao_finish_streaming(struct ao *ao)
     finishes++;
 }
 void ao_set_end_time_ns(struct ao *ao, int64_t out_time_ns) {}
+void ao_set_sound_waits(struct ao *ao, bool waits) { abort(); }
 int ao_read_data(struct ao *ao, void **data, int samples, int64_t out_time_ns,
                  bool *eof, bool pad_silence, bool blocking)
 {

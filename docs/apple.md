@@ -138,6 +138,22 @@ AVPlayer reports that it is waiting to play (rebuffering), the allowance is
 four times the timeout, so a slow source is not disturbed, but a wait that
 never ends still gets the restart and the new item.
 
+After a pause the picture goes on when the sound is heard to (patch 0413).
+AVPlayer takes its own time to go on with a compressed stream, some tenths of
+a second that differ by the television and the receiver, and says nothing of
+it ahead. From the resume until the playhead is seen to go on (the item's
+timebase, looked at every 5 ms) the sink tells the core that its sound waits:
+`vo_avfoundation` in host mode holds the frame of the pause, takes no new
+frame, and then starts its clock by the time the core works out from the
+playhead that plays, as far on as the sound already is. No setting holds a
+time for it. The wait is bounded by the watchdog's own time (the stall
+timeout, or the 2 s of an item that is still starting): after it the picture
+starts as it did before, and the restart, the new item and the output opened
+again follow as described above. A pause, a seek or a stop in between takes
+the wait back. `--ao-avfoundation-compressed-resume-ahead`, when set, still
+schedules the resume for a time instead, and the PCM sink starts its clock
+ahead as before (0364, 0406).
+
 ## Dolby Vision profile 7
 
 VideoToolbox takes profile 8.1, so FFmpeg converts a profile 7 stream's RPUs

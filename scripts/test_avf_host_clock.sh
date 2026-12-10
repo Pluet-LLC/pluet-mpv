@@ -7,7 +7,9 @@
 # sound goes on (the PCM sink's clock starts ahead, a passthrough resume may be
 # set for a time) so that each of them comes up with its sound; the frames after
 # a seek keep their spacing; a seek, a frame step and a redraw while paused
-# show at once, the redraw without skipping what is queued. Pass an
+# show at once, the redraw without skipping what is queued. A compressed
+# stream's resume (0413): the clock stands until the sound is heard to go on,
+# however long the player takes, and goes on where the sound is. Pass an
 # already-patched mpv tree for offline use; otherwise fetch and patch the
 # pinned source.
 set -euo pipefail

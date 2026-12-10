@@ -33,6 +33,8 @@ void ao_request_pcm_fallback(struct ao *ao) { abort(); }
 void ao_stop_streaming(struct ao *ao) { abort(); }
 void ao_stop_streaming_tail(struct ao *ao) { tails++; }
 void ao_finish_streaming(struct ao *ao) { abort(); }
+// (Only the compressed sink waits for the sound of a resume.)
+void ao_set_sound_waits(struct ao *ao, bool waits) { abort(); }
 void ao_set_end_time_ns(struct ao *ao, int64_t out_time_ns)
 {
     anchors++;

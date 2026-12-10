@@ -1,0 +1,758 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 03:20:00 +0000
+Subject: [PATCH] avfoundation: a passthrough resume waits until the sound is
+ heard to go on
+
+A resume of a compressed stream tells AVPlayer to go on, and its sound goes
+on when the player gets there: some tenths of a second later, by the
+television and the receiver, and nothing says ahead how many. mpv's clock is
+the playhead (0042), so it stands until then, and the time the core works
+out for the next frame moves on with every look. Host mode's picture started
+by the first of those times (0406), which was the moment of the resume: the
+queued frames ran ahead of their sound by the player's time, and the last of
+them then stood that long until the sound had caught up.
+--ao-avfoundation-compressed-resume-ahead (0365) could hide it with a time
+that fits one television.
+
+The picture now waits until the sound is heard to go on, and starts from
+where the sound is then:
+
+- ao_avfoundation looks at the item's timebase every 5 ms after a resume
+  (the "avp sound wait" region) and tells the core that its sound waits
+  (ao_set_sound_waits()) until the playhead is seen to go on: further on at
+  a look with its timebase running, or at two looks in a row. A playhead
+  that has not gone on by the watchdog's own time (the stall timeout; the
+  2 s of an item that is still starting) ends the wait as well, and the
+  watchdog, the new item and the output opened again (0302, 0372, 0408) go
+  on as they were. A pause, a stop, a new item and the end of the stream
+  end it without a look. A resume set for a time is not waited for.
+
+- The player passes it on to the VO (update_vo_sound_wait(),
+  vo_set_frame_plan_held()), before the VO hears of the resume. While it
+  lasts no time is a plan (vo_ask_frame_plan(), VOCTRL_FRAME_PLAN), and a
+  driver that sets vo->waits_for_sound is given no timed frame and told of
+  the beginning and the end (VOCTRL_FRAME_PLAN_HELD). The output wakes the
+  player at the end, whose next time for a frame is of the playhead that
+  plays.
+
+- vo_avfoundation in host mode keeps its clock standing meanwhile, the frame
+  of the pause on screen, also with nothing queued and past the second a
+  resume waits for a plan (ten for a core that never ends the wait). The
+  plan after it sets the start as before. That start is late by the time it
+  took to hear of the sound, and by what the player left out when it went
+  on: the clock goes on that much further on
+  (avf_host_clock_resume_late()), in whole refreshes with the refresh known,
+  so the queued frames come up with their sound from the first one, and what
+  is left out is that much of the time the frame on screen had left.
+
+Nothing changes for the PCM sink, whose clock is started ahead (0364, 0406),
+for other video outputs and media mode, or with the frames timed by the
+display.
+
+test_ao_avfoundation_sound_wait.sh, test_ao_avfoundation_resume_heard.sh,
+test_avf_host_clock.sh, test_ao_avfoundation_fallback.sh.
+---
+ audio/out/ao.h              |   1 +
+ audio/out/ao_avfoundation.m | 145 +++++++++++++++++++++++++++++++++++-
+ audio/out/buffer.c          |  21 ++++++
+ audio/out/internal.h        |   1 +
+ player/core.h               |   1 +
+ player/playloop.c           |   3 +
+ player/video.c              |  19 +++++
+ video/out/vo.c              |  49 ++++++++++++
+ video/out/vo.h              |  11 +++
+ video/out/vo_avfoundation.m | 117 +++++++++++++++++++++++++++--
+ 10 files changed, 361 insertions(+), 7 deletions(-)
+
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+index 3be005d..3d707a8 100644
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -107,6 +107,7 @@ void ao_start(struct ao *ao);
+ void ao_set_paused(struct ao *ao, bool paused, bool eof);
+ void ao_drain(struct ao *ao);
+ bool ao_is_playing(struct ao *ao);
++bool ao_sound_waits(struct ao *ao);
+ struct mp_async_queue;
+ struct mp_async_queue *ao_get_queue(struct ao *ao);
+ int ao_query_and_reset_events(struct ao *ao, int events);
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index a4cf7c4..408ba5e 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -201,6 +201,75 @@ static int64_t avp_retry_grace_ns(const struct avp_retry *r, int64_t base_ns)
+ }
+ // --- end avp stall watchdog
+ 
++// --- avp sound wait (host-testable; keep freestanding)
++// A resume of the compressed sink. The player is told to go on, and its sound
++// goes on when it gets there: some tenths of a second later, by the
++// television and the receiver, and nothing says ahead how many. mpv's clock
++// is the playhead, so it stands until then, and the time the core works out
++// for the next frame moves on with it. The picture went on by the first of
++// those times, which was the moment of the resume: the frames queued ran
++// ahead of the sound, and the last of them then stood until the sound had
++// caught up. The core is now told that the sound waits
++// (ao_set_sound_waits()) from the resume until the playhead is seen to go
++// on: further on than it was at a look with its timebase running, or at two
++// looks in a row. Its next time for a frame is then of the sound that plays,
++// and the picture starts by that one. A playhead that has not gone on by
++// limit_ns ends the wait as well (AVP_SOUND_LATE): the picture never waits
++// longer than the watchdogs give the player, which go on as they were.
++struct avp_sound_wait {
++    bool waiting;
++    int64_t pos_ns;     // the playhead at the resume, then at the last look
++    int64_t limit_ns;   // mp_time_ns() at which the wait is given up
++    int moves;          // looks in a row that found it further on
++};
++
++enum avp_sound {
++    AVP_SOUND_IDLE,     // nothing is waited for
++    AVP_SOUND_WAITS,
++    AVP_SOUND_ON,       // the playhead goes on: the wait is over
++    AVP_SOUND_LATE,     // it has not by the limit: the wait is over
++};
++
++static void avp_sound_wait_begin(struct avp_sound_wait *s, int64_t now,
++                                 int64_t pos, int64_t grace_ns)
++{
++    s->waiting = true;
++    s->pos_ns = pos;
++    s->limit_ns = now + grace_ns;
++    s->moves = 0;
++}
++
++// A pause, a stop, or the stream given to another item or output.
++static void avp_sound_wait_end(struct avp_sound_wait *s)
++{
++    s->waiting = false;
++}
++
++// One look at the playhead (pos) and at whether its timebase runs.
++static enum avp_sound avp_sound_wait_check(struct avp_sound_wait *s, int64_t now,
++                                           int64_t pos, bool running)
++{
++    if (!s->waiting)
++        return AVP_SOUND_IDLE;
++    if (pos > s->pos_ns) {
++        s->pos_ns = pos;
++        if (running || ++s->moves >= 2) {
++            s->waiting = false;
++            return AVP_SOUND_ON;
++        }
++    } else {
++        // (Set back by the player before it starts: on from there.)
++        s->pos_ns = pos;
++        s->moves = 0;
++    }
++    if (now >= s->limit_ns) {
++        s->waiting = false;
++        return AVP_SOUND_LATE;
++    }
++    return AVP_SOUND_WAITS;
++}
++// --- end avp sound wait
++
+ #if TARGET_OS_IPHONE
+ // --- avf route channels (host-testable; keep freestanding)
+ // The session's number of output channels is asked for when an output opens:
+@@ -360,6 +429,10 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     // AVPlayer (avp_schedule_start()).
+     bool avp_start_plain;        // given up: left to AVPlayer after all
+     bool avp_fast;               // the timer runs at AVP_FAST_TICK_NS
++    int64_t avp_tick;            // what it runs at (0: idle)
++    // A resume whose sound is not heard to go on yet ("avp sound wait");
++    // the timer runs at AVP_FAST_TICK_NS meanwhile. p->queue only.
++    struct avp_sound_wait avp_sound_wait;
+     int64_t avp_clock0;          // AVP_START_JOIN: mp_time_ns() at which stream
+                                  // time 0 is due; while paused, how far it is
+     int64_t avp_sched_at;        // mp_time_ns() of the scheduled start, or 0
+@@ -665,19 +738,35 @@ static void avp_apply_volume(struct ao *ao)
+ 
+ static void avp_timer_idle(struct priv *p)
+ {
++    p->avp_tick = 0;
+     dispatch_source_set_timer(p->avp_timer, DISPATCH_TIME_FOREVER,
+                               DISPATCH_TIME_FOREVER, 0);
+ }
+ 
+ static void avp_timer_arm(struct priv *p)
+ {
+-    int64_t tick = p->avp_fast ? AVP_FAST_TICK_NS : AVP_TICK_NS;
++    int64_t tick = p->avp_fast || p->avp_sound_wait.waiting ? AVP_FAST_TICK_NS
++                                                             : AVP_TICK_NS;
++    p->avp_tick = tick;
+     dispatch_source_set_timer(
+         p->avp_timer,
+         dispatch_time(DISPATCH_TIME_NOW, tick),
+         tick, tick / 2);
+ }
+ 
++// The wait for the sound of a resume is over without a look at the playhead
++// ("avp sound wait"): a pause, a stop, or the stream goes to another item or
++// output, which start as any of them does.
++static void avp_sound_wait_over(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (!p->avp_sound_wait.waiting)
++        return;
++    avp_sound_wait_end(&p->avp_sound_wait);
++    ao_set_sound_waits(ao, false);
++}
++
+ // Stop the player and ask the core to decode this track instead. The next
+ // track or file opens a fresh output and tries native playback again.
+ static void spdif_reload(struct ao *ao)
+@@ -686,6 +775,7 @@ static void spdif_reload(struct ao *ao)
+ 
+     if (p->spdif_reload_requested)
+         return;
++    avp_sound_wait_over(ao);
+     p->spdif_reload_requested = true;
+     [p->player setRate:0];
+     avp_timer_idle(p);
+@@ -1083,6 +1173,39 @@ static void avp_check_resume(struct ao *ao, int64_t now)
+     [p->player setRate:1];
+ }
+ 
++// A resume whose sound is waited for ("avp sound wait"): look at the playhead,
++// after mpv's clock was anchored to it (avp_anchor_clock()), so the time the
++// core works out when it is told is of the playhead that goes on.
++static void avp_check_sound(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    struct avp_sound_wait *w = &p->avp_sound_wait;
++
++    if (w->waiting) {
++        int64_t now = mp_time_ns();
++        CMTimebaseRef timebase = p->item.timebase;
++        bool running = timebase && CMTimebaseGetRate(timebase) > 0;
++        int64_t pos = avp_current_time_ns(ao);
++        switch (avp_sound_wait_check(w, now, pos, running)) {
++        case AVP_SOUND_ON:
++            MP_VERBOSE(ao, "the sound goes on at %.3fs; the picture starts with it\n",
++                       pos / 1e9);
++            break;
++        case AVP_SOUND_LATE:
++            MP_VERBOSE(ao, "the sound has not gone on at %.3fs (rate %.1f, time "
++                       "control %d); the picture waits for it no longer\n",
++                       pos / 1e9, p->player.rate, (int)p->player.timeControlStatus);
++            break;
++        default:
++            return;
++        }
++        ao_set_sound_waits(ao, false);
++    }
++    // The timer's own pace again.
++    if (p->avp_tick == AVP_FAST_TICK_NS && !p->avp_fast)
++        avp_timer_arm(p);
++}
++
+ // Apply the desired transport state, with the startup workaround: prime the
+ // player, and when the playhead refuses to move, first seek to the stream
+ // start, then give up and fall back to PCM (the item of a start; one made
+@@ -1334,11 +1457,15 @@ static void feed_avp(struct ao *ao)
+     if (p->spdif_reload_requested)
+         return;
+     avp_anchor_clock(ao);
++    avp_check_sound(ao);
+     avp_serve_requests(ao);
+     avp_trim_window(ao);
+     avp_update_transport(ao);
+     avp_supervise_playback(ao);
+     avp_check_end(ao);
++    // (The end of the stream: nothing looks at the playhead after it.)
++    if (!p->avp_playing)
++        avp_sound_wait_over(ao);
+ }
+ 
+ // An asset/item pair for the player, which reads the window from offset 0 and
+@@ -1499,6 +1626,7 @@ static void avp_recover(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+ 
++    avp_sound_wait_over(ao);
+ #if TARGET_OS_IPHONE
+     avp_activate_session(ao, "new item");
+ #endif
+@@ -2233,6 +2361,7 @@ static void stop(struct ao *ao)
+     void (^stop_block)(void) = ^{
+         if (p->spdif) {
+             p->avp_playing = false;
++            avp_sound_wait_over(ao);
+             avp_timer_idle(p);
+             avp_teardown_item(ao);
+             avp_stall_reset(&p->avp_stall);
+@@ -2274,6 +2403,7 @@ static bool set_pause(struct ao *ao, bool paused)
+             // must not count as a stall.
+             avp_stall_hold(&p->avp_stall);
+             if (paused) {
++                avp_sound_wait_over(ao);
+                 avp_timer_idle(p);
+                 [p->player setRate:0];
+                 p->avp_resume_check = 0;
+@@ -2290,6 +2420,19 @@ static bool set_pause(struct ao *ao, bool paused)
+                     avp_resume(ao);
+                     if (p->avp_start_deadline >= 0)
+                         p->avp_start_deadline = mp_time_ns() + AVP_GRACE_NS(p);
++                    // The picture waits until the sound is heard to go on
++                    // ("avp sound wait"), for as long as the watchdog of
++                    // this item gives the player. (Not for a resume set for
++                    // a time, which says when.)
++                    if (!p->avp_resume_check) {
++                        bool starting = p->avp_start_deadline >= 0 ||
++                                        p->avp_stall.timeout_ns <= 0;
++                        avp_sound_wait_begin(&p->avp_sound_wait, p->avp_resumed_at,
++                                             p->avp_resumed_pos,
++                                             starting ? AVP_GRACE_NS(p)
++                                                      : p->avp_stall.timeout_ns);
++                        ao_set_sound_waits(ao, true);
++                    }
+                 }
+                 avp_timer_arm(p);
+                 feed_avp(ao);
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+index bfdbd01..da0b450 100644
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -62,6 +62,7 @@ struct buffer_state {
+     bool hw_paused;             // driver->set_pause() was used successfully
+ 
+     int64_t end_time_ns;        // absolute output time of last played sample
++    atomic_bool sound_waits;    // ao_set_sound_waits()
+     bool tail;                  // pull AOs: no longer streaming after EOF, but
+                                 // the device still plays what it was given
+     bool tail_paused;           // driver->set_pause() was used on the tail
+@@ -255,6 +256,26 @@ void ao_set_end_time_ns(struct ao *ao, int64_t out_time_ns)
+     mp_mutex_unlock(&p->lock);
+ }
+ 
++// Pull AOs with a hardware pause: after the driver's set_pause(ao, false) the
++// device has been asked to go on and is not heard to yet (waits), or it is,
++// or the driver has given up waiting to hear of it (!waits). While it waits
++// the end time the driver sets stands for a sound that has not gone on, and
++// ao_sound_waits() tells the player, which is woken when the wait is over.
++// The driver ends it itself at a pause and a reset, and by a limit of its own.
++void ao_set_sound_waits(struct ao *ao, bool waits)
++{
++    struct buffer_state *p = ao->buffer_state;
++    if (atomic_exchange(&p->sound_waits, waits) != waits && !waits)
++        ao->wakeup_cb(ao->wakeup_ctx);
++}
++
++// Whether the output was resumed and its sound is not heard to go on yet: the
++// audio clock stands, and where it will go on from is not known.
++bool ao_sound_waits(struct ao *ao)
++{
++    return atomic_load(&ao->buffer_state->sound_waits);
++}
++
+ // Same as ao_read_data(), but convert data according to *fmt.
+ // fmt->src_fmt and fmt->channels must be the same as the AO parameters.
+ int ao_read_data_converted(struct ao *ao, struct ao_convert_fmt *fmt,
+diff --git a/audio/out/internal.h b/audio/out/internal.h
+index 4954772..158f9f5 100644
+--- a/audio/out/internal.h
++++ b/audio/out/internal.h
+@@ -236,6 +236,7 @@ int ao_read_data(struct ao *ao, void **data, int samples, int64_t out_time_ns, b
+ // is wrong whenever the device clock does not run at rate 1 (a transport still
+ // prerolling, a stall, a resume). Ignored unless the AO is streaming.
+ void ao_set_end_time_ns(struct ao *ao, int64_t out_time_ns);
++void ao_set_sound_waits(struct ao *ao, bool waits);
+ 
+ bool ao_chmap_sel_adjust(struct ao *ao, const struct mp_chmap_sel *s,
+                          struct mp_chmap *map);
+diff --git a/player/core.h b/player/core.h
+index 87085fb..d53d599 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -764,6 +764,7 @@ bool disc_nav_mouse_pos_to_src(struct MPContext *mpctx, int src_w, int src_h,
+                                int *out_x, int *out_y);
+ 
+ // video.c
++void update_vo_sound_wait(struct MPContext *mpctx);
+ void reset_video_state(struct MPContext *mpctx);
+ int init_video_decoder(struct MPContext *mpctx, struct track *track);
+ void uninit_video_decoder(struct MPContext *mpctx);
+diff --git a/player/playloop.c b/player/playloop.c
+index 67cc5f4..28b3626 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -189,6 +189,9 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
+             ao_set_paused(mpctx->ao, internal_paused, eof);
+         }
+ 
++        // (Whether the sound is still to be heard to go on, before the VO
++        // hears of the resume.)
++        update_vo_sound_wait(mpctx);
+         if (mpctx->video_out)
+             vo_set_paused(mpctx->video_out, internal_paused);
+ 
+diff --git a/player/video.c b/player/video.c
+index 748e62e..cc804a0 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -723,6 +723,23 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
+     }
+ }
+ 
++// An audio output that was resumed and whose sound is not heard to go on yet
++// (ao_sound_waits(): a compressed stream's player takes its own time, which
++// differs by the television and the receiver): the audio clock stands, and the
++// time worked out for the next frame moves on with every look at it. The VO is
++// told that there is no plan yet (vo_set_frame_plan_held()); a driver that
++// starts its picture by the plan waits for the first one after it, which is of
++// the sound that goes on. At a resume this is said before the VO hears of the
++// resume (set_pause_state()). (Not with the frames timed by the display,
++// which have no plan.)
++void update_vo_sound_wait(struct MPContext *mpctx)
++{
++    if (!mpctx->video_out)
++        return;
++    bool waits = mpctx->ao && ao_sound_waits(mpctx->ao) && !mpctx->display_sync_active;
++    vo_set_frame_plan_held(mpctx->video_out, waits);
++}
++
+ // Update the A/V sync difference when a new video frame is being shown.
+ static void update_av_diff(struct MPContext *mpctx, double offset)
+ {
+@@ -1144,6 +1161,8 @@ void write_video(struct MPContext *mpctx)
+     struct vo_chain *vo_c = mpctx->vo_chain;
+     struct vo *vo = vo_c->vo;
+ 
++    update_vo_sound_wait(mpctx);
++
+     if (vo_c->filter->reconfig_happened) {
+         mp_notify(mpctx, MPV_EVENT_VIDEO_RECONFIG, NULL);
+         vo_c->filter->reconfig_happened = false;
+diff --git a/video/out/vo.c b/video/out/vo.c
+index 67b57f1..a89e50a 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -181,6 +181,11 @@ struct vo_internal {
+     int64_t plan_pts;
+     bool plan_wanted;
+     bool send_plan;
++    // The player's plans are not of the sound yet (vo_set_frame_plan_held()),
++    // and whether a driver that waits for the sound is to be told of that
++    // (VOCTRL_FRAME_PLAN_HELD).
++    bool plan_held;
++    bool send_held;
+ 
+     bool rendering;                 // true if an image is being rendered
+     struct vo_frame *frame_queued;  // should be drawn next
+@@ -858,6 +863,14 @@ bool vo_is_ready_for_frame(struct vo *vo, int64_t next_pts)
+     mp_mutex_lock(&in->lock);
+     bool r = vo->config_ok && !in->frame_queued &&
+              (!in->current_frame || in->current_frame->num_vsyncs < 1);
++    // The sound was resumed and is not heard to go on yet: a time worked out
++    // by it is of a clock that stands, so it is no plan, and a driver that
++    // waits for the sound takes no frame by it. (The player is woken when
++    // that is over, and asks again.)
++    if (next_pts >= 0 && in->plan_held && vo->waits_for_sound) {
++        mp_mutex_unlock(&in->lock);
++        return false;
++    }
+     // The plan for the frame after the ones the VO has (one still queued here
+     // is not counted by the driver yet).
+     if (next_pts >= 0 && vo->config_ok && !in->frame_queued) {
+@@ -1231,12 +1244,17 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+         bool send_plan = in->send_plan && in->plan_wanted && !send_pause;
+         int64_t plan_pts = in->plan_pts;
+         in->send_plan = false;
++        bool send_held = in->send_held && vo->waits_for_sound;
++        bool plan_held = in->plan_held;
++        in->send_held = false;
+         mp_mutex_unlock(&in->lock);
+ 
+         if (send_reset)
+             vo->driver->control(vo, VOCTRL_RESET, NULL);
+         if (send_pause)
+             vo->driver->control(vo, vo_paused ? VOCTRL_PAUSE : VOCTRL_RESUME, NULL);
++        if (send_held)
++            vo->driver->control(vo, VOCTRL_FRAME_PLAN_HELD, &plan_held);
+         if (send_plan)
+             vo->driver->control(vo, VOCTRL_FRAME_PLAN, &plan_pts);
+         if (wait_until > now && redraw) {
+@@ -1317,6 +1335,37 @@ int64_t vo_ask_frame_plan(struct vo *vo, bool wanted)
+     return plan;
+ }
+ 
++// For the player: whether the times it works out for the next frame are of a
++// sound that was resumed and is not heard to go on yet (ao_sound_waits()).
++// While they are, none of them is a plan (vo_ask_frame_plan() has none, no
++// VOCTRL_FRAME_PLAN is sent), and a driver that waits for the sound
++// (vo->waits_for_sound) is given no timed frame and told of the beginning and
++// the end of it with VOCTRL_FRAME_PLAN_HELD. The first plan after it is of
++// the sound that goes on.
++void vo_set_frame_plan_held(struct vo *vo, bool held)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    if (in->plan_held != held) {
++        in->plan_held = held;
++        in->plan_pts = 0;
++        in->send_plan = false;
++        in->send_held = true;
++        wakeup_locked(vo);
++    }
++    mp_mutex_unlock(&in->lock);
++}
++
++// For the driver, on the VO thread: what the player last said.
++bool vo_frame_plan_held(struct vo *vo)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    bool held = in->plan_held;
++    mp_mutex_unlock(&in->lock);
++    return held;
++}
++
+ int64_t vo_get_drop_count(struct vo *vo)
+ {
+     mp_mutex_lock(&vo->in->lock);
+diff --git a/video/out/vo.h b/video/out/vo.h
+index e137e58..50d15de 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -66,6 +66,10 @@ enum mp_voctrl {
+     /* The time the core plans the next frame for (int64_t*, as vo_frame.pts);
+      * only to a driver that asked (vo_ask_frame_plan()) */
+     VOCTRL_FRAME_PLAN,
++    /* The player's plans are held until the sound that was resumed is heard
++     * to go on, or no longer (bool*); only to a driver with waits_for_sound
++     * (vo_set_frame_plan_held()) */
++    VOCTRL_FRAME_PLAN_HELD,
+     /* signal a redraw occurred */
+     VOCTRL_REDRAW,
+ 
+@@ -491,6 +495,11 @@ struct vo {
+     // render_frame()), instead of after the frame drawn in that iteration.
+     bool pause_with_frame;
+ 
++    // Set by the driver on the VO thread: after a resume its picture goes on
++    // when the sound is heard to (vo_set_frame_plan_held()); until then it is
++    // given no timed frame.
++    bool waits_for_sound;
++
+     // --- The following fields are only changed with vo_reconfig(), and can
+     //     be accessed unsynchronized (read-only).
+ 
+@@ -567,6 +576,8 @@ void vo_set_queue_params(struct vo *vo, int64_t offset_ns, int num_req_frames,
+ // the audio clock makes on most core wakeups. 0 disables.
+ void vo_set_queue_slack(struct vo *vo, int64_t slack_ns);
+ int64_t vo_ask_frame_plan(struct vo *vo, bool wanted);
++void vo_set_frame_plan_held(struct vo *vo, bool held);
++bool vo_frame_plan_held(struct vo *vo);
+ void vo_set_audio_speed_hint(struct vo *vo, double speed);
+ double vo_get_audio_speed_hint(struct vo *vo);
+ void vo_set_audio_speed_applied(struct vo *vo, bool applied);
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 0ed07a6..1b28196 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -2469,6 +2469,45 @@ static void avf_host_clock_plan(struct avf_host_clock *c, int64_t start_host_ns)
+     c->shift_ns = c->stopped_ns - start_host_ns;
+ }
+ 
++// A resume whose sound is not heard to go on yet (a compressed stream's
++// player: the core holds its plans until it is, vo_set_frame_plan_held()).
++// Whether the clock waits for that: also with nothing queued, since no frame
++// comes until then.
++static bool avf_host_clock_sound_waits(const struct avf_host_clock *c)
++{
++    return c->stopped && !c->fresh;
++}
++
++// The start after such a wait. The plan then is of a sound that plays
++// already: by it the clock would have started when the sound went on, which
++// is as long ago as it took to hear of it, and the start set for
++// start_host_ns (avf_host_clock_resume_start(), never before now) is late by
++// that. The clock goes on that much further on instead, in whole refreshes
++// with the refresh known (so the frames keep their places inside them): the
++// frames queued come up with their sound from the first one on, and what is
++// left out is that much of the time the frame on screen had left. No further
++// than the end of the queue. Returns how far it was moved.
++static int64_t avf_host_clock_resume_late(struct avf_host_clock *c,
++                                          int64_t queue_end_ns, int64_t frame_host_ns,
++                                          int64_t start_host_ns, int64_t period_ns)
++{
++    if (!c->stopped)
++        return 0;
++    int64_t queued = queue_end_ns > c->stopped_ns ? queue_end_ns - c->stopped_ns : 0;
++    int64_t late = start_host_ns - (frame_host_ns - queued);
++    if (late <= 0)
++        return 0;
++    if (period_ns > 0) {
++        late = (late + period_ns / 2) / period_ns * period_ns;
++        if (late > queued)
++            late = queued / period_ns * period_ns;
++    }
++    if (late > queued)
++        late = queued;
++    c->stopped_ns += late;
++    return late;
++}
++
+ // A reset (now_ns: timebase time): the clock goes past the last stamp handed
+ // over, if it is not there yet. Returns where it was moved to, 0: nowhere.
+ static int64_t avf_host_clock_reset(struct avf_host_clock *c, int64_t now_ns)
+@@ -2915,6 +2954,12 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     // (host_start_hold()) and gives it back after (host_start_arm()).
+     int64_t host_resume_ns, host_start_ns;
+     bool host_plan_asked;       // vo_ask_frame_plan()
++    // The resume waits for a sound that is not heard to go on yet
++    // (VOCTRL_FRAME_PLAN_HELD): no time of a frame sets the start, and the
++    // start without one is AVF_HOST_SOUND_WAIT_NS away. And whether it has
++    // at all since the resume: the start is then set late
++    // (avf_host_clock_resume_late()).
++    bool host_sound_waits, host_sound_waited;
+     dispatch_source_t host_start_timer;
+     atomic_bool host_start_fired;
+     // Host mode: frames stamped inside their refresh ("avf vsync snap"). The
+@@ -3805,6 +3850,10 @@ static void reset_media_timing(struct priv *p)
+ // How long a resume with frames queued waits for the first frame planned
+ // after it before the clock starts without one (no video left to come).
+ #define AVF_HOST_RESUME_WAIT_NS MP_TIME_MS_TO_NS(1000)
++// The same while the core says that the sound is not heard to go on yet. The
++// audio output ends that itself, by its own watchdog (4 s unless set
++// otherwise); this is for a core that never says so.
++#define AVF_HOST_SOUND_WAIT_NS MP_TIME_MS_TO_NS(10000)
+ 
+ // --- avf host timebase drift (host-testable; keep freestanding) ---
+ // Whether a host-mode timebase has left mp_time_ns(). before_ns and after_ns
+@@ -4003,6 +4052,7 @@ static void host_start_drop(struct vo *vo)
+     host_start_hold(p);
+     p->host_start_ns = 0;
+     p->host_clock.resume_wait = false;
++    p->host_sound_waits = p->host_sound_waited = false;
+     host_plan_ask(vo, false);
+ }
+ 
+@@ -4034,6 +4084,15 @@ static void host_clock_resume_frame(struct vo *vo, int64_t host_ns)
+         host_plan_ask(vo, false);
+         return;
+     }
++    // A time worked out while the sound's clock stands is of nothing: only
++    // a frame that was on its way when the pause came has one then. (The
++    // core gives no other until the wait is over, and may give the first
++    // after it before VOCTRL_FRAME_PLAN_HELD has come.)
++    if (p->host_sound_waits) {
++        if (vo_frame_plan_held(vo))
++            return;
++        p->host_sound_waits = false;
++    }
+     int64_t now = mp_time_ns(), vsync, period = 0, nominal;
+     if (!vsync_snap_grid(p, now, &vsync, &period, &nominal))
+         period = 0;
+@@ -4041,9 +4100,18 @@ static void host_clock_resume_frame(struct vo *vo, int64_t host_ns)
+                                                 p->host_resume_ns, now, period);
+     if (!start)
+         return;
++    // The sound was waited for and plays already: the clock goes on where
++    // the sound is.
++    int64_t late = p->host_sound_waited
++        ? avf_host_clock_resume_late(c, p->host_queue_end_ns, host_ns, start, period) : 0;
+     MP_VERBOSE(vo, "host clock: starts in %.1f ms, %.1f ms after the resume, for the "
+-               "frame due in %.1f ms\n", (start - now) / 1e6,
+-               (start - p->host_resume_ns) / 1e6, (host_ns - now) / 1e6);
++               "frame due in %.1f ms%s\n", (start - now) / 1e6,
++               (start - p->host_resume_ns) / 1e6, (host_ns - now) / 1e6,
++               p->host_sound_waited ? " (the sound was waited for)" : "");
++    if (late)
++        MP_VERBOSE(vo, "host clock: it goes on %.1f ms further on, where the sound "
++                   "is\n", late / 1e6);
++    p->host_sound_waited = false;
+     avf_host_clock_plan(c, start);
+     p->host_start_ns = start;
+     host_plan_ask(vo, false);
+@@ -4061,18 +4129,27 @@ static void host_clock_resume(struct vo *vo)
+     if (!c->stopped || !p->timebase)
+         return;
+     p->host_resume_end_ns = c->fresh ? 0 : p->host_queue_end_ns;
+-    if (!avf_host_clock_resume_waits(c, p->host_queue_end_ns)) {
++    // The sound is not heard to go on yet (a compressed stream's player):
++    // the core has no plan until it is, and gives no frame.
++    bool sound_waits = vo_frame_plan_held(vo) && avf_host_clock_sound_waits(c);
++    if (!avf_host_clock_resume_waits(c, p->host_queue_end_ns) && !sound_waits) {
+         host_start_now(vo, "");
+         return;
+     }
+     // With frames queued it starts with the sound: by the time the core
+     // plans the next frame for (VOCTRL_FRAME_PLAN, or that frame itself in
+-    // draw_frame()), or after AVF_HOST_RESUME_WAIT_NS without one.
++    // draw_frame()), or after AVF_HOST_RESUME_WAIT_NS without one
++    // (AVF_HOST_SOUND_WAIT_NS while the sound is waited for).
+     c->resume_wait = true;
++    p->host_sound_waits = p->host_sound_waited = sound_waits;
+     p->host_resume_ns = mp_time_ns();
+-    p->host_start_ns = p->host_resume_ns + AVF_HOST_RESUME_WAIT_NS;
++    p->host_start_ns = p->host_resume_ns +
++                       (sound_waits ? AVF_HOST_SOUND_WAIT_NS : AVF_HOST_RESUME_WAIT_NS);
+     MP_VERBOSE(vo, "host clock: resumed with %.1f ms of frames queued; it starts "
+-               "with the sound\n", (p->host_queue_end_ns - c->stopped_ns) / 1e6);
++               "with the sound%s\n",
++               (p->host_queue_end_ns > c->stopped_ns
++                    ? p->host_queue_end_ns - c->stopped_ns : 0) / 1e6,
++               sound_waits ? ", when that is heard to go on" : "");
+     p->host_plan_asked = true;
+     int64_t plan = vo_ask_frame_plan(vo, true);
+     if (plan)
+@@ -4080,6 +4157,28 @@ static void host_clock_resume(struct vo *vo)
+     host_start_arm(vo);
+ }
+ 
++// The core says that the sound is not heard to go on yet, or that this is
++// over (VOCTRL_FRAME_PLAN_HELD): for a resume that waits, the start without
++// a plan moves that far away, and comes close again for the plan that
++// follows.
++static void host_clock_sound(struct vo *vo, bool waits)
++{
++    struct priv *p = vo->priv;
++    struct avf_host_clock *c = &p->host_clock;
++    host_start_hold(p);
++    if (c->stopped && c->resume_wait && p->host_sound_waits != waits) {
++        p->host_sound_waits = waits;
++        if (waits)
++            p->host_sound_waited = true;
++        p->host_start_ns = mp_time_ns() +
++                           (waits ? AVF_HOST_SOUND_WAIT_NS : AVF_HOST_RESUME_WAIT_NS);
++        MP_VERBOSE(vo, "host clock: %s\n", waits
++                   ? "the sound is not heard to go on yet"
++                   : "the sound's wait is over");
++    }
++    host_start_arm(vo);
++}
++
+ static void host_clock_reset(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+@@ -6179,6 +6278,7 @@ static void update_avfoundation_options(struct vo *vo)
+         old_queue_lead_ms != p->opts->queue_lead_ms || old_restart != p->opts->restart_frames)
+         subref_switches(vo, "changed");
+     vo->pause_with_frame = p->opts->restart_frames || p->presentation_host;
++    vo->waits_for_sound = p->presentation_host;
+ 
+     if (old_queue_lead_ms != p->opts->queue_lead_ms)
+         vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1, 2);
+@@ -10158,6 +10258,7 @@ static int preinit(struct vo *vo)
+     // resume must not be drawn as if still paused (shown at once, ahead of
+     // the frames queued).
+     vo->pause_with_frame = p->opts->restart_frames || p->presentation_host;
++    vo->waits_for_sound = p->presentation_host;
+     restart_window(vo, "start");
+     p->rate_queue = dispatch_queue_create("avfoundation rate",
+         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+@@ -11335,6 +11436,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
+             host_start_arm(vo);
+         }
+         return VO_TRUE;
++    case VOCTRL_FRAME_PLAN_HELD:
++        if (p->presentation_host)
++            host_clock_sound(vo, *(bool *)data);
++        return VO_TRUE;
+     case VOCTRL_UPDATE_RENDER_OPTS:
+         update_shader_options(vo);
+         return VO_TRUE;

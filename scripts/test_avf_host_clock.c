@@ -1,4 +1,4 @@
-// vo_avfoundation's host-mode clock (patches 0391 and 0406), compiled verbatim from the
+// vo_avfoundation's host-mode clock (patches 0391, 0406 and 0413), compiled verbatim from the
 // final Apple series by test_avf_host_clock.sh and driven the way draw_frame()
 // and the VO's controls drive it, against a model of a sample buffer layer:
 // it shows, of the samples handed over, the one with the latest stamp its
@@ -36,10 +36,14 @@ struct model {
     int64_t resume_ns;      // mp_time_ns() of the resume
     int64_t start_ns;       // the clock starts then (its timer); 0: none set
     int64_t period;         // the refresh, 0: not known
+    // A resume whose sound is waited for (0413): as the VO keeps it.
+    bool sound_waits;       // the core holds its plans
+    bool sound_waited;      // it did since the resume
 };
 
 #define FRAME INT64_C(41708333)
 #define RESUME_WAIT (1000 * MS)     // AVF_HOST_RESUME_WAIT_NS
+#define SOUND_WAIT (10000 * MS)     // AVF_HOST_SOUND_WAIT_NS
 
 static int64_t clock_now(const struct model *m)
 {
@@ -169,6 +173,75 @@ static bool with_the_sound(struct model *m, int from, int n, int64_t sound_ns)
         ok &= on_screen(m) == i;
     }
     return ok;
+}
+
+// --- A resume whose sound is not heard to go on yet (0413): a compressed
+// stream's player goes on when it gets there, and the core holds its plans
+// until the playhead is seen to (vo_set_frame_plan_held()).
+
+// host_clock_resume() with the plans held or not: true if the start waits.
+static bool resume_held(struct model *m, bool held)
+{
+    struct avf_host_clock *c = &m->c;
+    bool sound_waits = held && avf_host_clock_sound_waits(c);
+    if (!avf_host_clock_resume_waits(c, m->queue_end) && !sound_waits) {
+        avf_host_clock_start(c, m->host);
+        return false;
+    }
+    c->resume_wait = true;
+    m->sound_waits = m->sound_waited = sound_waits;
+    m->resume_ns = m->host;
+    m->start_ns = m->host + (sound_waits ? SOUND_WAIT : RESUME_WAIT);
+    return true;
+}
+
+// VOCTRL_FRAME_PLAN_HELD (host_clock_sound()).
+static void held(struct model *m, bool waits)
+{
+    struct avf_host_clock *c = &m->c;
+    if (c->stopped && c->resume_wait && m->sound_waits != waits) {
+        m->sound_waits = waits;
+        if (waits)
+            m->sound_waited = true;
+        m->start_ns = m->host + (waits ? SOUND_WAIT : RESUME_WAIT);
+    }
+}
+
+// VOCTRL_FRAME_PLAN, or the time of a frame handed over
+// (host_clock_resume_frame()): returns how far the clock was moved on for a
+// start that is late, -1 if the time set no start.
+static int64_t plan_sound(struct model *m, int64_t target_ns)
+{
+    struct avf_host_clock *c = &m->c;
+    if (!c->stopped || !c->resume_wait || m->sound_waits)
+        return -1;
+    int64_t at = avf_host_clock_resume_start(c, m->queue_end, target_ns, m->resume_ns,
+                                             m->host, m->period);
+    if (!at)
+        return -1;
+    int64_t late = m->sound_waited
+        ? avf_host_clock_resume_late(c, m->queue_end, target_ns, at, m->period) : 0;
+    m->sound_waited = false;
+    avf_host_clock_plan(c, at);
+    m->start_ns = at;
+    return late;
+}
+
+// pause (host_clock_pause(): host_start_drop() first).
+static void pause_(struct model *m)
+{
+    m->start_ns = 0;
+    m->c.resume_wait = false;
+    m->sound_waits = m->sound_waited = false;
+    avf_host_clock_stop(&m->c, m->host + m->c.shift_ns, false);
+}
+
+// The frame on screen at host_ns, after the start set has run: advance()
+// without handing anything over.
+static int shown_at(struct model *m, int64_t host_ns)
+{
+    advance(m, host_ns);
+    return on_screen(m);
 }
 
 static void seek(struct model *m)
@@ -368,6 +441,247 @@ int main(void)
         check((m.start_ns - stopped_host) % period == 0 && m.start_ns >= m.host &&
               m.start_ns - m.host < period,
               "a resume: a late plan starts the clock on the next of those refreshes");
+    }
+
+    // A compressed stream's resume (0413). The player takes its own time to
+    // go on, 283 ms here, and nothing says so ahead: mpv's clock is the
+    // playhead, which stands until then, so a time worked out at the resume
+    // says that the sound goes on now.
+    {
+        const int64_t latency = 283 * MS, heard = 9 * MS;
+        struct model m = paused_with_queue(5000 * MS);
+        int64_t resumed = m.host, sound = resumed + latency;
+
+        // As it was (0406 alone): the first time worked out sets the start,
+        // and the queued frames run 283 ms ahead of their sound.
+        struct model old = m;
+        resume(&old);
+        plan(&old, resumed + 8 * FRAME - 100 * MS);
+        check(old.start_ns == resumed && shown_at(&old, sound) == 7,
+              "(started by the time worked out at the resume, the whole queue has "
+              "played when its sound goes on)");
+
+        // Now: the clock waits while the core holds its plans, also past the
+        // second a resume without a plan waits.
+        check(resume_held(&m, true), "a resume whose sound is waited for waits");
+        check(m.c.stopped && on_screen(&m) == 2, "sound waited for: the picture stands");
+        // A time worked out meanwhile (were one to come) sets nothing.
+        advance(&m, resumed + 100 * MS);
+        check(plan_sound(&m, m.host + 8 * FRAME - 100 * MS) == -1 && m.c.resume_wait &&
+              m.start_ns == resumed + SOUND_WAIT,
+              "sound waited for: a time worked out by the clock that stands sets no start");
+        advance(&m, sound - 1);
+        check(m.c.stopped && on_screen(&m) == 2,
+              "sound waited for: the frame of the pause is held until the sound goes on");
+        // The playhead is seen to go on 9 ms after it did; the plan is then
+        // of the sound that plays: frame 8 is due when its sound is.
+        advance(&m, sound + heard);
+        held(&m, false);
+        check(m.c.stopped && m.start_ns == m.host + RESUME_WAIT,
+              "sound waited for: the end of the wait leaves a second for the plan");
+        int64_t late = plan_sound(&m, sound + 8 * FRAME - 100 * MS);
+        check(late == heard && m.start_ns == m.host,
+              "sound waited for: the clock starts at once, as far on as the sound is");
+        check(on_screen(&m) == 2, "sound waited for: nothing is left out but 9 ms of frame 2");
+        check(with_the_sound(&m, 8, 12, sound),
+              "sound waited for: every queued frame comes up with its sound, to the ns, "
+              "and the new ones follow a frame apart");
+        check(!m.c.stopped && m.c.shift_ns == m.c.stopped_ns - (sound + heard),
+              "sound waited for: the shift is the pause, the player's time and what was left out");
+    }
+
+    // The same whatever the player takes, and however late it is heard of
+    // (up to less than the frame on screen has left): to the ns.
+    {
+        static const int64_t latency[] = {40, 97, 180, 310, 450, 720, 1500, 3900};
+        static const int64_t heard[] = {1, 6, 11, 20, 25};
+        bool ok = true;
+        for (int i = 0; i < 8; i++) {
+            for (int j = 0; j < 5; j++) {
+                struct model m = paused_with_queue(5000 * MS);
+                int64_t sound = m.host + latency[i] * MS;
+                resume_held(&m, true);
+                advance(&m, sound + heard[j] * MS);
+                ok &= m.c.stopped && on_screen(&m) == 2;
+                held(&m, false);
+                ok &= plan_sound(&m, sound + 8 * FRAME - 100 * MS) == heard[j] * MS;
+                ok &= with_the_sound(&m, 8, 12, sound);
+            }
+        }
+        check(ok, "sound waited for: exact for players that take 40 ms to 3.9 s");
+    }
+
+    // Heard of later than frame 2 had left (a VO thread that was held up for
+    // 70 ms): the frames whose sound has played are left out, and the
+    // picture is where the sound is.
+    {
+        struct model m = paused_with_queue(5000 * MS);
+        int64_t sound = m.host + 283 * MS;
+        resume_held(&m, true);
+        advance(&m, sound + 70 * MS);
+        held(&m, false);
+        check(plan_sound(&m, sound + 8 * FRAME - 100 * MS) == 70 * MS && m.start_ns == m.host,
+              "sound heard of late: the clock goes on where the sound is");
+        // Frame 4 is due 66.8 ms after the sound went on, frame 5 at 108.5.
+        check(on_screen(&m) == 4 && shown_at(&m, sound + 5 * FRAME - 100 * MS - 1) == 4 &&
+              shown_at(&m, sound + 5 * FRAME - 100 * MS) == 5,
+              "sound heard of late: the frame whose sound plays is up, the next at its time");
+        int64_t s7 = m.c.last_stamp_ns;
+        check(draw(&m, 8, sound + 8 * FRAME - 100 * MS, true, false, false, false, NULL) ==
+                  s7 + FRAME, "sound heard of late: the new frames follow the queue a frame apart");
+    }
+    {
+        // Later than the whole queue: no further than its end.
+        struct model m = paused_with_queue(5000 * MS);
+        int64_t sound = m.host + 283 * MS, queued = m.queue_end - m.c.stopped_ns;
+        resume_held(&m, true);
+        advance(&m, sound + 600 * MS);
+        held(&m, false);
+        check(plan_sound(&m, sound + 8 * FRAME - 100 * MS) == queued &&
+              m.c.stopped_ns == m.queue_end,
+              "sound heard of later than the queue is long: the clock goes to its end");
+    }
+
+    // With the refresh known the clock goes on in whole refreshes, from a
+    // start on the refreshes of before the pause: the queued frames keep
+    // their places inside them, and are within half a refresh of their sound.
+    {
+        const int64_t period = 16683333;
+        bool ok = true;
+        for (int64_t heard = 1 * MS; heard <= 40 * MS; heard += 3 * MS) {
+            struct model m = paused_with_queue(5000 * MS);
+            m.period = period;
+            int64_t stopped_host = m.c.stopped_ns - m.c.shift_ns, stood = m.c.stopped_ns;
+            int64_t sound = m.host + 283 * MS;
+            resume_held(&m, true);
+            advance(&m, sound + heard);
+            held(&m, false);
+            int64_t late = plan_sound(&m, sound + 8 * FRAME - 100 * MS);
+            // Where the clock is when the sound is at the pause's place plus x:
+            // off by what the start is from the sound, less what was left out.
+            int64_t off = (m.start_ns - sound) - late;
+            ok &= late >= 0 && late % period == 0 && m.c.stopped_ns == stood + late &&
+                  (m.start_ns - stopped_host) % period == 0 && m.start_ns >= m.host &&
+                  m.start_ns - m.host < period && off <= period / 2 && off >= -period / 2;
+        }
+        check(ok, "sound waited for, refresh known: whole refreshes, within half of one");
+    }
+
+    // A sound that does not go on: the output gives the wait up at its limit
+    // (4 s), and the picture starts by the time worked out then, as it did
+    // before, with nothing left out.
+    {
+        struct model m = paused_with_queue(5000 * MS);
+        int64_t resumed = m.host;
+        resume_held(&m, true);
+        advance(&m, resumed + 4000 * MS);
+        check(m.c.stopped && on_screen(&m) == 2, "no sound: the picture stands for the limit");
+        held(&m, false);
+        check(plan_sound(&m, m.host + 8 * FRAME - 100 * MS) == 0 && m.start_ns == m.host,
+              "no sound: the picture starts at the limit, nothing left out");
+        check(shown_at(&m, m.host + 3 * FRAME - 100 * MS) == 3, "no sound: the queue plays");
+
+        // No plan after the end of the wait either: a second later.
+        m = paused_with_queue(5000 * MS);
+        resumed = m.host;
+        resume_held(&m, true);
+        advance(&m, resumed + 4000 * MS);
+        held(&m, false);
+        advance(&m, resumed + 4000 * MS + RESUME_WAIT - 1);
+        check(m.c.stopped, "no sound, no plan: the picture stands a second more");
+        check(shown_at(&m, resumed + 4000 * MS + RESUME_WAIT + 3 * FRAME - 100 * MS) == 3,
+              "no sound, no plan: then it starts");
+
+        // A core that never says the wait is over: not for ever.
+        m = paused_with_queue(5000 * MS);
+        resumed = m.host;
+        resume_held(&m, true);
+        advance(&m, resumed + SOUND_WAIT - 1);
+        check(m.c.stopped, "(a wait nobody ends:)");
+        advance(&m, resumed + SOUND_WAIT);
+        check(!m.c.stopped, "a wait nobody ends is over after ten seconds");
+    }
+
+    // A pause while the sound is waited for takes it back: the clock has not
+    // moved, and the next resume waits anew. So does a seek (a reset).
+    {
+        struct model m = paused_with_queue(5000 * MS);
+        int64_t stood = m.c.stopped_ns;
+        resume_held(&m, true);
+        advance(&m, m.host + 150 * MS);
+        pause_(&m);
+        advance(&m, m.host + 20000 * MS);
+        check(m.c.stopped && m.c.stopped_ns == stood && !m.start_ns && on_screen(&m) == 2,
+              "a pause while the sound is waited for: nothing has moved, nothing starts");
+        int64_t sound = m.host + 97 * MS;
+        check(resume_held(&m, true), "(the next resume waits again)");
+        advance(&m, sound + 6 * MS);
+        held(&m, false);
+        check(plan_sound(&m, sound + 8 * FRAME - 100 * MS) == 6 * MS &&
+              with_the_sound(&m, 8, 10, sound),
+              "a resume after a pause in the sound's wait: with the sound again");
+
+        m = paused_with_queue(5000 * MS);
+        resume_held(&m, true);
+        advance(&m, m.host + 150 * MS);
+        // host_clock_reset(): what waited starts, the queue is dropped.
+        seek(&m);
+        avf_host_clock_start(&m.c, m.host);
+        m.start_ns = 0;
+        held(&m, false);
+        check(!m.c.stopped && !m.c.resume_wait && plan_sound(&m, m.host + 50 * MS) == -1,
+              "a seek while the sound is waited for: the clock runs for the new frames");
+    }
+
+    // The sound waited for with nothing queued (a resume after a frame
+    // step): the clock waits all the same, and starts for the next frame.
+    {
+        struct model m = paused_with_queue(5000 * MS);
+        m.c.stopped_ns = m.queue_end;       // stands at the end of what it has
+        check(!avf_host_clock_resume_waits(&m.c, m.queue_end),
+              "(nothing queued: a resume does not wait)");
+        check(resume_held(&m, true) && m.c.stopped,
+              "nothing queued, the sound waited for: the clock waits");
+        int64_t sound = m.host + 283 * MS;
+        advance(&m, sound + 9 * MS);
+        held(&m, false);
+        check(plan_sound(&m, sound + 30 * MS) == 0 && m.start_ns == sound + 30 * MS,
+              "nothing queued: the clock starts when the next frame is due, nothing left out");
+        // A stream just reset (a seek while paused) shows its frame at once.
+        struct model f = {.c = {.fresh = true, .stopped = true}, .host = 5000 * MS};
+        check(!resume_held(&f, true) && !f.c.stopped,
+              "a resume after a seek while paused does not wait for the sound");
+    }
+
+    // A frame that was on its way when the pause came arrives while the sound
+    // is waited for: queued behind the others, and it starts nothing.
+    {
+        struct model m = paused_with_queue(5000 * MS);
+        int64_t paused_at = m.host - 3000 * MS, s7 = m.c.last_stamp_ns;
+        int64_t sound = m.host + 283 * MS;
+        resume_held(&m, true);
+        advance(&m, m.host + 20 * MS);
+        int64_t s8 = draw(&m, 8, paused_at + 8 * FRAME - 100 * MS, true, false, false, false, NULL);
+        check(m.c.resume_wait && m.c.stopped && s8 == s7 + FRAME && m.sound_waits,
+              "sound waited for: a frame of before the pause is queued and sets no start");
+        advance(&m, sound + 9 * MS);
+        held(&m, false);
+        check(plan_sound(&m, sound + 9 * FRAME - 100 * MS) == 9 * MS &&
+              with_the_sound(&m, 9, 12, sound),
+              "sound waited for: all of them come up with their sound");
+    }
+
+    // A PCM resume is as it was (0406): the plans are not held, the start is
+    // the sound's, set ahead, and nothing is left out even when it is late.
+    {
+        struct model m = paused_with_queue(5000 * MS);
+        int64_t resumed = m.host, stood = m.c.stopped_ns;
+        check(resume_held(&m, false) && m.start_ns == resumed + RESUME_WAIT && !m.sound_waited,
+              "plans not held: a resume waits a second for its plan, as before");
+        advance(&m, resumed + 151 * MS);
+        check(plan_sound(&m, resumed + 100 * MS + 8 * FRAME - 100 * MS) == 0 &&
+              m.start_ns == m.host && m.c.stopped_ns == stood,
+              "plans not held: a late plan starts the clock at once and leaves nothing out");
     }
 
     // A seek while playing, done within the queue lead: the frames after it
