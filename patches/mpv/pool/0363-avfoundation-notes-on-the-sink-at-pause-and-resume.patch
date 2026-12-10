@@ -1,0 +1,213 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:00:00 +0000
+Subject: [PATCH] avfoundation: notes on the sink at a pause and a resume
+
+A 5.1 film crackled through a soundbar after a pause and a resume on an Apple
+TV (tvOS 27, PCM or passthrough not known), and went on crackling until it was
+skipped back two or three times. Nothing in the log said what the resume left
+behind that a seek does not.
+
+Verbose lines, each starting "sound ", at a pause, a resume, a start, a stop
+(every seek), a restart the system asked for (the output changed), and 2 s and
+10 s after a resume. PCM: the renderer's status and error, the synchronizer's
+rate and time, how far ahead the renderer holds sound and in how many buffers,
+the gaps it played since the last line (the renderer had played all it was
+given before the next buffer came, which feed() then stamps at the clock) and
+their length, and the restarts. Passthrough: the player's rate and time
+control, the item's status and buffer, the playhead and how far the stream is
+fed ahead. On tvOS and iOS, the route's channels, rate and output latency.
+Nothing else changes.
+---
+ audio/out/ao_avfoundation.m | 109 +++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 108 insertions(+), 1 deletion(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index febe49b..a5953a4 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -163,6 +163,15 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     // The renderer was emptied while the sink was paused: ask for data again
+     // on resume.
+     bool pcm_rearm;
++    // For the notes on the sink (sink_note()): gaps, where the renderer had
++    // played all it was given before the next buffer came (feed() stamps that
++    // one at the clock, after a silence), and the restarts the system asked
++    // for (handleRestartNotification), since the last note; and the notes
++    // due after a resume, at these mp_time_ns() (0: none). p->queue only.
++    int pcm_gaps;
++    int64_t pcm_gap_ns;
++    int pcm_restarts;
++    int64_t note_at[2];
+ 
+     // Compressed AC3/EAC3 sink. The raw elementary stream is served to an
+     // AVPlayer through an AVAssetResourceLoader; the system's own Dolby
+@@ -336,6 +345,7 @@ - (void)handleRouteChange:(NSNotification *)notification;
+ static char avfoundation_queue_key;
+ 
+ static void feed_avp(struct ao *ao);
++static void sink_notes_due(struct ao *ao);
+ 
+ static int64_t CMTimeGetNanoseconds(CMTime time)
+ {
+@@ -899,6 +909,7 @@ static void feed_avp(struct ao *ao)
+ #if TARGET_OS_OSX
+     avp_apply_volume(ao);
+ #endif
++    sink_notes_due(ao);
+ 
+     // surface player/item state transitions while diagnosing startup
+     int item_status = (int)[p->item status];
+@@ -1117,6 +1128,79 @@ static void pcm_drop_played(struct priv *p)
+     }
+ }
+ 
++static const char *sink_renderer_status(struct priv *p)
++{
++    switch (p->renderer.status) {
++    case AVQueuedSampleBufferRenderingStatusRendering: return "rendering";
++    case AVQueuedSampleBufferRenderingStatusFailed: return "failed";
++    default: return "idle";
++    }
++}
++
++// A verbose line on the sink at a pause, a resume, a start, a stop, a
++// restart the system asked for, and 2 s and 10 s after a resume, so a log
++// says what a pause and a resume left behind that a seek does not: the
++// renderer and its clock, how far ahead it holds sound, the gaps it played
++// since the last line, and the route. Lines start with "sound " (Pluet's
++// field log keeps them). p->queue only.
++static void sink_note(struct ao *ao, const char *what)
++{
++    struct priv *p = ao->priv;
++    char route[96] = "";
++#if TARGET_OS_IPHONE
++    AVAudioSession *session = AVAudioSession.sharedInstance;
++    snprintf(route, sizeof(route), ", route %ldch of %ld at %.0f Hz, %.0f ms out",
++             (long)session.outputNumberOfChannels,
++             (long)session.maximumOutputNumberOfChannels, session.sampleRate,
++             session.outputLatency * 1e3);
++#endif
++    if (p->spdif) {
++        int64_t pos = avp_current_time_ns(ao);
++        MP_VERBOSE(ao, "sound %s: passthrough %s, player rate %.2f, time control %d, "
++                   "item %d%s%s, at %.3f s, %lld ms fed ahead, stall %s%s\n", what,
++                   p->spdif_ext, p->player ? p->player.rate : 0.0,
++                   p->player ? (int)p->player.timeControlStatus : -1,
++                   p->item ? (int)p->item.status : -1,
++                   p->item && p->item.playbackBufferEmpty ? ", buffer empty" : "",
++                   p->item && p->item.playbackLikelyToKeepUp ? ", keeping up" : "",
++                   pos / 1e9, (long long)((p->es_pts - pos) / 1000000),
++                   p->avp_interrupted ? "interrupted" : "watch", route);
++        return;
++    }
++    int64_t now = CMTimeGetNanoseconds([p->synchronizer currentTime]);
++    MP_VERBOSE(ao, "sound %s: pcm %d Hz %dch, renderer %s%s, rate %.2f, at %.3f s, "
++               "%lld ms ahead in %d buffers, %d gaps (%lld ms) and %d restarts "
++               "since%s\n", what, ao->samplerate, ao->channels.num,
++               sink_renderer_status(p), p->renderer.error ? " (error)" : "",
++               p->synchronizer.rate, now / 1e9,
++               p->end_time_av < 0 ? -1LL : (long long)((p->end_time_av - now) / 1000000),
++               (int)p->pcm_queued.count, p->pcm_gaps,
++               (long long)(p->pcm_gap_ns / 1000000), p->pcm_restarts, route);
++    p->pcm_gaps = 0;
++    p->pcm_gap_ns = 0;
++    p->pcm_restarts = 0;
++}
++
++// The notes after a resume, once due. p->queue only.
++static void sink_notes_due(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    int64_t now = mp_time_ns();
++    for (int n = 0; n < 2; n++) {
++        if (p->note_at[n] && now >= p->note_at[n]) {
++            p->note_at[n] = 0;
++            sink_note(ao, n ? "10 s after the resume" : "2 s after the resume");
++        }
++    }
++}
++
++static void sink_notes_after_resume(struct priv *p, bool resumed)
++{
++    int64_t now = mp_time_ns();
++    p->note_at[0] = resumed ? now + MP_TIME_S_TO_NS(2) : 0;
++    p->note_at[1] = resumed ? now + MP_TIME_S_TO_NS(10) : 0;
++}
++
+ static void feed(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+@@ -1143,6 +1227,12 @@ static void feed(struct ao *ao)
+ 
+     int64_t cur_time_av = CMTimeGetNanoseconds([p->synchronizer currentTime]);
+     int64_t cur_time_mp = mp_time_ns();
++    // The renderer played all it held: what comes now follows a silence.
++    if (p->end_time_av >= 0 && p->end_time_av < cur_time_av) {
++        p->pcm_gaps++;
++        p->pcm_gap_ns += cur_time_av - p->end_time_av;
++    }
++    sink_notes_due(ao);
+     int64_t end_time_av = MPMAX(p->end_time_av, cur_time_av);
+     int64_t time_delta = CMTimeGetNanoseconds(CMTimeMake(request_sample_count, samplerate));
+     bool eof;
+@@ -1372,6 +1462,8 @@ static void start(struct ao *ao)
+         p->end_time_av = -1;
+         [p->synchronizer setRate:1];
+         pcm_request_data(ao);
++        sink_notes_after_resume(p, false);
++        sink_note(ao, "started");
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+         pcm_start_block();
+@@ -1391,6 +1483,8 @@ static void stop(struct ao *ao)
+             avp_stall_reset(&p->avp_stall);
+             return;
+         }
++        sink_notes_after_resume(p, false);
++        sink_note(ao, "stopped");
+         [p->renderer stopRequestingMediaData];
+         [p->renderer flush];
+         [p->synchronizer setRate:0];
+@@ -1441,6 +1535,8 @@ static bool set_pause(struct ao *ao, bool paused)
+                 avp_timer_arm(p);
+                 feed_avp(ao);
+             }
++            sink_notes_after_resume(p, !paused);
++            sink_note(ao, paused ? "paused" : "resumed");
+         };
+         if (dispatch_get_specific(&avfoundation_queue_key) == p)
+             pause_block();
+@@ -1449,7 +1545,7 @@ static bool set_pause(struct ao *ao, bool paused)
+         return true;
+     }
+ 
+-    void (^pcm_pause_block)(void) = ^{
++    void (^pcm_apply_pause)(void) = ^{
+         p->pcm_paused = paused;
+         if (!paused && p->pcm_eof) {
+             // Only the rest of what was queued before EOF is played.
+@@ -1482,6 +1578,15 @@ static bool set_pause(struct ao *ao, bool paused)
+             [p->synchronizer setRate:1];
+         }
+     };
++    void (^pcm_pause_block)(void) = ^{
++        bool starts = !paused && !p->pcm_started && !p->pcm_eof;
++        pcm_apply_pause();
++        // A start notes itself.
++        if (!starts) {
++            sink_notes_after_resume(p, !paused);
++            sink_note(ao, paused ? "paused" : "resumed");
++        }
++    };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+         pcm_pause_block();
+     else
+@@ -1578,6 +1683,8 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+             [p->renderer enqueueSampleBuffer:(CMSampleBufferRef)b];
+         MP_WARN(ao, "the audio output changed; %d queued buffers handed over again\n",
+                 (int)p->pcm_queued.count);
++        p->pcm_restarts++;
++        sink_note(ao, p->pcm_paused ? "handed over again, paused" : "handed over again");
+         if (p->pcm_paused) {
+             p->pcm_rearm = p->pcm_started;
+             return;

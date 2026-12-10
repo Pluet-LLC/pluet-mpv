@@ -171,3 +171,7 @@
 # one is made, then the output drops what follows the earliest point it can
 # cut at (test_speed_splice.sh).
 0362-player-a-speed-change-cut-in-without-a-break.patch
+# Verbose notes on the sound output at a pause, a resume, a seek and a change
+# of the output ("sound ..." lines), for a crackle that a resume left and a
+# seek cleared.
+0363-avfoundation-notes-on-the-sink-at-pause-and-resume.patch
