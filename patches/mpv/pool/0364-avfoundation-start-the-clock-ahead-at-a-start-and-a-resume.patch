@@ -1,0 +1,374 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:00:00 +0000
+Subject: [PATCH] avfoundation: start the clock ahead at a start and a resume
+
+A 5.1 film crackled through a soundbar after a pause and a resume on an Apple
+TV and went on crackling until it was skipped back two or three times (0363
+has the notes for it). A seek empties the renderer and starts it anew; a
+resume only set the synchronizer's rate to 1, on a renderer holding some 2 s.
+Reading the PCM sink for what differs found four things:
+
+The clock ran from the moment of a resume or a start. The synchronizer does
+not wait for the renderer (delaysRateChangeUntilHasSufficientMediaData is
+off, so that the times the core is told hold), and an HDMI output that stood
+idle through a pause is not running yet: the sound due first reached it late.
+A start stamped its first buffer at the clock, which is late the same way.
+
+The clock is now started for a host time ahead
+(setRate:time:atHostTime:, at the time it stands at;
+--ao-avfoundation-start-ahead, 0.1 s, 0 for the old way), at a start, a
+resume, the rest after EOF, and after a change of the output. Until then it
+stands, the renderer has the sound due first, and the first buffer of a start
+is stamped at the time the clock starts with. The driver counts down to that
+time (pcm_clock_ns()), so every time it tells the core includes what is left;
+at a resume, where the core counts the held sound from now, the driver tells
+it when that sound ends now (ao_set_end_time_ns(), which now also takes the
+rest a device plays after EOF). The video waits as long as the sound does:
+the two keep their places, the picture stands 0.1 s longer.
+
+A resume after an underrun: the core does not resume a sink that was in
+underrun when it was paused (ao_set_paused() takes no branch), it starts it
+once there is sound, with no stop before. start() forgot what the renderer
+held and stamped the new sound at the clock, over the up to 2 s the renderer
+still had to play. The same after EOF with more to play before the rest was
+over. Now a start that no stop came before follows what the renderer holds;
+that sound is not dropped, since the core counts it as played. If all of it
+was played, the renderer is emptied and the start is a new one.
+
+A change of the output: the system tells of one change twice (the output
+changed; the renderer was emptied), and each time the sound was handed over
+again with the clock running, the buffers due first late twice. Now the clock
+stops and starts ahead after the hand-over; the second finds it not started
+yet, hands the sound over once more, and nothing was played in between: one
+break. The core is told when the sound ends now.
+
+Whether this is what crackled is not known until a device has run it; 0363's
+notes now also say how long until the clock starts ("clock in").
+
+test_ao_avfoundation_resume.sh drives the driver against a real renderer.
+---
+ audio/out/ao_avfoundation.m | 156 ++++++++++++++++++++++++++++++++++++++------
+ audio/out/buffer.c          |   3 +-
+ 2 files changed, 138 insertions(+), 21 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index a5953a4..058821c 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -172,6 +172,15 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     int64_t pcm_gap_ns;
+     int pcm_restarts;
+     int64_t note_at[2];
++    // The clock, which only pcm_run() starts and pcm_halt() stops. Whether it
++    // was started, and when it was started for a time ahead: the
++    // mp_time_ns() it starts at (0 once that has passed) and the time it
++    // stands at until then. p->queue only.
++    bool pcm_running;
++    int64_t pcm_sched_at;
++    int64_t pcm_sched_time;
++    // The renderer was given sound since it was last emptied. p->queue only.
++    bool pcm_held;
+ 
+     // Compressed AC3/EAC3 sink. The raw elementary stream is served to an
+     // AVPlayer through an AVAssetResourceLoader; the system's own Dolby
+@@ -258,6 +267,11 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     // (this AO at 2 s) to zero.
+     double opt_compressed_lead;
+     int opt_compressed_start;
++    // How far ahead the PCM clock is started, in seconds: at a start, a
++    // resume, and after a change of the output. Started at once (0), it runs
++    // before the output does, where that stood idle through a pause, and the
++    // sound due first reaches it late.
++    double opt_start_ahead;
+ #if TARGET_OS_OSX
+     // Player volume last applied by avp_apply_volume(); only touched on
+     // p->queue. The --ao-volume share is set from control() off the queue.
+@@ -1113,11 +1127,71 @@ static void pcm_set_feeding(struct ao *ao, bool enabled)
+ }
+ #endif  // TARGET_OS_OSX
+ 
++// The clock's time. Started for a time ahead (pcm_run()), the clock stands
++// until then; this counts down to the time it stands at instead, so that how
++// far a time is from it is how long until that time is played. p->queue only.
++static int64_t pcm_clock_ns(struct priv *p)
++{
++    if (p->pcm_sched_at) {
++        int64_t left = p->pcm_sched_at - mp_time_ns();
++        if (left > 0)
++            return p->pcm_sched_time - left;
++        p->pcm_sched_at = 0;
++    }
++    return CMTimeGetNanoseconds([p->synchronizer currentTime]);
++}
++
++// Stop the clock where it is. p->queue only.
++static void pcm_halt(struct priv *p)
++{
++    [p->synchronizer setRate:0];
++    p->pcm_running = false;
++    p->pcm_sched_at = 0;
++}
++
++// Start the stopped clock from where it stands, opt_start_ahead from now:
++// the renderer has that long to have the output running and the sound that
++// is due first in it. Started at once, the clock ran before an output that
++// stood idle through a pause did, and that sound reached it late. The core is
++// told when the sound the renderer holds ends now (its clock went on, or
++// counted from now, as if the sound went on at once), so that the video waits
++// as long as the sound does. p->queue only.
++static void pcm_run(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (p->pcm_running)
++        return;
++    bool scheduled = false;
++#if HAVE_MACOS_11_3_FEATURES
++    int64_t ahead = p->opt_start_ahead * 1e9;
++    if (ahead > 0) {
++        if (@available(tvOS 14.5, iOS 14.5, macOS 11.3, *)) {
++            CMTime time = [p->synchronizer currentTime];
++            int64_t at = mp_time_ns() + ahead;
++            [p->synchronizer setRate:1 time:time
++                atHostTime:CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()),
++                                     CMTimeFromNanoseconds(at - mp_time_ns()))];
++            p->pcm_sched_at = at;
++            p->pcm_sched_time = CMTimeGetNanoseconds(time);
++            scheduled = true;
++        }
++    }
++#endif
++    if (!scheduled)
++        [p->synchronizer setRate:1];
++    p->pcm_running = true;
++    // (Counting down, the clock can be below 0, where nothing held is -1.)
++    int64_t now = pcm_clock_ns(p);
++    if (p->pcm_held && p->end_time_av > now)
++        ao_set_end_time_ns(ao, p->end_time_av - now + mp_time_ns());
++}
++
+ // Forget what has been played. An array, but short: the renderer holds about
+ // 2 s in buffers of 0.1 s.
+ static void pcm_drop_played(struct priv *p)
+ {
+-    int64_t now = CMTimeGetNanoseconds([p->synchronizer currentTime]);
++    int64_t now = pcm_clock_ns(p);
+     while (p->pcm_queued.count) {
+         CMSampleBufferRef b = (CMSampleBufferRef)p->pcm_queued[0];
+         CMTime end = CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(b),
+@@ -1167,12 +1241,15 @@ static void sink_note(struct ao *ao, const char *what)
+                    p->avp_interrupted ? "interrupted" : "watch", route);
+         return;
+     }
+-    int64_t now = CMTimeGetNanoseconds([p->synchronizer currentTime]);
++    // "ahead" counts from now, so it includes what is left until a clock
++    // started for a time ahead starts ("clock in").
++    int64_t now = pcm_clock_ns(p);
++    int64_t at = CMTimeGetNanoseconds([p->synchronizer currentTime]);
+     MP_VERBOSE(ao, "sound %s: pcm %d Hz %dch, renderer %s%s, rate %.2f, at %.3f s, "
+-               "%lld ms ahead in %d buffers, %d gaps (%lld ms) and %d restarts "
+-               "since%s\n", what, ao->samplerate, ao->channels.num,
++               "clock in %lld ms, %lld ms ahead in %d buffers, %d gaps (%lld ms) "
++               "and %d restarts since%s\n", what, ao->samplerate, ao->channels.num,
+                sink_renderer_status(p), p->renderer.error ? " (error)" : "",
+-               p->synchronizer.rate, now / 1e9,
++               p->synchronizer.rate, at / 1e9, (long long)((at - now) / 1000000),
+                p->end_time_av < 0 ? -1LL : (long long)((p->end_time_av - now) / 1000000),
+                (int)p->pcm_queued.count, p->pcm_gaps,
+                (long long)(p->pcm_gap_ns / 1000000), p->pcm_restarts, route);
+@@ -1209,7 +1286,7 @@ static void feed(struct ao *ao)
+ 
+ #if TARGET_OS_OSX
+     if (p->pcm_lookahead_ns) {
+-        int64_t now = CMTimeGetNanoseconds([p->synchronizer currentTime]);
++        int64_t now = pcm_clock_ns(p);
+         if (p->end_time_av - now >= p->pcm_lookahead_ns) {
+             pcm_pause_feeding(ao);
+             return;
+@@ -1225,7 +1302,7 @@ static void feed(struct ao *ao)
+     int buffer_size = request_sample_count * sstride;
+     void *data[] = {CFAllocatorAllocate(NULL, buffer_size, 0)};
+ 
+-    int64_t cur_time_av = CMTimeGetNanoseconds([p->synchronizer currentTime]);
++    int64_t cur_time_av = pcm_clock_ns(p);
+     int64_t cur_time_mp = mp_time_ns();
+     // The renderer played all it held: what comes now follows a silence.
+     if (p->end_time_av >= 0 && p->end_time_av < cur_time_av) {
+@@ -1234,6 +1311,9 @@ static void feed(struct ao *ao)
+     }
+     sink_notes_due(ao);
+     int64_t end_time_av = MPMAX(p->end_time_av, cur_time_av);
++    // Nothing is played before the clock starts.
++    if (p->pcm_sched_at)
++        end_time_av = MPMAX(end_time_av, p->pcm_sched_time);
+     int64_t time_delta = CMTimeGetNanoseconds(CMTimeMake(request_sample_count, samplerate));
+     bool eof;
+     int real_sample_count = ao_read_data(ao, data, request_sample_count, end_time_av - cur_time_av + cur_time_mp + time_delta, &eof, false, true);
+@@ -1293,6 +1373,7 @@ static void feed(struct ao *ao)
+     }
+ 
+     [p->renderer enqueueSampleBuffer:sample_buffer];
++    p->pcm_held = true;
+     pcm_drop_played(p);
+     [p->pcm_queued addObject:(id)sample_buffer];
+ 
+@@ -1366,7 +1447,7 @@ static int64_t cut(struct ao *ao, int64_t keep_min_ns, int64_t keep_max_ns,
+     void (^cut_block)(void) = ^{
+         if (!p->pcm_started || p->pcm_paused || p->pcm_eof || p->end_time_av < 0)
+             return;
+-        int64_t now = CMTimeGetNanoseconds([p->synchronizer currentTime]);
++        int64_t now = pcm_clock_ns(p);
+         pcm_drop_played(p);
+         int64_t end = p->end_time_av;
+         NSUInteger count = p->pcm_queued.count;
+@@ -1458,12 +1539,29 @@ static void start(struct ao *ao)
+         p->pcm_paused = false;
+         p->pcm_eof = false;
+         p->pcm_rearm = false;
+-        [p->pcm_queued removeAllObjects];
+-        p->end_time_av = -1;
+-        [p->synchronizer setRate:1];
++        // A start that no stop() came before (after an underrun that a pause
++        // and a resume followed, which the core resumes with a start; after
++        // EOF, with more to play): the renderer still holds sound it has not
++        // played, which the core counts as played. What comes now follows
++        // it. Stamped at the clock instead, it lay over that sound.
++        bool follows = p->pcm_held && p->end_time_av > pcm_clock_ns(p);
++        if (!follows) {
++            if (p->pcm_held) {
++                [p->renderer stopRequestingMediaData];
++#if TARGET_OS_OSX
++                pcm_cancel_pending_feed(p);
++#endif
++                pcm_halt(p);
++                [p->renderer flush];
++                p->pcm_held = false;
++            }
++            [p->pcm_queued removeAllObjects];
++            p->end_time_av = -1;
++        }
++        pcm_run(ao);
+         pcm_request_data(ao);
+         sink_notes_after_resume(p, false);
+-        sink_note(ao, "started");
++        sink_note(ao, follows ? "started after what it held" : "started");
+     };
+     if (dispatch_get_specific(&avfoundation_queue_key) == p)
+         pcm_start_block();
+@@ -1487,7 +1585,8 @@ static void stop(struct ao *ao)
+         sink_note(ao, "stopped");
+         [p->renderer stopRequestingMediaData];
+         [p->renderer flush];
+-        [p->synchronizer setRate:0];
++        pcm_halt(p);
++        p->pcm_held = false;
+         p->pcm_started = false;
+         p->pcm_eof = false;
+         p->pcm_rearm = false;
+@@ -1549,7 +1648,7 @@ static bool set_pause(struct ao *ao, bool paused)
+         p->pcm_paused = paused;
+         if (!paused && p->pcm_eof) {
+             // Only the rest of what was queued before EOF is played.
+-            [p->synchronizer setRate:1];
++            pcm_run(ao);
+             return;
+         }
+         if (!paused && !p->pcm_started) {
+@@ -1557,7 +1656,7 @@ static bool set_pause(struct ao *ao, bool paused)
+             return;
+         }
+         if (paused) {
+-            [p->synchronizer setRate:0];
++            pcm_halt(p);
+ #if TARGET_OS_OSX
+             // The clock is stopped, so the bound can never be undercut again
+             // on its own. Stop asking rather than waking every half-bound to
+@@ -1575,7 +1674,7 @@ static bool set_pause(struct ao *ao, bool paused)
+             if (p->pcm_rearm)
+                 pcm_request_data(ao);
+             p->pcm_rearm = false;
+-            [p->synchronizer setRate:1];
++            pcm_run(ao);
+         }
+     };
+     void (^pcm_pause_block)(void) = ^{
+@@ -1664,9 +1763,17 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+     // nothing to read, so the renderer would stay ready and call feed() again
+     // at once, spinning a core until playback resumed. A paused sink asks on
+     // resume (set_pause()).
++    // The clock stops for it and starts again some way ahead (pcm_run()), so
++    // the new output has the sound due first in time. The system tells of one
++    // change twice (the output changed; the renderer was emptied), one right
++    // after the other: the second finds the clock not started yet, and
++    // nothing has been played in between, so the two are one break. (So is
++    // one that comes right after a resume, before the clock started.)
+     void (^restart_block)(void) = ^{
+         if (!p->pcm_started && !p->pcm_eof)
+             return;
++        bool again = p->pcm_running && p->pcm_sched_at &&
++                     mp_time_ns() < p->pcm_sched_at;
+         if (p->renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+             MP_WARN(ao, "the renderer failed after a change of the output\n");
+             ao_request_reload(ao);
+@@ -1676,20 +1783,27 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+ #if TARGET_OS_OSX
+         pcm_cancel_pending_feed(p);
+ #endif
+-        [p->synchronizer setRate:0];
++        pcm_halt(p);
+         [p->renderer flush];
+         pcm_drop_played(p);
+         for (id b in p->pcm_queued)
+             [p->renderer enqueueSampleBuffer:(CMSampleBufferRef)b];
+-        MP_WARN(ao, "the audio output changed; %d queued buffers handed over again\n",
+-                (int)p->pcm_queued.count);
++        p->pcm_held = p->pcm_queued.count > 0;
++        if (again) {
++            MP_VERBOSE(ao, "the audio output changed before the clock started; "
++                       "%d queued buffers handed over once more\n",
++                       (int)p->pcm_queued.count);
++        } else {
++            MP_WARN(ao, "the audio output changed; %d queued buffers handed over again\n",
++                    (int)p->pcm_queued.count);
++        }
+         p->pcm_restarts++;
+         sink_note(ao, p->pcm_paused ? "handed over again, paused" : "handed over again");
+         if (p->pcm_paused) {
+             p->pcm_rearm = p->pcm_started;
+             return;
+         }
+-        [p->synchronizer setRate:1];
++        pcm_run(ao);
+         if (p->pcm_started)
+             pcm_request_data(ao);
+     };
+@@ -2316,6 +2430,7 @@ void ao_avfoundation_route_watch_destroy(struct ao_route_watch *w) {}
+         .opt_accept_compressed = true,
+         .opt_compressed_lead = 8,
+         .opt_compressed_stall_timeout = 4,
++        .opt_start_ahead = 0.1,
+         // Well inside the renderer's own depth, so the queue still absorbs
+         // scheduling jitter, while cutting the delay before a volume change
+         // is audible to a fraction of what it was.
+@@ -2334,6 +2449,7 @@ void ao_avfoundation_route_watch_destroy(struct ao_route_watch *w) {}
+             {"join", AVP_START_JOIN})},
+         {"compressed-stall-timeout", OPT_DOUBLE(opt_compressed_stall_timeout),
+          M_RANGE(0, 60)},
++        {"start-ahead", OPT_DOUBLE(opt_start_ahead), M_RANGE(0, 1)},
+         {0}
+     },
+     .options_prefix = "ao-avfoundation",
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+index c5b22ca..7d25aa1 100644
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -249,7 +249,8 @@ void ao_set_end_time_ns(struct ao *ao, int64_t out_time_ns)
+     mp_mutex_lock(&p->lock);
+     // ao_reset() and ao_set_paused() clear streaming under the lock before
+     // they reach the driver, so a call racing either leaves nothing behind.
+-    if (p->streaming)
++    // The same holds for what a device plays on after EOF, until it is paused.
++    if (p->streaming || (p->tail && !p->tail_paused))
+         p->end_time_ns = out_time_ns;
+     mp_mutex_unlock(&p->lock);
+ }

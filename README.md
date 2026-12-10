@@ -213,6 +213,7 @@ stay for reference and run only by hand.
 | `platforms/linux/test.sh` | the linux driver's build plan and configure flags, all tools stubbed | PR |
 | `platforms/windows/test_pin_packages.py` (python3) | `pin_packages.py` rewrites winbuild's packages onto the pins | PR |
 | `test_ao_avfoundation_fallback.sh` | AVPlayer sink: PCM fallback, no-resource-request log, clock anchor, the mid-stream stall watchdog (0302); the test drives the clock and feed ticks (macOS) | PR |
+| `test_ao_avfoundation_resume.sh` | the PCM sink against a real renderer given silence: the clock started ahead at a start, a resume and a change of the output, the core told when the held sound ends, a start without a stop following what is held (patch 0364; macOS) | PR |
 | `test_ao_avfoundation_stall.sh` | the AVPlayer sink's stall watchdog on a fake clock: one restart, then the PCM fallback (patch 0302) | PR |
 | `test_ao_compressed_audio_option.sh` | the compressed-audio option contract (patch 0019) | main |
 | `test_ao_pcm_lookahead.sh` | bounded PCM lookahead (patch 0015) | main |

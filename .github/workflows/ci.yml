@@ -263,6 +263,10 @@ jobs:
       - name: Test AVFoundation passthrough fallback
         run: bash scripts/test_ao_avfoundation_fallback.sh
 
+      # A real renderer and synchronizer, given silence.
+      - name: Test AVFoundation PCM start and resume
+        run: bash scripts/test_ao_avfoundation_resume.sh
+
       # The Swift side exactly as libmpv's tvOS slice compiles it, against the
       # pinned SpatialAudioBridge; only the Rust core is left to publish.
       - name: Compile the spatial bridge for tvOS
