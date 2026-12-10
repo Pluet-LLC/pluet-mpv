@@ -45,6 +45,14 @@
 #                      PostScript name, weighed by their 'wght' coordinate
 #                      and opened with their outlines (PingFang Regular
 #                      instead of Medium for Chinese on Apple)
+# And fixes to the threads patch, kept apart so a bump still shows them:
+#   layout keys        the layout snapshot and tag-flags memo dropped when an
+#                      event's Text (in place too), Style, margins or Effect,
+#                      or a style, changes; \t a drawing hides from the tag
+#                      scan seen by the parse; FreeType variation lookups
+#                      under the font lock; the event's snapshot freed under
+#                      the registry lock; atomic frame references; a frame
+#                      rendered serially when the worker pool can't be had
 0001-ass-fast-blur-kernels.patch
 0002-ass-parse-and-rasterize-faster.patch
 0003-ass-threaded-rendering-image-pool-and-layout-cache.patch
@@ -60,3 +68,4 @@
 0014-ass-no-bitmaps-for-transparent-runs.patch
 0015-ass-spare-a-run-the-layers-its-clip-hides.patch
 0016-ass-named-instances-of-variable-fonts.patch
+0017-ass-key-the-layout-cache-on-what-it-is-made-from.patch

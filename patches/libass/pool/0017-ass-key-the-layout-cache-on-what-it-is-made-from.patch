@@ -1,0 +1,571 @@
+ass: key the layout cache on what it is made from
+
+Fixes to the threads patch (0003) and to what later patches built on it.
+
+The static-event layout snapshot and the tag-flags memo were kept for as
+long as the event's Text pointer stayed the same and the renderer's layout
+generation did not move. Neither notices a caller that rewrites Text in
+place, changes an event's Style, MarginL/R/V or Effect, or edits a style:
+the next frames drew the old layout (mpv never edits an event in place, so
+it never showed there). Before any worker sees the frame's events, each one
+is now compared with what its memo and snapshot were made from: the Text
+and Effect pointers, lengths and wyhash of their bytes, the style index and
+the three margins. A difference drops both. Styles are hashed field by
+field, names by content, into the track-side inputs ass_start_frame already
+compares (LayoutSeen), so editing or adding one moves the generation.
+Hashing the text costs a fraction of the tag walk the memo saves.
+
+An event the tag scan calls static could still animate: in a drawing, the
+drawing ends at the next '{' even right after a backslash, but the scan
+reads "\{" as an escape and never sees the \t in that block. ass_parse_tags
+now marks the context when it meets \t, \move, \fad/\fade or karaoke, and a
+snapshot is only made when both the parse and the scan say static.
+
+get_glyph_variation called ass_font_index_magic and
+FT_Face_GetCharVariantIndex on a face other threads shape with, without the
+font's lock that every other FreeType call on it takes.
+
+ass_render_priv_done read the event's snapshot without the registry lock
+that a prune or clear on the renderer's thread changes it under. The event
+now records the owning renderer (set and cleared with the snapshot, under
+that lock), so the snapshot is read and detached under it, without touching
+one another thread may be freeing.
+
+ass_frame_ref and ass_frame_unref count atomically. Releasing a list still
+frees cache entries, so ass.h keeps the rule on which thread to drop the
+last reference, and why every one must be dropped before ass_renderer_done:
+the image pool's comment said the pool outlives the renderer for a caller
+still holding a list, which covers the shells only; the bitmaps' cache
+entries end in faces of the FreeType library ass_renderer_done frees.
+
+A worker pool that could not be allocated made ass_render_frame return
+NULL after ass_start_frame had moved the previous list to
+prev_images_root, which the next frame then dropped without a release, and
+left *detect_change unset. The frame is rendered on the calling thread
+instead.
+
+The symbol-cmap mapping 0003 carries is upstream master's (057a533,
+"ass_font: improve symbol font base offset"), not 0.17.5's
+0xF000 | symbol; a comment says so, to go with it at the pin that has it.
+
+scripts/test_libass_event_edits.c fails on every case without this patch.
+
+diff --git a/libass/ass.h b/libass/ass.h
+index 893e3a2..194463e 100644
+--- a/libass/ass.h
++++ b/libass/ass.h
+@@ -675,9 +675,13 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
+  * render returns can occupy the memory of one of its bitmaps, so an equal
+  * bitmap pointer means equal pixels.
+  *
+- * The count is not atomic: take and drop references on the thread that
+- * calls ass_render_frame() for this renderer (or while no render runs), and
+- * drop every reference before ass_renderer_done().
++ * The count is atomic, so a reference can be taken or dropped on any thread
++ * while another reference keeps the list. Releasing the list (dropping its
++ * last reference) releases its bitmaps' cache entries, and with them, at
++ * last, font faces of the renderer's FreeType library: do that on the thread
++ * that calls ass_render_frame() for this renderer (or while no render runs),
++ * and drop every reference before ass_renderer_done(), which frees that
++ * library.
+  * \param image_list image list returned by ass_render_frame(), or NULL
+  */
+ void ass_frame_ref(ASS_Image *image_list);
+diff --git a/libass/ass_font.c b/libass/ass_font.c
+index b5b4666..e18d753 100644
+--- a/libass/ass_font.c
++++ b/libass/ass_font.c
+@@ -273,6 +273,11 @@ uint32_t ass_font_index_magic(FT_Face face, uint32_t symbol)
+                     return ass_font_charmap_arabic_traditional(symbol);
+             }
+ 
++            // Not 0.17.5's unconditional 0xF000 | symbol: this is upstream
++            // libass master's mapping (057a533, "ass_font: improve symbol
++            // font base offset"; convert_unicode_to_ms_symbol() there since
++            // ad51059), which fixes symbol fonts whose glyphs do not start at
++            // U+F020, such as Baoloc. Drop it at the pin that carries it.
+             // GDI uses the first cmap format 4 segment's startCount.
+             // FT_Get_First_Char() is equivalent for well-formed charmaps.
+             FT_UInt gindex;
+diff --git a/libass/ass_parse.c b/libass/ass_parse.c
+index 0b66fdd..c22ee7c 100644
+--- a/libass/ass_parse.c
++++ b/libass/ass_parse.c
+@@ -565,6 +565,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
+             state->border_x = xval;
+             state->border_y = yval;
+         } else if (complex_tag("move")) {
++            state->time_dependent = true;
+             double x1, x2, y1, y2;
+             int32_t t1, t2, delta_t, t;
+             double x, y;
+@@ -700,6 +701,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
+                 state->pos_y = v2;
+             }
+         } else if (complex_tag("fade") || complex_tag("fad")) {
++            state->time_dependent = true;
+             int32_t a1, a2, a3;
+             int32_t t1, t2, t3, t4;
+             if (nargs == 2) {
+@@ -748,6 +750,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
+                 state->detect_collisions = 0;
+             }
+         } else if (complex_tag("t")) {
++            state->time_dependent = true;
+             double accel;
+             int cnt = nargs - 1;
+             int32_t t1, t2, t, delta_t;
+@@ -919,6 +922,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
+                 ass_update_font(state);
+             }
+         } else if (tag("kt")) {
++            state->time_dependent = true;
+             // v4++
+             double val = 0;
+             if (nargs)
+@@ -927,6 +931,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
+             state->effect_timing = 0;
+             state->reset_effect = true;
+         } else if (tag("kf") || tag("K")) {
++            state->time_dependent = true;
+             double val = 100;
+             if (nargs)
+                 val = argtod(*args);
+@@ -935,6 +940,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
+                     (uint32_t) state->effect_timing;
+             state->effect_timing = dtoi32(val * 10);
+         } else if (tag("ko")) {
++            state->time_dependent = true;
+             double val = 100;
+             if (nargs)
+                 val = argtod(*args);
+@@ -943,6 +949,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end, double pwr,
+                     (uint32_t) state->effect_timing;
+             state->effect_timing = dtoi32(val * 10);
+         } else if (tag("k")) {
++            state->time_dependent = true;
+             double val = 100;
+             if (nargs)
+                 val = argtod(*args);
+diff --git a/libass/ass_render.c b/libass/ass_render.c
+index 0b5b79d..2ee022c 100644
+--- a/libass/ass_render.c
++++ b/libass/ass_render.c
+@@ -41,6 +41,10 @@
+ #include "ass_priv.h"
+ #include "ass_shaper.h"
+ 
++// Native-endian, as in ass_cache.c: the hashes below never leave the process.
++#define WYHASH_LITTLE_ENDIAN 1
++#include "wyhash.h"
++
+ #define MAX_GLYPHS_INITIAL 1024
+ #define MAX_LINES_INITIAL 64
+ #define MAX_BITMAPS_INITIAL 16
+@@ -79,13 +83,15 @@ static void image_pool_renderer_done(ImagePool *pool);
+ static bool event_has_hard_overrides(ASS_Renderer *render_priv,
+                                      ASS_Event *event);
+ 
++// check_event_key() clears tag_flags_valid whenever the event's text changes,
++// before the frame's workers start, so a valid memo is this text's.
+ static int event_tag_flags(RenderPriv *rp, ASS_Event *event)
+ {
+     if (!rp)
+         return ass_event_tag_flags(event->Text);
+-    if (rp->tag_flags_text != event->Text) {
++    if (!rp->tag_flags_valid) {
+         rp->tag_flags = ass_event_tag_flags(event->Text);
+-        rp->tag_flags_text = event->Text;
++        rp->tag_flags_valid = true;
+     }
+     return rp->tag_flags;
+ }
+@@ -471,7 +477,7 @@ static ASS_Image *my_draw_bitmap(ImagePool *pool, unsigned char *bitmap,
+     img->source = source;
+     ass_cache_inc_ref(source);
+     img->buffer = source ? NULL : bitmap;
+-    img->ref_count = 0;
++    atomic_init(&img->ref_count, 0);
+ 
+     return &img->result;
+ }
+@@ -1418,6 +1424,7 @@ init_render_context(RenderContext *state, ASS_Event *event)
+     state->event = event;
+     state->parsed_tags = 0;
+     state->evt_type = EVENT_NORMAL;
++    state->time_dependent = false;
+ 
+     state->wrap_style = render_priv->track->WrapStyle;
+ 
+@@ -3269,6 +3276,54 @@ static void setup_shaper(ASS_Shaper *shaper, ASS_Renderer *render_priv)
+             track->parser_priv->feature_flags & FEATURE_MASK(ASS_FEATURE_WHOLE_TEXT_LAYOUT));
+ }
+ 
++static uint64_t hash_string(const char *str, size_t *len, uint64_t hval)
++{
++    size_t n = str ? strlen(str) : 0;
++    if (len)
++        *len = n;
++    // NULL hashes as "", but differs from it by the pointer in EventKey
++    return wyhash(str ? str : "", n, hval ^ n, _wyp);
++}
++
++// Every field of every style, member by member (ASS_Style has padding), the
++// strings by content. A few hundred bytes per style, once a frame.
++static uint64_t styles_hash(ASS_Track *track)
++{
++    uint64_t hval = 0x5f3759df2b8c1e4dULL;
++    for (int i = 0; i < track->n_styles; i++) {
++        const ASS_Style *st = track->styles + i;
++        struct {
++            double font_size, scale_x, scale_y, spacing, angle, outline, shadow, blur;
++            uint32_t colors[4];
++            int32_t ints[12];
++        } f;
++        memset(&f, 0, sizeof(f));
++        f.font_size = st->FontSize;
++        f.scale_x = st->ScaleX;
++        f.scale_y = st->ScaleY;
++        f.spacing = st->Spacing;
++        f.angle = st->Angle;
++        f.outline = st->Outline;
++        f.shadow = st->Shadow;
++        f.blur = st->Blur;
++        f.colors[0] = st->PrimaryColour;
++        f.colors[1] = st->SecondaryColour;
++        f.colors[2] = st->OutlineColour;
++        f.colors[3] = st->BackColour;
++        int32_t ints[] = {
++            st->Bold, st->Italic, st->Underline, st->StrikeOut,
++            st->BorderStyle, st->Alignment, st->MarginL, st->MarginR,
++            st->MarginV, st->Encoding, st->treat_fontname_as_pattern,
++            st->Justify,
++        };
++        memcpy(f.ints, ints, sizeof(ints));
++        hval = wyhash(&f, sizeof(f), hval, _wyp);
++        hval = hash_string(st->Name, NULL, hval);
++        hval = hash_string(st->FontName, NULL, hval);
++    }
++    return hval;
++}
++
+ // ---- Static-event layout cache -------------------------------------------
+ //
+ // For an event with no time-dependent overrides (and no scrolling transition),
+@@ -3354,6 +3409,16 @@ static void layout_registry_unlink(ASS_Renderer *priv, LayoutSnapshot *snap)
+     snap->reg_prev = snap->reg_next = NULL;
+ }
+ 
++// Detach a snapshot from its event; caller must hold layout_cache_mutex.
++static void layout_detach(LayoutSnapshot *snap)
++{
++    if (snap->back) {
++        snap->back->layout = NULL;
++        atomic_store_explicit(&snap->back->layout_owner, 0, memory_order_relaxed);
++        snap->back = NULL;
++    }
++}
++
+ // Evict one snapshot: unlink from the registry, detach from its event, dec_ref
+ // and free. dec_ref happens outside the lock.
+ static void free_layout_snapshot(LayoutSnapshot *snap)
+@@ -3363,8 +3428,7 @@ static void free_layout_snapshot(LayoutSnapshot *snap)
+     ASS_Renderer *priv = snap->owner;
+     layout_cache_lock(priv);
+     layout_registry_unlink(priv, snap);
+-    if (snap->back)
+-        snap->back->layout = NULL;
++    layout_detach(snap);
+     layout_cache_unlock(priv);
+     layout_snapshot_free_contents(snap);
+ }
+@@ -3376,8 +3440,7 @@ void ass_renderer_clear_layout_cache(ASS_Renderer *priv)
+     LayoutSnapshot *snap = priv->layout_cache;
+     priv->layout_cache = NULL;
+     for (LayoutSnapshot *s = snap; s; s = s->reg_next)
+-        if (s->back)
+-            s->back->layout = NULL;
++        layout_detach(s);
+     layout_cache_unlock(priv);
+     while (snap) {
+         LayoutSnapshot *next = snap->reg_next;
+@@ -3400,8 +3463,7 @@ static void layout_cache_prune(ASS_Renderer *priv, uint64_t oldest_frame)
+         if (snap->last_used_frame >= oldest_frame)
+             continue;
+         layout_registry_unlink(priv, snap);
+-        if (snap->back)
+-            snap->back->layout = NULL;
++        layout_detach(snap);
+         snap->reg_next = stale;
+         stale = snap;
+     }
+@@ -3415,12 +3477,26 @@ static void layout_cache_prune(ASS_Renderer *priv, uint64_t oldest_frame)
+     }
+ }
+ 
++// The event is going away. Its snapshot is read and detached under the
++// registry lock of the renderer that owns it, found through layout_owner rather
++// than through the snapshot, which that renderer's prune may be freeing.
+ void ass_render_priv_done(RenderPriv *priv)
+ {
+     if (!priv)
+         return;
+-    if (priv->layout)
+-        free_layout_snapshot(priv->layout);
++    ASS_Renderer *owner = (ASS_Renderer *) (intptr_t)
++        atomic_load_explicit(&priv->layout_owner, memory_order_relaxed);
++    if (owner) {
++        layout_cache_lock(owner);
++        LayoutSnapshot *snap = priv->layout;
++        if (snap) {
++            layout_registry_unlink(owner, snap);
++            layout_detach(snap);
++        }
++        layout_cache_unlock(owner);
++        if (snap)
++            layout_snapshot_free_contents(snap);
++    }
+     free(priv);
+ }
+ 
+@@ -3528,8 +3604,10 @@ static void build_layout_snapshot(RenderContext *state, RenderPriv *rp,
+     if (priv->layout_cache)
+         priv->layout_cache->reg_prev = snap;
+     priv->layout_cache = snap;
+-    layout_cache_unlock(priv);
+     rp->layout = snap;
++    atomic_store_explicit(&rp->layout_owner, (AtomicInt) (intptr_t) priv,
++                          memory_order_relaxed);
++    layout_cache_unlock(priv);
+     return;
+ 
+ fail:
+@@ -3717,7 +3795,7 @@ static bool clone_image_snapshot(RenderContext *state, const LayoutSnapshot *sna
+         }
+         img->result = ci->result;     // incl. bitmap ptr into composite or master
+         img->result.next = NULL;
+-        img->ref_count = 0;
++        atomic_init(&img->ref_count, 0);
+         img->buffer = NULL;
+         img->source = ci->source;
+         img->shared = ci->shared;
+@@ -4056,6 +4134,7 @@ ass_render_event(RenderContext *state, EventImages *event_images)
+     // when another renderer owns the snapshot slot for this shared event.
+     if (rp && !foreign_snapshot &&
+             !(state->evt_type & (EVENT_HSCROLL | EVENT_VSCROLL)) &&
++            !state->time_dependent &&
+             !event_has_time_dependent_tags(rp, event)) {
+         build_layout_snapshot(state, rp, device_x, device_y, &bbox);
+         built_layout = rp->layout != NULL;
+@@ -4299,6 +4378,8 @@ ass_start_frame(ASS_Renderer *render_priv, ASS_Track *track,
+     seen.scaled_border_and_shadow = track->ScaledBorderAndShadow;
+     seen.feature_flags = track->parser_priv->feature_flags;
+     seen.num_emfonts = render_priv->num_emfonts;
++    seen.n_styles = track->n_styles;
++    seen.styles_hash = styles_hash(track);
+     if (memcmp(&seen, &render_priv->layout_seen, sizeof(seen))) {
+         render_priv->layout_gen++;
+         render_priv->layout_seen = seen;
+@@ -4324,6 +4405,39 @@ ass_start_frame(ASS_Renderer *render_priv, ASS_Track *track,
+     return true;
+ }
+ 
++// Once a frame, for each event about to be rendered and before any worker can
++// see it: drop the tag-flags memo and the layout snapshot if the event's text,
++// style, margins or effect changed since they were made. Text and Effect are
++// hashed whole (wyhash, a fraction of the tag walk the memo saves); style
++// contents are covered track-wide by LayoutSeen.styles_hash.
++static void check_event_key(ASS_Renderer *render_priv, ASS_Event *event)
++{
++    RenderPriv *rp = get_render_priv(render_priv, event);
++    if (!rp)
++        return;
++
++    EventKey key;
++    memset(&key, 0, sizeof(key));       // define the padding the memcmp sees
++    key.text = event->Text;
++    key.text_hash = hash_string(event->Text, &key.text_len, 0);
++    key.effect = event->Effect;
++    key.effect_hash = hash_string(event->Effect, &key.effect_len, 0);
++    key.style = event->Style;
++    key.margin_l = event->MarginL;
++    key.margin_r = event->MarginR;
++    key.margin_v = event->MarginV;
++    if (rp->key_valid && !memcmp(&key, &rp->key, sizeof(key)))
++        return;
++
++    rp->key = key;
++    rp->key_valid = true;
++    rp->tag_flags_valid = false;
++    // Only this renderer's own snapshot: a foreign one is left to its owner,
++    // as ass_render_event() leaves it.
++    if (rp->layout && rp->layout->owner == render_priv)
++        free_layout_snapshot(rp->layout);
++}
++
+ // Whether ass_render_event() will only clone the image list the event's
+ // snapshot holds (its own checks, without the restore).
+ static bool event_images_cached(ASS_Renderer *render_priv, ASS_Event *event)
+@@ -4711,6 +4825,7 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
+         ASS_Event *event = track->events + i;
+         if ((event->Start <= now)
+             && (now < (event->Start + event->Duration))) {
++            check_event_key(priv, event);
+             if (cnt >= priv->eimg_size) {
+                 priv->eimg_size += 100;
+                 priv->eimg =
+@@ -4737,8 +4852,12 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
+     // Do not allocate and initialize the worker pool until a frame can actually
+     // use it. Once a pool exists, still run start_threads on light frames so a
+     // changed ass_set_threads setting tears down/reconfigures it promptly.
++    // A pool that could not be allocated leaves no workers (n_threads == 0):
++    // render this frame on this thread rather than give up on it, which would
++    // also lose the previous list ass_start_frame() moved to prev_images_root
++    // and leave *detect_change unset.
+     if ((parallel || priv->n_threads) && !start_threads(priv))
+-        return NULL;
++        parallel = false;
+ 
+     // Waking the worker pool is disproportionately expensive for tiny active
+     // event sets; the serial path is byte-identical and much cheaper there.
+@@ -4871,7 +4990,7 @@ void ass_frame_ref(ASS_Image *img)
+ {
+     if (!img)
+         return;
+-    ((ASS_ImagePriv *) img)->ref_count++;
++    inc_ref(&((ASS_ImagePriv *) img)->ref_count);
+ }
+ 
+ /**
+@@ -4880,7 +4999,7 @@ void ass_frame_ref(ASS_Image *img)
+  */
+ void ass_frame_unref(ASS_Image *img)
+ {
+-    if (!img || --((ASS_ImagePriv *) img)->ref_count)
++    if (!img || dec_ref(&((ASS_ImagePriv *) img)->ref_count))
+         return;
+     do {
+         img = ass_free_image(img);
+diff --git a/libass/ass_render.h b/libass/ass_render.h
+index b056b8e..5468f4a 100644
+--- a/libass/ass_render.h
++++ b/libass/ass_render.h
+@@ -67,15 +67,20 @@ typedef struct {
+     CompositeHashValue *source;
+     unsigned char *buffer;      // owned aligned buffer, ass_aligned_free'd on free
+     SharedBuffer *shared;       // if set: shared read-only master, unref'd on free (buffer NULL)
+-    size_t ref_count;
++    _Atomic AtomicInt ref_count;    // ass_frame_ref/unref, on the list's first image
+     ImagePool *pool;            // owning recycler, or NULL if heap-allocated
+ } ASS_ImagePriv;
+ 
+ // Per-renderer free list that recycles ASS_ImagePriv shells across frames.
+ // Animated/sign-heavy subtitles emit hundreds-to-thousands of images per frame,
+ // each previously a separate malloc()/free(); recycling avoids that churn. The
+-// pool outlives the renderer if the caller still holds an image list: it is
+-// freed only once the renderer is gone AND no checked-out images remain.
++// pool is freed once the renderer is gone AND no checked-out images remain, so
++// a shell freed late goes back to a live free list. That covers only the
++// shells: an image's bitmap ends in cache entries (composite, bitmap, outline,
++// font) whose fonts hold faces of the renderer's FT_Library, which
++// ass_renderer_done() frees. An image list held past ass_renderer_done() would
++// release those faces into a freed library, so every ass_frame_ref() must be
++// dropped before it (ass.h).
+ struct image_pool {
+     ASS_ImagePriv *free_list;   // recycled shells, linked via result.next
+     size_t live;                // images currently checked out (not recycled)
+@@ -304,6 +309,12 @@ struct render_context {
+     int32_t effect_timing;
+     int32_t effect_skip_timing;
+     bool reset_effect;
++    // ass_parse_tags met a tag whose effect depends on the time (\t, \move,
++    // \fad/\fade, karaoke): the layout cache must not keep this event. The
++    // tag-flags scan answers the same question before the parse, but reads
++    // the text differently in places (a drawing ends at the next '{' even
++    // right after a backslash, which the scan takes for an escape).
++    bool time_dependent;
+ 
+     enum {
+         SCROLL_LR,              // left-to-right
+@@ -445,6 +456,10 @@ typedef struct {
+     int scaled_border_and_shadow;
+     uint32_t feature_flags;
+     size_t num_emfonts;
++    // every field of every style, strings by content: a style edited in place
++    // or added changes the layout of the events that use it
++    int n_styles;
++    uint64_t styles_hash;
+ } LayoutSeen;
+ 
+ struct ass_renderer {
+@@ -515,16 +530,40 @@ struct ass_renderer {
+ #endif
+ };
+ 
++// The event fields the tag flags and the layout snapshot are made from, as of
++// the frame that made them. Text and Effect are compared by pointer, length
++// and content hash, so a caller rewriting either in place is seen too.
++typedef struct {
++    const char *text;
++    size_t text_len;
++    uint64_t text_hash;
++    const char *effect;
++    size_t effect_len;
++    uint64_t effect_hash;
++    int style;
++    int margin_l, margin_r, margin_v;
++} EventKey;
++
+ typedef struct render_priv {
+     int top, height, left, width;
+     int render_id;
+-    // ass_event_tag_flags() of the event's text, for as long as it is this
+-    // string: one walk for every question asked of it (a traced vector clip
+-    // is half a megabyte of text, per event and frame)
+-    char *tag_flags_text;
++    // check_event_key() compares the event with this once a frame, on the
++    // thread that calls ass_render_frame() and before any worker sees the
++    // event; a difference drops the memo and the snapshot below.
++    EventKey key;
++    bool key_valid;
++    // ass_event_tag_flags() of the event's text, for as long as key holds:
++    // one walk for every question asked of it (a traced vector clip is half a
++    // megabyte of text, per event and frame)
++    bool tag_flags_valid;
+     int tag_flags;
+-    // Static-layout cache: the cached layout snapshot.
++    // Static-layout cache: the cached layout snapshot, and the renderer whose
++    // registry holds it. Both are set and cleared under that renderer's
++    // layout_cache_mutex; layout_owner (an ASS_Renderer *) is non-zero exactly
++    // while layout is, so ass_render_priv_done() can find the lock to take
++    // without touching a snapshot another thread may be freeing.
+     LayoutSnapshot *layout;
++    _Atomic AtomicInt layout_owner;
+ } RenderPriv;
+ 
+ typedef struct {
+diff --git a/libass/ass_shaper.c b/libass/ass_shaper.c
+index c6bb928..9051b82 100644
+--- a/libass/ass_shaper.c
++++ b/libass/ass_shaper.c
+@@ -342,11 +342,18 @@ get_glyph_variation(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
+                     hb_codepoint_t variation, hb_codepoint_t *glyph, void *user_data)
+ {
+     struct ass_shaper_metrics_data *metrics_priv = font_data;
+-    FT_Face face = metrics_priv->hash_key.font->faces[metrics_priv->hash_key.face_index];
+-
++    ASS_Font *ass_font = metrics_priv->hash_key.font;
++    FT_Face face = ass_font->faces[metrics_priv->hash_key.face_index];
++
++    // The face is shared by every thread that shapes with this font, and
++    // FreeType's face calls are not thread-safe (ass_font_get_char_index and
++    // the metrics callbacks take the same lock). Not held across
++    // get_cached_metrics, whose construct takes it.
++    ass_font_lock(ass_font);
+     *glyph = ass_font_index_magic(face, unicode);
+     if (*glyph)
+         *glyph = FT_Face_GetCharVariantIndex(face, *glyph, variation);
++    ass_font_unlock(ass_font);
+     if (!*glyph)
+         return false;
+ 
