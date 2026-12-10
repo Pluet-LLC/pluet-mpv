@@ -59,6 +59,9 @@ followed it there, in upstream order:
   b77de7cb6f clear the end of a chunked reply for every request
   8e9ce80c62 check every reply against the requested range
   461f48ece8 stop at the end offset or the end of the file
+  6865eb18f8 treat unknown-length clean EOF as EOF, not EIO (only its
+             read with no connection left; the chunk framing checks
+             it adds are not taken)
 
 Left out are the commits to the same file that do something else: the
 cookie rules, the response status line parser (which also drops legacy
@@ -83,7 +86,7 @@ chunked bodies, redirect, cut a reply short, stall, cap a range or do
 not know the total size.
 
 diff --git a/libavformat/http.c b/libavformat/http.c
-index f448841..029023d 100644
+index f448841..b5b5091 100644
 --- a/libavformat/http.c
 +++ b/libavformat/http.c
 @@ -78,7 +78,7 @@ typedef struct HTTPContext {
@@ -621,7 +624,7 @@ index f448841..029023d 100644
  static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int force_reconnect);
  
  static int http_read_stream(URLContext *h, uint8_t *buf, int size)
-@@ -1753,9 +1921,12 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+@@ -1753,9 +1921,16 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
      int reconnect_delay_total = 0;
      int conn_attempts = 1;
  
@@ -629,13 +632,17 @@ index f448841..029023d 100644
 +    if (s->end_of_resource)
          return AVERROR_EOF;
  
-+    if (!s->hd)
-+        return s->off < requested_end(s) ? AVERROR(EIO) : AVERROR_EOF;
++    if (!s->hd) {
++        /* (A reply of unknown length, chunked, that ended: the end.) */
++        uint64_t file_end = requested_end(s);
++        return file_end != UINT64_MAX && s->off < file_end
++               ? AVERROR(EIO) : AVERROR_EOF;
++    }
 +
      if (s->end_chunked_post && !s->end_header) {
          err = http_read_header(h);
          if (err < 0)
-@@ -1766,13 +1937,31 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+@@ -1766,13 +1941,31 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
      if (s->compressed)
          return http_buf_read_compressed(h, buf, size);
  #endif /* CONFIG_ZLIB */
@@ -668,7 +675,7 @@ index f448841..029023d 100644
  
          /* The last chunk of a persistent chunked response is the end of the
           * body, not a dropped connection: filesize is unknown for chunked
-@@ -1796,7 +1985,8 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+@@ -1796,7 +1989,8 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
              reconnect_delay_total > s->reconnect_delay_total_max)
              return AVERROR(EIO);
  
@@ -678,7 +685,7 @@ index f448841..029023d 100644
          err = ff_network_sleep_interruptible(1000U*1000*reconnect_delay, &h->interrupt_callback);
          if (err != AVERROR(ETIMEDOUT))
              return err;
-@@ -1805,9 +1995,14 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+@@ -1805,9 +1999,14 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
          conn_attempts++;
          seek_ret = http_seek_internal(h, target, SEEK_SET, 1);
          if (seek_ret >= 0 && seek_ret != target) {
@@ -693,7 +700,7 @@ index f448841..029023d 100644
  
          read_ret = http_buf_read(h, buf, size);
      }
-@@ -1988,24 +2183,42 @@ static int http_close(URLContext *h)
+@@ -1988,24 +2187,42 @@ static int http_close(URLContext *h)
      av_dict_free(&s->redirect_cache);
      av_freep(&s->new_location);
      av_freep(&s->uri);
@@ -742,7 +749,7 @@ index f448841..029023d 100644
      else if ((s->filesize == UINT64_MAX && whence == SEEK_END))
          return AVERROR(ENOSYS);
  
-@@ -2017,16 +2230,19 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+@@ -2017,16 +2234,19 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
          return AVERROR(EINVAL);
      if (off < 0)
          return AVERROR(EINVAL);
@@ -769,7 +776,7 @@ index f448841..029023d 100644
      }
  
      /* if the location changed (redirect), revert to the original uri */
-@@ -2042,18 +2258,66 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+@@ -2042,18 +2262,66 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
      /* we save the old context in case the seek fails */
      old_buf_size = s->buf_end - s->buf_ptr;
      memcpy(old_buf, s->buf_ptr, old_buf_size);
@@ -844,7 +851,7 @@ index f448841..029023d 100644
      av_dict_free(&options);
      ffurl_close(old_hd);
      return off;
-@@ -2082,7 +2346,7 @@ static int http_get_short_seek(URLContext *h)
+@@ -2082,7 +2350,7 @@ static int http_get_short_seek(URLContext *h)
  static const AVClass flavor ## _context_class = {   \
      .class_name = # flavor,                         \
      .item_name  = av_default_item_name,             \

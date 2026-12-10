@@ -18,8 +18,10 @@ initialization section, the last segment is not asked for before the one
 before it is read (only the last: a server that has it answers at once). When
 every segment before it was read to its end since the opening or the last seek,
 it is asked for on a new connection, and an answer that does not come in 10
-seconds (or three times its length, when that is longer) ends the stream there
-as the stream's end, with a warning. In playback the reader is ahead of the
+seconds, three times its length, or four times the longest any segment's
+answer took before, whichever is longest, ends the stream there as the
+stream's end, with a warning: a server that converts slowly is given the
+time its other segments took, so the end of a film is never cut. In playback the reader is ahead of the
 picture, so the wait is over before the picture gets there. A last segment
 that comes, even late, is read as ever; after a seek into it, a segment that
 failed, or in a live or event playlist, the wait is the server's.
@@ -27,14 +29,14 @@ failed, or in a live or event playlist, the wait is the server's.
 Upstream (master 2026-12) waits for the answer. For the app's Emby streams
 (test_hls_last_segment.sh).
 ---
- libavformat/hls.c | 87 +++++++++++++++++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 85 insertions(+), 2 deletions(-)
+ libavformat/hls.c | 107 ++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 104 insertions(+), 3 deletions(-)
 
 diff --git a/libavformat/hls.c b/libavformat/hls.c
-index 57176db..7110e3b 100644
+index cd614e6..f5c2d05 100644
 --- a/libavformat/hls.c
 +++ b/libavformat/hls.c
-@@ -185,6 +185,15 @@ struct playlist {
+@@ -185,6 +185,18 @@ struct playlist {
      int     n_jobs;
      int     cur_job;
  
@@ -43,6 +45,9 @@ index 57176db..7110e3b 100644
 +     * after it (0321), when to stop waiting for its answer and the player's
 +     * own interrupt callback. */
 +    int64_t read_through;
++    /* The longest a segment's answer has taken (AV_TIME_BASE), for how long
++     * the last one is waited for. */
++    int64_t max_answer_time;
 +    int64_t last_wait_until;
 +    int     last_wait_over;
 +    AVIOInterruptCB last_wait_cb;
@@ -50,7 +55,7 @@ index 57176db..7110e3b 100644
      char key_url[MAX_URL_SIZE];
      uint8_t key[16];
  
-@@ -432,6 +441,7 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
+@@ -428,6 +440,7 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
      pls->ts_offset = AV_NOPTS_VALUE;
      pls->seek_timestamp = AV_NOPTS_VALUE;
      pls->first_read_seq_no = -1;
@@ -58,7 +63,7 @@ index 57176db..7110e3b 100644
      pls->cur_job = -1;
      forget_discontinuity(pls);
  
-@@ -2295,6 +2305,67 @@ reload:
+@@ -2316,6 +2329,82 @@ reload:
      return ret;
  }
  
@@ -83,7 +88,22 @@ index 57176db..7110e3b 100644
 +{
 +    if (!is_last_vod_fragment(v, v->cur_seq_no) || v->read_through != v->cur_seq_no - 1)
 +        return 0;
-+    return FFMAX(10 * AV_TIME_BASE, 3 * v->segments[v->n_segments - 1]->duration);
++    /* A server that makes each segment as it is asked for it (a slow
++     * conversion) is given four times the longest it took for one before. */
++    return FFMAX3(10 * AV_TIME_BASE, 3 * v->segments[v->n_segments - 1]->duration,
++                  4 * FFMIN(v->max_answer_time, 3600LL * AV_TIME_BASE));
++}
++
++/* Opens a segment and keeps how long its answer took. */
++static int open_segment_timed(HLSContext *c, struct playlist *v, struct segment *seg,
++                              AVIOContext **in)
++{
++    int64_t start = av_gettime_relative();
++    int ret = open_input(c, v, seg, in);
++
++    if (ret >= 0)
++        v->max_answer_time = FFMAX(v->max_answer_time, av_gettime_relative() - start);
++    return ret;
 +}
 +
 +static int last_wait_interrupt(void *opaque)
@@ -126,14 +146,14 @@ index 57176db..7110e3b 100644
  /* A server that can't deliver a segment yet says so with a 5xx status. One
   * that doesn't have it (4xx) may be about to create it, but more likely it's
   * gone. */
-@@ -2383,7 +2454,14 @@ restart:
+@@ -2404,7 +2493,14 @@ restart:
              v->input_next_requested = 0;
              ret = 0;
          } else {
 -            ret = open_input(c, v, seg, &v->input);
 +            int64_t wait = last_segment_wait(v);
 +
-+            ret = wait ? open_last_segment(c, v, seg, wait) : open_input(c, v, seg, &v->input);
++            ret = wait ? open_last_segment(c, v, seg, wait) : open_segment_timed(c, v, seg, &v->input);
 +            if (ret == 1) {
 +                v->cur_seq_no++;
 +                c->cur_seq_no = v->cur_seq_no;
@@ -142,17 +162,19 @@ index 57176db..7110e3b 100644
          }
          if (ret < 0) {
              if (ff_check_interrupt(c->interrupt_callback))
-@@ -2434,7 +2512,8 @@ restart:
+@@ -2455,8 +2551,9 @@ restart:
  
      seg = next_segment(v);
      if (c->http_multiple == 1 && !v->input_next_requested &&
 -        seg && seg->key_type == KEY_NONE && av_strstart(seg->url, "http", NULL)) {
+-        ret = open_input(c, v, seg, &v->input_next);
 +        seg && seg->key_type == KEY_NONE && av_strstart(seg->url, "http", NULL) &&
 +        !is_last_vod_fragment(v, v->cur_seq_no + 1)) {
-         ret = open_input(c, v, seg, &v->input_next);
++        ret = open_segment_timed(c, v, seg, &v->input_next);
          if (ret < 0) {
              if (ff_check_interrupt(c->interrupt_callback))
-@@ -2474,6 +2553,8 @@ restart:
+                 return AVERROR_EXIT;
+@@ -2495,6 +2592,8 @@ restart:
  
          return ret;
      }
@@ -161,7 +183,7 @@ index 57176db..7110e3b 100644
      if (c->http_persistent &&
          seg->key_type == KEY_NONE && av_strstart(seg->url, "http", NULL)) {
          v->input_read_done = 1;
-@@ -3197,6 +3278,7 @@ static int recheck_discard_flags(AVFormatContext *s, int first)
+@@ -3215,6 +3314,7 @@ static int recheck_discard_flags(AVFormatContext *s, int first)
              changed = 1;
              pls->cur_seq_no = select_cur_seq_no(c, pls);
              pls->first_read_seq_no = -1;
@@ -169,7 +191,7 @@ index 57176db..7110e3b 100644
              forget_discontinuity(pls);
              pls->pb.pub.eof_reached = 0;
              if (c->cur_timestamp != AV_NOPTS_VALUE) {
-@@ -3817,6 +3899,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+@@ -3835,6 +3935,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
          ff_format_io_close(pls->parent, &pls->input);
          pls->input_read_done = 0;
          pls->first_read_seq_no = -1;

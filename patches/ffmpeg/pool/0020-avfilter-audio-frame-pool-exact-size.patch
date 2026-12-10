@@ -12,28 +12,31 @@ until 100 ms are queued, which takes 120 of those frames: 4 GiB of
 mappings on a TV box, then ENOMEM and "Disabling filter loudnorm because
 it has failed".
 
-Backport of the audio pool semantics of upstream ad7956d5bb50
+After the audio pool semantics of upstream ad7956d5bb50
 ("avfilter/{audio,video}: switch to ff_frame_pool_*_reinit()", 2026-03):
-a request whose sample count differs from the pool's reinitializes the
-pool, so a buffer is only ever as large as the frame that asked for it.
+a request larger than the pool, or less than half of it, reinitializes the
+pool, so a buffer is never more than twice the frame that asked for it,
+and frames whose sizes vary a little don't rebuild the pool each time.
 Video pools are untouched. Drop this patch once the pinned FFmpeg carries
 that commit.
 
 diff --git a/libavfilter/audio.c b/libavfilter/audio.c
-index 7d87e9e..2d34adc 100644
+index 7d87e9e..920bf84 100644
 --- a/libavfilter/audio.c
 +++ b/libavfilter/audio.c
-@@ -67,7 +67,12 @@ AVFrame *ff_default_get_audio_buffer(AVFilterLink *link, int nb_samples)
+@@ -67,7 +67,15 @@ AVFrame *ff_default_get_audio_buffer(AVFilterLink *link, int nb_samples)
              return NULL;
          }
  
--        if (pool_channels != channels || pool_nb_samples < nb_samples ||
-+        /* Size the pool to the request exactly. A pool that outlives a larger
++        /* Size the pool to the request. A pool that outlives a much larger
 +         * request (a consumer's ff_inlink_consume_samples() window landing on
 +         * this link) would hand that oversized buffer to every later frame,
 +         * however small, and a consumer that waits for many such frames before
-+         * releasing any holds the whole set at once. */
-+        if (pool_channels != channels || pool_nb_samples != nb_samples ||
++         * releasing any holds the whole set at once. A pool up to twice the
++         * request is kept, so frames whose sizes vary a little (an encoder's
++         * last frame, a resampler's output) don't rebuild it each time. */
+         if (pool_channels != channels || pool_nb_samples < nb_samples ||
++            pool_nb_samples / 2 > nb_samples ||
              pool_format != link->format || pool_align != align) {
  
              ff_frame_pool_uninit(&li->frame_pool);

@@ -9,23 +9,35 @@ the bundle does not (a home CA installed by the user, a profile or MDM; or
 a public root newer than the bundle) was then refused, although the app's
 own requests, checked by the system, reach it.
 
-With verification on, a client's chain is now checked by OpenSSL first
-(the CA file, the host name, the dates) and, only if that fails, handed to
-SecTrustEvaluateWithError with the SSL policy for the host name, the order
-curl uses with --with-apple-sectrust. The connection is accepted only if
-one of them accepts it; an expired certificate, a wrong host or an unknown
-root fails both. One line says when the system accepted a server (info),
-and why it refused (error). Runs on the thread opening the stream.
-configure adds CoreFoundation and Security to OpenSSL's libraries on Darwin.
+With verification on and no CA file given, a client's chain is now
+checked by OpenSSL first (its default store, the host name, the dates) and,
+only if that fails, handed to SecTrustEvaluateWithError with the SSL policy
+for the host name, the order curl uses with --with-apple-sectrust. The
+connection is accepted only if one of them accepts it; an expired
+certificate, a wrong host or an unknown root fails both. One line says when
+the system accepted a server (info), and why it refused (error). A CA file,
+when one is given, is the whole of what is trusted, as before: the system
+is not asked, so a caller that pins a CA keeps to it (an app that wants
+the system's roots on Apple leaves tls-ca-file unset). The evaluation is not
+allowed to fetch anything over the network (missing intermediates,
+revocation), so it never waits on a server, and it is not started once the
+caller's interrupt callback says to stop. Runs on the thread opening the
+stream. configure adds CoreFoundation and Security to OpenSSL's libraries
+on Darwin.
 
 Checked on macOS 27 (arm64) with local TLS servers and a public site, CA
 file / result, before -> after: own test root / plays -> plays; Mozilla
 bundle, unknown root / refused -> refused; wrong host / refused -> refused;
 expired / refused -> refused; public site with an unrelated CA file /
-refused -> plays ("verified by the system trust store").
+refused -> plays ("verified by the system trust store"). (Before the CA
+file became the whole of what is trusted; with it unset the system's
+roots take the bundle's place.)
+---
+diff --git a/configure b/configure
+index 539747c..722460c 100755
 --- a/configure
 +++ b/configure
-@@ -7271,6 +7271,9 @@
+@@ -7271,6 +7271,9 @@ enabled openssl           && { { check_pkg_config openssl "openssl >= 3.0.0" ope
                                 check_lib openssl openssl/ssl.h OPENSSL_init_ssl -lssl -lcrypto ||
                                 check_lib openssl openssl/ssl.h OPENSSL_init_ssl -lssl -lcrypto -lws2_32 -lgdi32 ||
                                 die "ERROR: openssl (>= 1.1.0) not found"; }
@@ -35,6 +47,8 @@ refused -> plays ("verified by the system trust store").
  enabled pocketsphinx      && require_pkg_config pocketsphinx pocketsphinx pocketsphinx/pocketsphinx.h ps_init
  enabled rkmpp             && { require_pkg_config rkmpp rockchip_mpp  rockchip/rk_mpi.h mpp_create &&
                                 require_pkg_config rockchip_mpp "rockchip_mpp >= 1.3.7" rockchip/rk_mpi.h mpp_create &&
+diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
+index bbcc319..a0cab0a 100644
 --- a/libavformat/tls_openssl.c
 +++ b/libavformat/tls_openssl.c
 @@ -33,6 +33,12 @@
@@ -50,19 +64,23 @@ refused -> plays ("verified by the system trust store").
  /**
   * Returns a heap-allocated null-terminated string containing
   * the PEM-encoded public key. Caller must free.
-@@ -911,6 +917,110 @@
+@@ -911,6 +917,117 @@ fail:
      return ret;
  }
  
 +#if TLS_APPLE_SECTRUST
 +/*
-+ * Apple: a peer chain OpenSSL does not verify against the CA file (Pluet
-+ * ships Mozilla's roots) is handed to the system's trust evaluation for the
-+ * host name, as curl's --with-apple-sectrust does: the device's own store,
-+ * with roots the user installed and trusted and roots a profile or MDM put
-+ * there. Accepted only if SecTrust accepts it for this host; an expired
-+ * certificate, a wrong host or an unknown root still fails both checks.
-+ * Runs on the thread opening the stream, never the main thread.
++ * Apple, with no CA file given: a peer chain OpenSSL does not verify (it has
++ * no system store on iOS or tvOS) is handed to the system's trust evaluation
++ * for the host name, as curl's --with-apple-sectrust does: the device's own
++ * store, with roots the user installed and trusted and roots a profile or MDM
++ * put there. Accepted only if SecTrust accepts it for this host; an expired
++ * certificate, a wrong host or an unknown root still fails both checks. A CA
++ * file, when one is given, is the whole of what is trusted: the system is not
++ * asked then. The evaluation fetches nothing over the network (missing
++ * intermediates, revocation), so it never waits on a server; it runs on the
++ * thread opening the stream, never the main thread, and not at all once the
++ * caller has broken the open off.
 + */
 +static int sectrust_accepts(URLContext *h, X509_STORE_CTX *store_ctx, const char *host)
 +{
@@ -108,6 +126,9 @@ refused -> plays ("verified by the system trust store").
 +    policy = SecPolicyCreateSSL(true, name);
 +    if (!policy || SecTrustCreateWithCertificates(certs, policy, &trust) != errSecSuccess)
 +        goto done;
++    if (SecTrustSetNetworkFetchAllowed(trust, false) != errSecSuccess ||
++        ff_check_interrupt(&h->interrupt_callback))
++        goto done;
 +    ok = SecTrustEvaluateWithError(trust, &err);
 +    if (!ok && err) {
 +        CFStringRef desc = CFErrorCopyDescription(err);
@@ -133,8 +154,8 @@ refused -> plays ("verified by the system trust store").
 +    return ok;
 +}
 +
-+// OpenSSL's own verification first (CA file, host name, dates); on failure,
-+// the system trust check above. One line says which check accepted the server.
++// OpenSSL's own verification first (its default store, host name, dates); on
++// failure, the system trust check above. One line says which check accepted the server.
 +static int verify_with_sectrust_fallback(X509_STORE_CTX *store_ctx, void *arg)
 +{
 +    URLContext *h = arg;
@@ -142,11 +163,11 @@ refused -> plays ("verified by the system trust store").
 +    TLSShared *c = &p->tls_shared;
 +    int err;
 +    if (X509_verify_cert(store_ctx) == 1) {
-+        av_log(h, AV_LOG_VERBOSE, "TLS: %s verified by the CA file\n", c->host);
++        av_log(h, AV_LOG_VERBOSE, "TLS: %s verified by OpenSSL's store\n", c->host);
 +        return 1;
 +    }
 +    err = X509_STORE_CTX_get_error(store_ctx);
-+    av_log(h, AV_LOG_VERBOSE, "TLS: %s not verified by the CA file (%s); asking the system\n",
++    av_log(h, AV_LOG_VERBOSE, "TLS: %s not verified by OpenSSL's store (%s); asking the system\n",
 +           c->host, X509_verify_cert_error_string(err));
 +    if (sectrust_accepts(h, store_ctx, c->numerichost ? NULL : c->host)) {
 +        X509_STORE_CTX_set_error(store_ctx, X509_V_OK);
@@ -161,7 +182,7 @@ refused -> plays ("verified by the system trust store").
  static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **options)
  {
      TLSContext *p = h->priv_data;
-@@ -938,8 +1048,13 @@
+@@ -938,8 +1055,13 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
      ret = openssl_init_ca_key_cert(h);
      if (ret < 0) goto fail;
  
@@ -169,7 +190,7 @@ refused -> plays ("verified by the system trust store").
 +    if (c->verify) {
          SSL_CTX_set_verify(p->ctx, SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
 +#if TLS_APPLE_SECTRUST
-+        if (!c->listen)
++        if (!c->listen && !c->ca_file)
 +            SSL_CTX_set_cert_verify_callback(p->ctx, verify_with_sectrust_fallback, h);
 +#endif
 +    }

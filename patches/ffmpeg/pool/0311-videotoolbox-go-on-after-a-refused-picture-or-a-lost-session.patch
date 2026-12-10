@@ -17,6 +17,11 @@ SEI messages: one P slice of skipped coding units, which hevc_skip_picture.h
 writes. After a lost session the picture itself is decoded, and nothing is
 missing.
 
+A repeated picture whose parameter sets, SEI messages and RPU do not all fit
+in its buffer is given up like one that cannot be written. The decoder's
+count of flushes, which tells the hwaccel of a seek, is copied between frame
+threads with the rest of their state.
+
 Reference pictures only, no more than 32 MiB. Only for a stream the hardware
 has decoded 48 pictures of in a row, and until the next keyframe no more than
 eight times or two seconds; beyond that it has to decode 48 in a row again
@@ -25,15 +30,29 @@ was. So is anything that does not work out.
 
 (test_hevc_skip_picture.sh, test_vt_recover.sh)
 ---
+ libavcodec/h264_slice.c        |   1 +
  libavcodec/h264dec.c           |   1 +
  libavcodec/h264dec.h           |   4 +
- libavcodec/hevc/hevcdec.c      |   1 +
+ libavcodec/hevc/hevcdec.c      |   2 +
  libavcodec/hevc/hevcdec.h      |   4 +
- libavcodec/hevc_skip_picture.h | 462 +++++++++++++++++++++++++++++++++++++++++
- libavcodec/videotoolbox.c      | 451 ++++++++++++++++++++++++++++++++++++++--
- libavcodec/vt_internal.h       |  28 +++
- 7 files changed, 929 insertions(+), 22 deletions(-)
+ libavcodec/hevc_skip_picture.h | 462 +++++++++++++++++++++++++++++++++
+ libavcodec/videotoolbox.c      | 455 ++++++++++++++++++++++++++++++--
+ libavcodec/vt_internal.h       |  28 ++
+ 8 files changed, 935 insertions(+), 22 deletions(-)
+ create mode 100644 libavcodec/hevc_skip_picture.h
 
+diff --git a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+index 7e53e38..c7e5c37 100644
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -443,6 +443,7 @@ int ff_h264_update_thread_context(AVCodecContext *dst,
+                        FF_ARRAY_ELEMS(h->delayed_pic), h, h1);
+ 
+     h->frame_recovered       = h1->frame_recovered;
++    h->nb_flushes            = h1->nb_flushes;
+ 
+     ret = ff_h2645_sei_ctx_replace(&h->sei.common, &h1->sei.common);
+     if (ret < 0)
 diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
 index b1cf0f8..e69c885 100644
 --- a/libavcodec/h264dec.c
@@ -62,10 +81,18 @@ index 1df9901..e888d64 100644
  
  extern const uint16_t ff_h264_mb_sizes[4];
 diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
-index 128ef03..1f1cd45 100644
+index 128ef03..1fe31e5 100644
 --- a/libavcodec/hevc/hevcdec.c
 +++ b/libavcodec/hevc/hevcdec.c
-@@ -4212,6 +4212,7 @@ static void hevc_decode_flush(AVCodecContext *avctx)
+@@ -4114,6 +4114,7 @@ static int hevc_update_thread_context(AVCodecContext *dst,
+     s->sei.tdrdi                       = s0->sei.tdrdi;
+     s->sei.recovery_point              = s0->sei.recovery_point;
+     s->recovery_poc                    = s0->recovery_poc;
++    s->nb_flushes                      = s0->nb_flushes;
+ 
+     return 0;
+ }
+@@ -4212,6 +4213,7 @@ static void hevc_decode_flush(AVCodecContext *avctx)
      ff_dovi_ctx_flush(&s->dovi_ctx);
      av_buffer_unref(&s->rpu_buf);
      s->eos = 1;
@@ -557,7 +584,7 @@ index 0000000..1890ecb
 +
 +#endif /* AVCODEC_HEVC_SKIP_PICTURE_H */
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
-index 4b285d1..badefcb 100644
+index 218a78e..89466bb 100644
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
 @@ -31,6 +31,7 @@
@@ -592,16 +619,16 @@ index 4b285d1..badefcb 100644
  int ff_videotoolbox_uninit(AVCodecContext *avctx)
  {
      VTContext *vtctx = avctx->internal->hwaccel_priv_data;
-@@ -562,6 +573,8 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx)
-         return 0;
+@@ -563,6 +574,8 @@ int ff_videotoolbox_uninit(AVCodecContext *avctx)
  
      av_freep(&vtctx->bitstream);
+     av_freep(&vtctx->dovi_last_rpu);
 +    videotoolbox_forget_pictures(vtctx);
 +    av_freep(&vtctx->kept);
      if (vtctx->frame)
          CVPixelBufferRelease(vtctx->frame);
  
-@@ -759,6 +772,13 @@ static void videotoolbox_decoder_callback(void *opaque,
+@@ -760,6 +773,13 @@ static void videotoolbox_decoder_callback(void *opaque,
  {
      VTContext *vtctx = opaque;
  
@@ -615,7 +642,7 @@ index 4b285d1..badefcb 100644
      if (vtctx->frame) {
          CVPixelBufferRelease(vtctx->frame);
          vtctx->frame = NULL;
-@@ -778,24 +798,24 @@ static void videotoolbox_decoder_callback(void *opaque,
+@@ -779,24 +799,24 @@ static void videotoolbox_decoder_callback(void *opaque,
      vtctx->frame = CVPixelBufferRetain(image_buffer);
  }
  
@@ -645,7 +672,7 @@ index 4b285d1..badefcb 100644
                                                 NULL,    // sourceFrameRefCon
                                                 &info_flags);
      // With no decode flags the session decodes synchronously: the output
-@@ -803,7 +823,7 @@ static OSStatus videotoolbox_session_decode_frame(AVCodecContext *avctx)
+@@ -804,7 +824,7 @@ static OSStatus videotoolbox_session_decode_frame(AVCodecContext *avctx)
      // leaves kVTDecodeInfo_Asynchronous clear to say so. Waiting after such
      // a decode only costs a round trip to the decoder process, so wait only
      // when the session reports the decode as asynchronous.
@@ -654,7 +681,7 @@ index 4b285d1..badefcb 100644
          status = VTDecompressionSessionWaitForAsynchronousFrames(videotoolbox->session);
  
      CFRelease(sample_buf);
-@@ -1510,9 +1530,32 @@ static const char *videotoolbox_error_string(OSStatus status)
+@@ -1512,9 +1532,32 @@ static const char *videotoolbox_error_string(OSStatus status)
      return "unknown";
  }
  
@@ -688,7 +715,7 @@ index 4b285d1..badefcb 100644
      AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
      VTContext *vtctx = avctx->internal->hwaccel_priv_data;
  
-@@ -1528,13 +1571,8 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *avctx, AVFrame *frame)
+@@ -1530,13 +1573,8 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *avctx, AVFrame *frame)
      if (!videotoolbox->session || !vtctx->bitstream || !vtctx->bitstream_size)
          return AVERROR_INVALIDDATA;
  
@@ -703,7 +730,7 @@ index 4b285d1..badefcb 100644
  
      if (!vtctx->frame)
          return AVERROR_UNKNOWN;
-@@ -1542,16 +1580,364 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *avctx, AVFrame *frame)
+@@ -1544,16 +1582,368 @@ int ff_videotoolbox_common_end_frame(AVCodecContext *avctx, AVFrame *frame)
      return videotoolbox_buffer_create(avctx, frame);
  }
  
@@ -781,8 +808,11 @@ index 4b285d1..badefcb 100644
 +
 +// A new session with the kept pictures decoded.
 +static int videotoolbox_decode_again(AVCodecContext *avctx)
-+{
-+    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+ {
+-    H264Context *h = avctx->priv_data;
+-    AVFrame *frame = h->cur_pic_ptr->f;
+     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
+-    int ret = ff_videotoolbox_common_end_frame(avctx, frame);
 +    AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
 +    int refused = 0;
 +
@@ -857,7 +887,7 @@ index 4b285d1..badefcb 100644
 +        .row_bd                     = pps->row_bd,
 +    };
 +    uint8_t *out, *nal;
-+    int size, written = 0, offset;
++    int size, written = 0, offset, overflow = 0;
 +
 +    if (s->nuh_layer_id || sps->scc_extension || pps->pps_scc_extension_flag ||
 +        pps->pps_multilayer_extension_flag || pps->pps_3d_extension_flag ||
@@ -919,12 +949,16 @@ index 4b285d1..badefcb 100644
 +                break;
 +            p.poc = INT_MIN;
 +        } else {
++            if (nal_size > size - written - 4) {
++                overflow = 1;
++                break;
++            }
 +            memcpy(out + written + 4, nal, nal_size);
 +        }
 +        AV_WB32(out + written, nal_size);
 +        written += 4 + nal_size;
 +    }
-+    if (p.poc != INT_MIN) {
++    if (p.poc != INT_MIN || overflow) {
 +        av_free(out);
 +        return AVERROR_PATCHWELCOME;
 +    }
@@ -939,11 +973,8 @@ index 4b285d1..badefcb 100644
 +// The picture in the bitstream buffer was not decoded (its error is ret).
 +static int videotoolbox_recover(AVCodecContext *avctx, AVFrame *frame,
 +                                VTPicture *pic, int ret)
- {
--    H264Context *h = avctx->priv_data;
--    AVFrame *frame = h->cur_pic_ptr->f;
-     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
--    int ret = ff_videotoolbox_common_end_frame(avctx, frame);
++{
++    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
 +    int64_t start = av_gettime_relative();
 +    int nb = vtctx->nb_kept;
 +    bool lost = vtctx->lost;
@@ -1072,7 +1103,7 @@ index 4b285d1..badefcb 100644
  // HEVC hwaccel hands VideoToolbox the parameter sets and the VCL slices of
  // an access unit and nothing else, so the decoder never sees the prefix SEI
  // messages that carry the HDR signalling: mastering display colour volume,
-@@ -1712,13 +2098,34 @@ static int videotoolbox_hevc_end_frame(AVCodecContext *avctx)
+@@ -1737,13 +2127,34 @@ static int videotoolbox_hevc_end_frame(AVCodecContext *avctx)
      HEVCContext *h = avctx->priv_data;
      AVFrame *frame = h->cur_frame->f;
      VTContext *vtctx = avctx->internal->hwaccel_priv_data;
@@ -1113,13 +1144,13 @@ index 4b285d1..badefcb 100644
  
  static int videotoolbox_mpeg_start_frame(AVCodecContext *avctx,
 diff --git a/libavcodec/vt_internal.h b/libavcodec/vt_internal.h
-index beb738f..7402ae2 100644
+index 2852d7e..a7211cd 100644
 --- a/libavcodec/vt_internal.h
 +++ b/libavcodec/vt_internal.h
-@@ -56,6 +56,34 @@ typedef struct VTContext {
-     // Profile 7 RPUs refused before libdovi saw them; the first is logged
-     // as a warning, the rest at verbose level.
-     unsigned dovi_rpus_refused;
+@@ -62,6 +62,34 @@ typedef struct VTContext {
+     uint8_t     *dovi_last_rpu;
+     unsigned int dovi_last_rpu_allocated;
+     size_t       dovi_last_rpu_size;
 +
 +    // The pictures the decoder has taken since the last one it can start
 +    // from, for decoding them again when a damaged picture or a lost session
