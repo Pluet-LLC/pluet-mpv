@@ -66,6 +66,11 @@
 # Dolby Vision RPU partition counts kept in range: upstream 79e10e5196, in no
 # release through n8.0.1; drop it once the pin carries it.
 0045-dovi-rpudec-bound-num-x-y-partitions.patch
+# The 'dav1' sample entry (AV1 Dolby Vision, profile 10.0 above all) read as
+# AV1 and written on request: upstream 4c6d67fe0f, in no release through
+# n9.0.2; drop it once the pin carries it. Without it such a file opened with
+# no codec and nothing played (test test_mov_dav1_sample_entry.sh).
+0046-avformat-mov-movenc-add-the-dav1-sample-entry.patch
 # Retries at an even pace, for mpv 0333. Off by default.
 0308-http-retry-at-an-even-pace.patch
 # HLS segments are asked for again after a pause, for mpv 0342 (test

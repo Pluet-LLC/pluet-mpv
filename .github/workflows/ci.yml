@@ -222,6 +222,9 @@ jobs:
                 # 0322: the buffer of a MOV/MP4 opened over a network, sized
                 # from its index in one pass (series.common).
                 subprocess.run(['bash', 'scripts/test_index_buffer_size.sh', str(dest)], check=True)
+                # 0046: the 'dav1' sample entry (AV1 Dolby Vision) read as AV1
+                # and written on request (series.common).
+                subprocess.run(['bash', 'scripts/test_mov_dav1_sample_entry.sh', str(dest)], check=True)
                 # The RPU check before libdovi, over libdovi's own test RPUs
                 # (clones the dovi_tool commit versions.json pins).
                 subprocess.run(['bash', 'scripts/test_dovi_rpu_check.sh', str(dest)], check=True)
