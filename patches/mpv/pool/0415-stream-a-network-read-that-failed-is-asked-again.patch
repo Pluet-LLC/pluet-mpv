@@ -33,12 +33,16 @@ counts as failed; one interrupted by a stop does not.
 
 Measured with libmpv (macOS, --vo=null --ao=null), a 6.6 Mbit/s Matroska
 file (H.264, E-AC-3 5.1, SRT) from a range server on the LAN that sends
-nothing for 25 s from 30 s in, cache-secs=120, 4 connections:
-- before: the read failed at 44.9 s and nothing was read again; the file
-  ended as failed at 160.9 s ("loading failed").
-- now (--stream-network-retry=20): asked again from 44.9 s, reading on at
-  55.0 s as the server sent again, 106 s ahead at the lowest, 120 s again a
-  second later; played to the end of the run (210 s).
+nothing from 30 s in, cache-secs=120:
+- before, 4 connections, 25 s silent: the read failed at 44.9 s and nothing
+  was read again; the file ended as failed at 160.9 s ("loading failed").
+- now (--stream-network-retry=20), 4 connections, 25 s silent: reading again
+  at 55.0 s, 0.5 s after the server sent again; 106 s ahead at the lowest,
+  120 s a second later.
+- now, one connection (--stream-http-connections=1): 25 s silent, reading
+  again 0.6 s after the server, 96 s ahead at the lowest; 60 s silent, 62 s
+  at the lowest; 200 s silent (longer than the read-ahead), waiting for data
+  for 80 s and reading again 2 s after the server, the file not ended.
 
 test_stream_failed.sh, test_http_parallel.sh.
 ---
