@@ -24,7 +24,15 @@
 //     stream it is (common/av_log.c routes by the calling thread);
 //   - with a read timeout, a request that is sent nothing is asked for again
 //     on a new connection, and a server that stays silent fails the read
-//     after two such waits instead of keeping the reader waiting.
+//     after two such waits instead of keeping the reader waiting;
+//   - (0416) a reader made to use one connection uses one, open-ended, with
+//     no request of its own; asked for more it reads faster; asked to go back
+//     to one it closes the others;
+//   - connections ahead of the reader ask for lanes of chunks, not a request
+//     per chunk;
+//   - a server that answers new requests late (while it sends on the replies
+//     it has answered) never fails the read, even with a read timeout
+//     shorter than the lateness.
 //
 // With "races" as its argument it runs only a walk of seeks over connections
 // that open, are cut, are refused and are closed, for a build with
@@ -76,6 +84,8 @@ struct server {
     atomic_int silent;     // answer nothing: a request waits for ever
     atomic_int silent_requests; // so many requests are not answered
     atomic_int stall_once; // the next reply stops after 300 KiB, connection kept
+    int late_ms;           // requests are answered this late ...
+    atomic_int late_skip;  // ... but for this many first ones
     atomic_int open_now, connections, requests;
 };
 
@@ -123,6 +133,8 @@ static void *serve_conn(void *arg)
         memmove(req, req + hlen, have - hlen);
         have -= hlen;
         sleep_s(s->latency_ms / 1000.0);
+        if (s->late_ms && atomic_fetch_sub(&s->late_skip, 1) <= 0)
+            sleep_s(s->late_ms / 1000.0);
         bool unanswered = atomic_load(&s->silent);
         for (int left = atomic_load(&s->silent_requests); !unanswered && left > 0;)
             unanswered = atomic_compare_exchange_weak(&s->silent_requests, &left, left - 1);
@@ -261,6 +273,13 @@ static int primary_interrupt(void *ctx) { return adopt_abort; }
 // Given to the readers open_parallel() makes, or NULL.
 static void (*thread_start)(void *ctx);
 static int64_t read_timeout_ms;
+static int start_connections;
+
+static double t_start;
+static void debug_log(void *ctx, int level, const char *msg)
+{
+    printf("  [%.2f] %s", now() - t_start, msg);
+}
 
 static struct mp_http_parallel *open_parallel(struct server *s, int connections, int64_t chunk)
 {
@@ -280,7 +299,8 @@ static struct mp_http_parallel *open_parallel(struct server *s, int connections,
         .url = url, .options = copy, .size = avio_size(avio), .connections = connections,
         .chunk_size = chunk, .sequential_threshold = 512 * 1024, .adopt = avio,
         .adopt_abort = &adopt_abort, .thread_start = thread_start,
-        .read_timeout_ms = read_timeout_ms,
+        .read_timeout_ms = read_timeout_ms, .start_connections = start_connections,
+        .log = getenv("HP_LOG") ? debug_log : NULL,
     };
     struct mp_http_parallel *p = mp_http_parallel_create(&params);
     av_dict_free(&copy);
@@ -312,14 +332,21 @@ static struct mp_http_parallel *open_parallel_as_mpv(struct server *s, int conne
     return p;
 }
 
+static bool retry_failed;
+
 // Reads [pos, pos + len) and checks every byte.
 static bool read_check(struct mp_http_parallel *p, int64_t pos, int64_t len)
 {
     mp_http_parallel_seek(p, pos);
     static uint8_t buf[1 << 20];
+    int retries = 0;
     while (len > 0) {
         int want = len > (int64_t)sizeof(buf) ? (int)sizeof(buf) : (int)len;
         int r = mp_http_parallel_read(p, buf, want);
+        if (r < 0 && retry_failed && retries++ < 20) {
+            mp_http_parallel_retry(p);
+            continue;
+        }
         if (r <= 0) {
             printf("read at %" PRId64 " returned %d\n", pos, r);
             return false;
@@ -406,17 +433,42 @@ static int races(void)
         mp_http_parallel_destroy(p);
     }
     CHECK(ok, "a walk of seeks over connections that open, are cut and are refused reads every byte right");
+    // (0416) The same over a server that answers new requests late, with a
+    // read timeout shorter than that: requests asked again alongside late
+    // ones, replies that take a late request's chunk over, and the number of
+    // connections changed under the walk. On one connection there is no
+    // other to ask alongside, and a read fails: it is asked again, as the
+    // stream layer does (0415).
+    retry_failed = true;
+    struct server *late = start_server(20000000, 2, 0);
+    late->late_ms = 500;
+    read_timeout_ms = 200;
+    struct mp_http_parallel *p = open_parallel(late, 4, 1 * MiB);
+    read_timeout_ms = 0;
+    for (int n = 0; n < 30 && ok; n++) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        int64_t pos = (int64_t)((seed >> 16) % (uint64_t)(SIZE - 8 * MiB));
+        if (n % 5 == 2)
+            mp_http_parallel_set_connections(p, n % 2 ? 1 : 4, "walk");
+        ok = read_check(p, pos, n % 3 ? 300 * 1024 : 6 * MiB);
+    }
+    mp_http_parallel_destroy(p);
+    retry_failed = false;
+    CHECK(ok, "a walk over a server that answers late, with connections added and dropped, reads every byte right");
     printf(failures ? "%d FAILED\n" : "http parallel races: walk done\n", failures);
     return failures ? 1 : 0;
 }
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
     av_log_set_level(AV_LOG_QUIET);
     avformat_network_init();
     if (argc > 1 && !strcmp(argv[1], "races"))
         return races();
+    if (argc > 1 && !strcmp(argv[1], "late"))
+        goto late;
 
     // 1. Every byte right through the stream layer's walk.
     struct server *fast = start_server(0, 0, 0);
@@ -776,6 +828,95 @@ int main(int argc, char **argv)
         mp_http_parallel_get_stats(p, &st);
         mp_http_parallel_destroy(p);
         CHECK(ok && st.retries == 0, "a slow server that sends is not given up (%" PRId64 " retries)", st.retries);
+        read_timeout_ms = 0;
+    }
+
+    // 15. (0416) One connection at first, as many as asked for when it falls
+    //     behind, and back to one.
+    {
+        struct server *slow2 = start_server(2000000, 40, 0);
+        start_connections = 1;
+        int before = atomic_load(&slow2->connections);
+        double t0 = now();
+        struct mp_http_parallel *p = open_parallel(slow2, 4, 2 * MiB);
+        start_connections = 0;
+        bool ok = read_check(p, 0, 12 * MiB);
+        double one = 12 * MiB / (now() - t0) / 1e6;
+        struct mp_http_parallel_stats st;
+        mp_http_parallel_get_stats(p, &st);
+        int opened = atomic_load(&slow2->connections) - before;
+        CHECK(ok && opened == 1 && st.requests == 0 && mp_http_parallel_connections(p) == 1,
+              "one connection: %d opened, %" PRId64 " requests of its own, %.1f MB/s", opened, st.requests, one);
+        mp_http_parallel_set_connections(p, 4, "test");
+        t0 = now();
+        ok = read_check(p, 12 * MiB, 24 * MiB);
+        double four = 24 * MiB / (now() - t0) / 1e6;
+        CHECK(ok && four >= 2 * one && mp_http_parallel_connections(p) == 4,
+              "asked for 4 it reads faster (%.1f MB/s, one gave %.1f)", four, one);
+        // (The lane the one left asked for is read out first, then it goes on
+        // with one open-ended request.)
+        mp_http_parallel_set_connections(p, 1, "test");
+        ok = read_check(p, 36 * MiB, 16 * MiB);
+        for (int n = 0; n < 50 && atomic_load(&slow2->open_now) > 1; n++)
+            sleep_s(0.02);
+        int open = atomic_load(&slow2->open_now);
+        mp_http_parallel_get_stats(p, &st);
+        int64_t requests = st.requests;
+        ok = ok && read_check(p, 52 * MiB, 8 * MiB);
+        mp_http_parallel_get_stats(p, &st);
+        CHECK(ok && open == 1 && st.requests == requests && mp_http_parallel_connections(p) == 1,
+              "back to one: %d connection(s) open, %" PRId64 " requests for the next 8 MiB", open,
+              st.requests - requests);
+        mp_http_parallel_destroy(p);
+    }
+
+    // 16. Connections ahead of the reader ask for lanes of chunks.
+    {
+        struct mp_http_parallel *p = open_parallel(slow, 4, 2 * MiB);
+        bool ok = read_check(p, 0, 48 * MiB);
+        struct mp_http_parallel_stats st;
+        mp_http_parallel_get_stats(p, &st);
+        mp_http_parallel_destroy(p);
+        CHECK(ok && st.requests <= 18, "48 MiB over 4 connections: %" PRId64 " requests (a chunk each: 24)",
+              st.requests);
+    }
+
+late:
+    // 17. A server that answers every new request 2 s late, while what it has
+    //     answered flows, with a read timeout of 1 s: the reader, paced at
+    //     more than one connection gives, reads everything, never fails.
+    {
+        read_timeout_ms = 1000;
+        struct server *late = start_server(2000000, 20, 0);
+        late->late_ms = 2000;
+        atomic_store(&late->late_skip, 1);
+        t_start = now();
+        struct mp_http_parallel *p = open_parallel(late, 4, 2 * MiB);
+        static uint8_t buf[256 * 1024];
+        double t0 = now(), longest = 0;
+        int64_t pos = 0, len = 36 * MiB;
+        bool ok = true;
+        mp_http_parallel_seek(p, 0);
+        while (ok && pos < len) {
+            sleep_s(t0 + pos / 3e6 - now());
+            double w0 = now();
+            int r = mp_http_parallel_read(p, buf, sizeof(buf));
+            double w = now() - w0;
+            longest = w > longest ? w : longest;
+            ok = r > 0;
+            for (int i = 0; ok && i < r; i++)
+                ok = buf[i] == byte_at(pos + i);
+            pos += ok ? r : 0;
+        }
+        struct mp_http_parallel_stats st;
+        mp_http_parallel_get_stats(p, &st);
+        mp_http_parallel_destroy(p);
+        printf("info: late server: %.1f s for %d MiB at 3 MB/s wanted, longest wait %.2f s, %" PRId64
+               " requests, %" PRId64 " taken over, %" PRId64 " retries\n", now() - t0, (int)(len / MiB),
+               longest, st.requests, st.taken_over, st.retries);
+        CHECK(ok, "a server that answers new requests late never fails the read (at %" PRId64 " MiB)", pos / MiB);
+        CHECK(longest < 1.5, "and the reader never waits for a late answer (longest wait %.2f s; answers "
+              "come 2 s late)", longest);
         read_timeout_ms = 0;
     }
 

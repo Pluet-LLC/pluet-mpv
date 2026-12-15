@@ -300,3 +300,7 @@
 # (--stream-network-retry), instead of 0383 ending the file once the
 # read-ahead has played out.
 0415-stream-a-network-read-that-failed-is-asked-again.patch
+# One connection for a server's file; more (in long ranged replies, which a
+# late request cannot stall) only while one falls behind the video
+# (--stream-http-connections-adaptive).
+0416-stream-lavf-one-connection-more-only-when-it-falls-behind.patch
