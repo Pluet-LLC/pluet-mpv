@@ -3,7 +3,68 @@ Date: Tue, 15 Dec 2026 12:00:00 +0000
 Subject: [PATCH] stream_lavf: one connection, more only when it falls behind;
  long replies a late request cannot stall
 
-(Measurements are added below once taken.)
+0318 read every large http(s) file through four connections from the
+start, each fetching 2 MiB chunks with a request of its own: a new request
+every couple of seconds per connection for as long as a video played, each
+of which had to be answered at once. A server that answers new requests
+late now and then (seen: 15 to 30 s, every few minutes) held all four up;
+read timeouts (0390) gave them up twice and the read failed.
+
+--stream-http-connections-adaptive (default no: as before): the file is
+read through one connection, the stream layer's own, open-ended, until one
+falls behind the video: over 20 s of steady reading (6 s with under 10 s
+ahead) the demuxer's newest timestamp moves less than 1.25 s a second (the
+read is slower than 1.25x the video, paused or playing) while it has less
+than a minute ahead (and less than it wants). Then it uses
+--stream-http-connections, for that file only, and goes back to one once
+90 s are ahead (or all it wants) or it stopped asking, for 30 s; that wait
+doubles each time, up to 8 min. demux.c gives the stream what it wants
+ahead and its newest timestamp; a seek starts the measure anew.
+
+With more than one connection (adaptive or not):
+- the connections ahead of the reader ask for lanes of up to four chunks
+  (8 MiB) in one ranged request, fewer just after a seek, and fill them
+  from that one reply; the reader's own reply stays open-ended and flows
+  on. 48 MiB over 4 connections: 13 to 17 requests (a chunk each: 24).
+- a request that has had no answer for a second, whose bytes a reply that
+  flows reaches, is given up for that reply (it reads on into them).
+- a request the reader waits for that is not answered within the read
+  timeout is asked for again alongside it on another connection, and kept:
+  whichever is answered first fetches the chunk (claim()), the other is
+  dropped. Only a request the reader waits for is given up as silent; when
+  other connections were sent bytes meanwhile it is late, not lost, and
+  does not count toward failing the read. A chunk whose requests were
+  given up is waited for twice as long each next time.
+- mp_http_parallel_set_connections() changes the number at any time.
+
+Measured with libmpv (macOS, --vo=null --ao=null, the Apple TV's options:
+cache-secs=120, network-timeout=2, stream-http-read-timeout=4,
+stream-network-retry=20), a 10 min 6.6 Mbit/s (825 kB/s) Matroska file
+(H.264, E-AC-3, SRT) from a range server on the LAN:
+- a long, lossy link (each connection capped at 600 kB/s, 120 ms before
+  every reply and connection, a 0.2-8 s pause at random about every 11 s
+  per connection), 300 s: one connection: 58 waits for the cache, 95.6 s
+  paused, read-ahead never above 1 s. Adaptive: 4 connections from 7.1 s
+  (one read 0.51x the video), 2 waits (4.3 s, both before that), the
+  read-ahead full at 98 s, back to one at 103 s; 36 media requests over 8
+  connections. (0318 as before, four from the start: 3 waits, 4.7 s, 171
+  requests over 58 connections.)
+- the same link with the server answering every new request late for
+  20-45 s at 120, 360, 660, 1020 and 1260 s, adaptive, 25 min (looping
+  the file): no reopen, no file ended; waits for the cache only at the
+  three starts of the file (11.3 s in all); none in a late window; four
+  connections four times, back to one three times.
+- the LAN with those late windows, 12 in 60 min (as the 0415 soak), four
+  connections (not adaptive): no reopen, read-ahead 118-120 s (0 samples
+  under 110 s, away from the file's end), 3 late requests taken over by a
+  flowing reply. 0318 before: 12 reopens, one 130 s into each window.
+- the LAN with those windows, adaptive, 25 min: one connection all the
+  way, 3 media requests, read-ahead 120 s throughout.
+- the LAN, adaptive, 10 min with two seeks: one connection all the way, 3
+  media requests, read-ahead 120 s.
+test_http_parallel.c: a server that answers every new request 2 s late,
+read timeout 1 s, the reader paced at 3 MB/s over connections of 2 MB/s:
+nothing failed, longest wait for a read 0.99 s.
 
 ---
 diff --git a/demux/demux.c b/demux/demux.c
