@@ -304,3 +304,12 @@
 # late request cannot stall) only while one falls behind the video
 # (--stream-http-connections-adaptive).
 0416-stream-lavf-one-connection-more-only-when-it-falls-behind.patch
+# A reply the reader runs up to is never given up for a new connection: the
+# reader's chunk is open-ended only with nothing another connection's ahead
+# of it, a request being made holds its lane, and a reply reads through what
+# is had (test_http_parallel.sh, test 18).
+0417-http-parallel-no-reply-the-reader-runs-up-to-is-given-up.patch
+# A server that throttles (429, or a 5xx with a Retry-After, which FFmpeg
+# 0417 hands back) is asked nothing new until it said, and on no new
+# connection; what it sends is read on (test_http_parallel.sh, test 19).
+0418-http-parallel-stream-lavf-a-server-that-throttles-is-waited-for.patch

@@ -69,3 +69,7 @@
 # layer and its luma residual folded into each picture's 8.1 RPU, where the
 # device keeps up (tests test_dovi_fold.sh, test_vt_dovi_fel.sh).
 0323-videotoolbox-fold-a-dolby-vision-profile-7-full-enhancement-layer.patch
+# A busy reply's Retry-After is handed back ("retry_after"), and a keep-alive
+# seek answered 429 or 503 is not made again on a new connection, for mpv
+# 0418 (test_http_parallel.sh, test 19).
+0417-http-hand-back-a-busy-reply-s-retry-after.patch

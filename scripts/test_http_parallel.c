@@ -32,7 +32,14 @@
 //     per chunk;
 //   - a server that answers new requests late (while it sends on the replies
 //     it has answered) never fails the read, even with a read timeout
-//     shorter than the lateness.
+//     shorter than the lateness;
+//   - (0417) a resume read on to the end at full speed opens 6 connections
+//     every time, as test 9's does: no reply the reader runs up to is given
+//     up for a request of its own;
+//   - (0418) a server that throttles (429, or 503 with a Retry-After, in
+//     seconds or as a date) is asked nothing new until it said, on any
+//     connection, and no connection is opened for it meanwhile; the replies
+//     it sends are read on, and the read never fails.
 //
 // With "races" as its argument it runs only a walk of seeks over connections
 // that open, are cut, are refused and are closed, for a build with
@@ -53,6 +60,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -74,6 +82,7 @@ static uint8_t byte_at(int64_t off) { return (uint8_t)((off * 2654435761u) >> 13
 
 struct server {
     int fd, port;
+    int64_t size;          // the resource's, 0: SIZE
     int64_t rate;          // bytes per second per connection, 0: unlimited
     int latency_ms;        // before each reply's first byte
     int max_connections;   // refuse beyond this many at once, 0: any
@@ -87,6 +96,15 @@ struct server {
     int late_ms;           // requests are answered this late ...
     atomic_int late_skip;  // ... but for this many first ones
     atomic_int open_now, connections, requests;
+    // (0418) Until busy_until (now()), every request is answered busy_status
+    // with a Retry-After to then, in seconds or (busy_date) as a date, and
+    // the connection kept; busy_answers counts them, the first at
+    // first_busy, and asked_early the requests made from half a second
+    // after the first until then (a client that honours it makes none).
+    _Atomic double busy_until, first_busy;
+    int busy_status;
+    bool busy_date;
+    atomic_int busy_answers, asked_early, busy_connections;
 };
 
 static double now(void)
@@ -121,20 +139,45 @@ static void *serve_conn(void *arg)
         }
         int hlen = end + 4 - req;
         atomic_fetch_add(&s->requests, 1);
-        int64_t from = 0, to = SIZE - 1;
+        int64_t size = s->size ? s->size : SIZE;
+        int64_t from = 0, to = size - 1;
         char *range = strcasestr(req, "\r\nRange: bytes=");
         if (range && range < end) {
             from = strtoll(range + 15, &range, 10);
             if (*range == '-' && range[1] >= '0' && range[1] <= '9')
                 to = strtoll(range + 1, NULL, 10);
         }
-        if (to > SIZE - 1) to = SIZE - 1;
+        if (to > size - 1) to = size - 1;
         bool close_after = strcasestr(req, "Connection: close") && strcasestr(req, "Connection: close") < end;
         memmove(req, req + hlen, have - hlen);
         have -= hlen;
         sleep_s(s->latency_ms / 1000.0);
         if (s->late_ms && atomic_fetch_sub(&s->late_skip, 1) <= 0)
             sleep_s(s->late_ms / 1000.0);
+        double busy_until = atomic_load(&s->busy_until), t = now();
+        if (t < busy_until) {
+            double first = 0;
+            atomic_compare_exchange_strong(&s->first_busy, &first, t);
+            if (t > atomic_load(&s->first_busy) + 0.5)
+                atomic_fetch_add(&s->asked_early, 1);
+            atomic_fetch_add(&s->busy_answers, 1);
+            int secs = (int)ceil(busy_until - t);
+            char when[64];
+            if (s->busy_date) {
+                time_t at = time(NULL) + secs + 1;
+                struct tm tm;
+                strftime(when, sizeof(when), "%a, %d %b %Y %H:%M:%S GMT", gmtime_r(&at, &tm));
+            } else {
+                snprintf(when, sizeof(when), "%d", secs);
+            }
+            char busy[256];
+            int n = snprintf(busy, sizeof(busy), "HTTP/1.1 %d %s\r\nRetry-After: %s\r\n"
+                             "Content-Length: 0\r\n\r\n", s->busy_status,
+                             s->busy_status == 429 ? "Too Many Requests" : "Service Unavailable", when);
+            if (send(c->fd, busy, n, 0) != n) goto done;
+            if (close_after) goto done;
+            continue;
+        }
         bool unanswered = atomic_load(&s->silent);
         for (int left = atomic_load(&s->silent_requests); !unanswered && left > 0;)
             unanswered = atomic_compare_exchange_weak(&s->silent_requests, &left, left - 1);
@@ -158,7 +201,7 @@ static void *serve_conn(void *arg)
         int n = snprintf(head, sizeof(head),
             "HTTP/1.1 206 Partial Content\r\nContent-Length: %" PRId64 "\r\nAccept-Ranges: bytes\r\n"
             "Content-Range: bytes %" PRId64 "-%" PRId64 "/%lld\r\n%s\r\n",
-            to - from + 1, from, to, (long long)SIZE, close_after ? "Connection: close\r\n" : "");
+            to - from + 1, from, to, (long long)size, close_after ? "Connection: close\r\n" : "");
         if (send(c->fd, head, n, 0) != n) goto done;
         bool cut = atomic_exchange(&s->cut_once, 0);
         bool stall = atomic_exchange(&s->stall_once, 0);
@@ -211,6 +254,9 @@ static void *accept_loop(void *arg)
         }
         atomic_fetch_add(&s->open_now, 1);
         atomic_fetch_add(&s->connections, 1);
+        double busy_until = atomic_load(&s->busy_until), first = atomic_load(&s->first_busy);
+        if (first && now() < busy_until)
+            atomic_fetch_add(&s->busy_connections, 1);
         struct conn *c = malloc(sizeof(*c));
         c->s = s;
         c->fd = fd;
@@ -469,6 +515,10 @@ int main(int argc, char **argv)
         return races();
     if (argc > 1 && !strcmp(argv[1], "late"))
         goto late;
+    if (argc > 1 && !strcmp(argv[1], "throttle"))
+        goto throttle;
+    if (argc > 1 && !strcmp(argv[1], "resume"))
+        goto resume;
 
     // 1. Every byte right through the stream layer's walk.
     struct server *fast = start_server(0, 0, 0);
@@ -918,6 +968,80 @@ late:
         CHECK(longest < 1.5, "and the reader never waits for a late answer (longest wait %.2f s; answers "
               "come 2 s late)", longest);
         read_timeout_ms = 0;
+    }
+
+resume:
+    // 18. (0417) Test 9's resume, read on to the end of a 400 MiB file at
+    //     full speed, as a player filling a large cache does. The reader
+    //     catches up with what the connections ahead have, and its own chunk
+    //     was asked for open-ended even where another connection's lane was
+    //     right after it, or a lane read on into it was made open-ended: that
+    //     reply ran into the lane, and was given up there for a request
+    //     elsewhere, its connection with it (an open-ended reply is never
+    //     read out). A request being made held no lane while its connection
+    //     opened, so another connection could ask for a chunk inside it.
+    //     Either cost a connection, with nothing logged: 7 or 8 instead of 6
+    //     in about half the runs here, and the resume check of the Windows
+    //     app's engine tests failed so once.
+    {
+        struct server *lan = start_server(60000000, 1, 0);
+        lan->size = 400ll * MiB + 12345;
+        int runs = 8, same = 0, low = 99, high = 0;
+        for (int run = 0; run < runs; run++) {
+            int before = atomic_load(&lan->connections);
+            struct mp_http_parallel *p = open_parallel_as_mpv(lan, 4);
+            bool ok = read_check(p, 0, 1642835) && read_check(p, lan->size - 153575, 100000) &&
+                      read_check(p, 10 * MiB + 777777, lan->size - 20 * MiB);
+            mp_http_parallel_destroy(p);
+            int n = atomic_load(&lan->connections) - before;
+            low = n < low ? n : low;
+            high = n > high ? n : high;
+            same += ok && n == 6;
+        }
+        CHECK(same == runs, "a resume read on to the end of 400 MiB at full speed opens 6 every time "
+              "(%d of %d runs; %d to %d)", same, runs, low, high);
+    }
+
+throttle:
+    // 19. (0418) A server that throttles (a CDN's rate limit): for 3 s it
+    //     answers every new request 429 Too Many Requests with a Retry-After
+    //     in seconds; another time, 503 with a Retry-After as a date. Each
+    //     connection took the refusal for a failed connection, and the chunk
+    //     went from each to the next, every time on a new connection, about
+    //     every 250 ms, for as long as the server said no: hundreds of
+    //     connections against a server that asked for fewer requests.
+    for (int phase = 0; phase < 2; phase++) {
+        struct server *cdn = start_server(4000000, 20, 0);
+        cdn->busy_status = phase ? 503 : 429;
+        cdn->busy_date = phase;
+        t_start = now();
+        struct mp_http_parallel *p = open_parallel(cdn, 4, 1 * MiB);
+        bool ok = read_check(p, 0, 8 * MiB);
+        double t0 = now(), until = t0 + 3;
+        atomic_store(&cdn->busy_until, until);
+        int64_t pos = 8 * MiB, during = 0;
+        while (ok && pos < 40 * MiB) {
+            ok = read_check(p, pos, 1 * MiB);
+            pos += 1 * MiB;
+            during += now() < until ? 1 * MiB : 0;
+        }
+        double took = now() - t0;
+        struct mp_http_parallel_stats st;
+        mp_http_parallel_get_stats(p, &st);
+        mp_http_parallel_destroy(p);
+        const char *how = phase ? "503 with a Retry-After date" : "429 with a Retry-After in seconds";
+        printf("info: %s for 3 s: %d answered so, %d asked before it said, %d connections opened "
+               "meanwhile, %d MiB read meanwhile, 32 MiB in %.1f s\n", how,
+               atomic_load(&cdn->busy_answers), atomic_load(&cdn->asked_early),
+               atomic_load(&cdn->busy_connections), (int)(during / MiB), took);
+        CHECK(ok, "a server that throttles (%s) never fails the read", how);
+        CHECK(atomic_load(&cdn->busy_answers) >= 1 && atomic_load(&cdn->asked_early) == 0 &&
+              atomic_load(&cdn->busy_connections) == 0 && atomic_load(&cdn->busy_answers) <= 4,
+              "and is asked nothing before it said (%d asked; %d answered busy, at most one per "
+              "connection; %d connections opened)", atomic_load(&cdn->asked_early),
+              atomic_load(&cdn->busy_answers), atomic_load(&cdn->busy_connections));
+        CHECK(during > 0, "and what it sends meanwhile is read on (%d MiB)", (int)(during / MiB));
+        CHECK(st.throttled >= 1, "and it is counted as throttling (%" PRId64 ")", st.throttled);
     }
 
     printf(failures ? "%d FAILED\n" : "http parallel: all passed\n", failures);

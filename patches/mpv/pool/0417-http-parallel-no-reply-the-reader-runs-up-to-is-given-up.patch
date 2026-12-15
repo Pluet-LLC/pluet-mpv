@@ -1,0 +1,325 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:00:00 +0000
+Subject: [PATCH] http_parallel: no reply the reader runs up to is given up for
+ a new connection
+
+A resume over four connections opens six: the stream layer's, one for the
+index, the one the reader's open-ended reply is replaced by once it reads
+on, and one for each other connection (test 9). The Windows app's engine
+tests saw eight once, with nothing logged: each extra one was an open-ended
+reply given up, which FFmpeg can only drop with its connection.
+
+- The reader's own chunk was asked for open-ended (or a lane read on into
+  it was made open-ended) even where another connection's lane was right
+  after it. That reply ran into the lane, pick() left the lane to its
+  owner, and the reply was given up there for a request elsewhere. The
+  reader's chunk is now asked for open-ended only while nothing ahead of it,
+  as far as the reader wants, is had or another connection's; between lanes
+  it is a lane itself.
+- A request whose connection was opening (no avio yet) held no lane, so
+  another connection could ask for a chunk inside it, and the first reply
+  was given up there later. Such a request now holds its lane, as far as
+  it asked (open_ended is set before the request, and kept through a
+  connection that is opened again for it).
+- A reply that stands inside bytes a chunk has (a fetch stopped part way,
+  or, back at one connection, the lanes the others let go) reads through
+  them instead of being given up for a new request at the first byte the
+  chunk lacks (reaches()). With one connection, "back to one" made a new
+  connection at every such lane; with more, only within the chunk.
+- A chunk that failed (silent twice) no longer hands its second request on
+  as its only one: that went on, and each request asked alongside it in
+  turn, each waited for twice as long, so a server that stayed silent
+  failed the read after up to half a minute instead of two waits (test 14
+  failed so now and then).
+
+test_http_parallel.c test 18: test 9's resume read on to the end of a
+400 MiB file at 60 MB/s per connection, reader unlimited: 6 to 7
+connections before, 4 of 8 runs at 6 (earlier runs up to 8); 6 in every
+run after, three times over. Test 9 still opens 6 in 12 of 12 runs.
+---
+diff --git a/stream/http_parallel.c b/stream/http_parallel.c
+index 64ac3c6..7d3a461 100644
+--- a/stream/http_parallel.c
++++ b/stream/http_parallel.c
+@@ -46,6 +46,13 @@
+ // within the read timeout, the same bytes are asked for alongside it on
+ // another connection, and whichever is answered first is used; the late one
+ // is not given up for a new request that would be as late.
++//
++// (0417) An open-ended reply cannot be cut short: once it runs on into a lane
++// another connection asked for, its connection has to be given up for a new
++// one. So the reader's chunk is asked for open-ended only where nothing ahead
++// of it is another connection's; between lanes it is a lane itself. And a
++// request that is being made (its connection opening) holds its lane as one
++// that is answered does, so that no other connection asks for a part of it.
+ 
+ #include <errno.h>
+ #include <pthread.h>
+@@ -372,6 +379,14 @@ static int64_t where(struct worker *o)
+     return o->chunk >= 0 && !o->answered ? o->from : o->pos;
+ }
+ 
++// Whether connection `o` holds a part of the resource: it has a reply, or it
++// is making a request (its connection may be opening, with no avio yet: what
++// it asked for is still its own). Lock held.
++static bool holds(struct worker *o)
++{
++    return o->avio || (o->chunk >= 0 && !o->answered);
++}
++
+ // Chunks per connection ahead of the reader: one at first, and one more for
+ // each connection's chunk the reader has read on through, up to a lane of
+ // LANE_CHUNKS. A reader that has just come somewhere (a seek, the index at
+@@ -388,7 +403,7 @@ static int64_t depth(struct mp_http_parallel *p)
+ // where it stands (it flows on into it, so it is no other's to ask for).
+ static int64_t reserved_end(struct mp_http_parallel *p, struct worker *o)
+ {
+-    if (!o->avio || where(o) < 0)
++    if (!holds(o) || where(o) < 0)
+         return -1;
+     if (!o->open_ended)
+         return o->reply_end;
+@@ -396,6 +411,50 @@ static int64_t reserved_end(struct mp_http_parallel *p, struct worker *o)
+     return end < o->reply_end ? end : o->reply_end;
+ }
+ 
++// Whether chunk `index` is had (some of it fetched), fetched, or in what
++// another connection than `w` asks for or runs on into. Lock held.
++static bool taken(struct mp_http_parallel *p, struct worker *w, int64_t index)
++{
++    struct chunk *o = find_chunk(p, index);
++    if (o && (o->fetcher >= 0 || o->filled > o->begin))
++        return true;
++    int64_t at = index * p->chunk_size;
++    for (int n = 0; n < p->num_workers && n < in_use(p); n++) {
++        struct worker *x = &p->workers[n];
++        if (x != w && where(x) >= 0 && at >= where(x) && at < reserved_end(p, x))
++            return true;
++    }
++    return false;
++}
++
++// Whether `w`'s reply runs on into the rest of chunk `index`, which starts at
++// `start`: it stands there, or (0417) everything from where it stands to
++// there is had already, and it reads that again on its way. A fetch that was
++// stopped part way leaves a chunk so, and, once the caller goes back to one
++// connection, the lanes the others let go leave whole chunks so; the reply
++// that runs into them reads through rather than being given up for a new
++// request, which for an open-ended reply, or a lane with more than SHORT_SEEK
++// left, costs a new connection. With more than one connection in use, only
++// within the chunk: the chunks after another's are its lane's. Lock held.
++static bool reaches(struct mp_http_parallel *p, struct worker *w, int64_t index, int64_t start)
++{
++    if (!w->avio || w->pos > start || w->reply_end <= start)
++        return false;
++    if (w->pos == start)
++        return true;
++    if (w->pos < index * p->chunk_size && in_use(p) > 1)
++        return false;
++    for (int64_t i = w->pos / p->chunk_size; i <= index; i++) {
++        struct chunk *h = find_chunk(p, i);
++        int64_t base = i * p->chunk_size;
++        int64_t from = w->pos > base ? w->pos - base : 0;
++        int64_t to = i < index ? h ? h->length : 0 : start - base;
++        if (!h || (h->fetcher >= 0 && h->fetcher != w->id) || h->begin > from || h->filled < to)
++            return false;
++    }
++    return true;
++}
++
+ // The chunks the reader wants now: its own, and once it reads on
+ // sequentially, a lane of chunks more per connection ahead of it.
+ static void window(struct mp_http_parallel *p, int64_t *first, int64_t *last)
+@@ -508,7 +567,7 @@ static struct chunk *pick(struct worker *w)
+         // is late, and this reply takes the chunk over (the other connection
+         // asks for something else once it has let go). Late requests never
+         // hold up the reader while a reply that flows reaches their bytes.
+-        bool flows = w->avio && w->pos == start && w->reply_end > start;
++        bool flows = reaches(p, w, i, start);
+         if (c && c->fetcher >= 0 && c->fetcher != w->id && flows && c->filled == c->begin) {
+             struct worker *o = &p->workers[c->fetcher];
+             if (!o->answered) {
+@@ -537,7 +596,7 @@ static struct chunk *pick(struct worker *w)
+         struct worker *owner = NULL;
+         for (int n = 0; n < p->num_workers; n++) {
+             struct worker *o = &p->workers[n];
+-            if (o == w || n >= in_use(p) || !o->avio)
++            if (o == w || n >= in_use(p) || !holds(o))
+                 continue;
+             bool lane = where(o) >= 0 && start >= where(o) && start < reserved_end(p, o);
+             if (lane || (o->chunk >= 0 && !reading_on && o->open_ended &&
+@@ -548,7 +607,7 @@ static struct chunk *pick(struct worker *w)
+                     owner = o;
+             }
+         }
+-        if (others && w->pos == start) {
++        if (others && flows) {
+             // This reply runs on into another's lane: the same as above
+             // when that one has not been answered; when it has, this one
+             // leaves it to that one.
+@@ -564,9 +623,9 @@ static struct chunk *pick(struct worker *w)
+             if (owner)
+                 continue;
+         }
+-        if (others && w->pos != start)
++        if (others && !flows)
+             continue;
+-        if (w->pos == start) {
++        if (flows) {
+             best = i;
+             break;
+         }
+@@ -595,21 +654,23 @@ static void close_connection(struct worker *w)
+     w->avio = NULL;
+     w->pos = -1;
+     w->adopted = false;
+-    w->open_ended = false;
++    // (open_ended stays: while a request is being made again on a new
++    // connection, it says how far that request's lane goes.)
+     pthread_mutex_unlock(&w->p->lock);
+     if (avio)
+         avio_closep(&avio);
+ }
+ 
+ // A connection whose next bytes are `start`, asking for no more than `end`
+-// (0: to the end of the resource).
+-static int connect_at(struct worker *w, int64_t start, int64_t end)
++// (0: to the end of the resource); `keep`: an open-ended reply read on as it
++// is.
++static int connect_at(struct worker *w, int64_t start, int64_t end, bool keep)
+ {
+     struct mp_http_parallel *p = w->p;
+     if (w->avio) {
+         // Grow or bound the request this reply continues with, then move.
+         // An open-ended reply stays open-ended while it is read on.
+-        if (!(w->open_ended && end == 0 && w->pos == start))
++        if (!keep)
+             av_opt_set_int(w->avio, "end_offset", end, AV_OPT_SEARCH_CHILDREN);
+         if (w->pos == start)
+             return 0;
+@@ -664,32 +725,34 @@ static void fetch(struct worker *w, struct chunk *c)
+         // The reader's own chunk, or one the reader's open-ended reply runs
+         // on into, stays open-ended: the file flows through that connection
+         // as through one alone. The others ask for a lane of chunks.
+-        bool continued = w->avio && w->pos == start && w->reply_end > start;
+-        bool open_ended = c->index == p->pos / p->chunk_size || (continued && w->open_ended) ||
+-                          in_use(p) == 1;
++        // (0417) Also a reply that stands inside the bytes the chunk has
++        // (reaches()): it reads them again, `skip`, and goes on.
++        bool continued = reaches(p, w, c->index, start);
++        int64_t skip = continued ? start - w->pos : 0;
++        bool open_ended = (continued && w->open_ended) || in_use(p) == 1;
+         // A lane: up to depth() chunks from here, short of one that is
+         // had, fetched, or another connection's.
+         int64_t ask_end = end;
+         if (!open_ended) {
+             int64_t total = num_chunks_total(p);
+             int64_t j = c->index + 1;
+-            for (; j < c->index + depth(p) && j < total; j++) {
+-                struct chunk *o = find_chunk(p, j);
+-                if (o && (o->fetcher >= 0 || o->filled > o->begin))
+-                    break;
+-                bool taken = false;
+-                for (int n = 0; n < p->num_workers; n++) {
+-                    struct worker *x = &p->workers[n];
+-                    if (x != w && n < in_use(p) && where(x) >= 0 && j * p->chunk_size >= where(x) &&
+-                        j * p->chunk_size < reserved_end(p, x))
+-                        taken = true;
+-                }
+-                if (taken)
+-                    break;
+-            }
++            while (j < c->index + depth(p) && j < total && !taken(p, w, j))
++                j++;
+             ask_end = j * p->chunk_size;
+             if (ask_end > p->params.size)
+                 ask_end = p->params.size;
++            // (0417) The reader's own chunk is asked for open-ended (or a
++            // lane read on into it goes on open-ended) only while nothing
++            // ahead of it, as far as the reader wants, is had or another
++            // connection's: an open-ended reply that runs on into that can
++            // only be given up there, and its connection with it (it is never
++            // read out). Between lanes, the reader's chunk is a lane too.
++            if (c->index == p->pos / p->chunk_size) {
++                int64_t k = c->index + 1, last = c->index + (int64_t)in_use(p) * depth(p);
++                while (k <= last && k < total && !taken(p, w, k))
++                    k++;
++                open_ended = k > last || k >= total;
++            }
+         }
+         // A reply read on goes as far as the furthest it was asked for (a
+         // bounded one is continued with another request); a new one, as far
+@@ -704,21 +767,44 @@ static void fetch(struct worker *w, struct chunk *c)
+             w->from = start;
+         }
+         w->reply_end = reply_end;
++        // What it asks for is its own already (holds(), reserved_end()).
++        bool keep = continued && w->open_ended;
++        w->open_ended = open_ended;
+         w->stalled = 0;
+         w->waiting_since = asked;
+         pthread_mutex_unlock(&p->lock);
+         if (!continued)
+             logf_(p, AV_LOG_DEBUG, "connection %d asks for %lld-%s%lld\n", w->id + 1, (long long)start,
+                   open_ended ? "(open) " : "", (long long)reply_end);
+-        int err = connect_at(w, start, open_ended ? 0 : reply_end);
++        int err = connect_at(w, start - skip, open_ended ? 0 : reply_end, keep);
+         pthread_mutex_lock(&p->lock);
+-        w->open_ended = err >= 0 && open_ended;
++        // (Also when it failed: until the request is asked for again or given
++        // up, its lane is still this connection's, and only that far.)
++        w->open_ended = open_ended;
+         // Its bytes are the chunk's (once claimed, they stay so).
+         bool mine = c->fetcher == w->id && w->answered;
+         pthread_mutex_unlock(&p->lock);
+         int64_t got = 0;
+-        bool lost = false;
+-        while (err >= 0 && got < end - start) {
++        bool lost = false, stop = false;
++        while (err >= 0 && skip > 0 && !stop) {
++            int r = avio_read_partial(w->avio, w->first, FFMIN(skip, (int64_t)sizeof(w->first)));
++            if (r <= 0) {
++                err = r ? r : AVERROR_EOF;
++                break;
++            }
++            pthread_mutex_lock(&p->lock);
++            skip -= r;
++            w->pos += r;
++            p->stats.bytes += r;
++            p->stats.wasted += r;
++            w->received = now_ms();
++            w->waiting_since = w->received;
++            w->failures = 0;
++            p->busy_since = 0;
++            stop = w->abort || p->closing;
++            pthread_mutex_unlock(&p->lock);
++        }
++        while (err >= 0 && got < end - start && !stop) {
+             int want = end - start - got > 262144 ? 262144 : (int)(end - start - got);
+             uint8_t *dst = c->data + (start - base) + got;
+             // A new reply's first bytes are the chunk's only once it is
+@@ -751,7 +837,7 @@ static void fetch(struct worker *w, struct chunk *c)
+             c->stalls = 0;
+             w->failures = 0;
+             p->busy_since = 0;
+-            bool stop = w->abort || p->closing;
++            stop = w->abort || p->closing;
+             pthread_cond_broadcast(&p->wakeup);
+             pthread_mutex_unlock(&p->lock);
+             if (stop)
+@@ -876,8 +962,13 @@ static void fetch(struct worker *w, struct chunk *c)
+         c->hedge_wanted = false;
+         // A second request for the rest of the chunk goes on as its only one
+         // (this one was given up for it, failed, or the reader left: a seek
+-        // stops both).
+-        if (c->hedger >= 0 && c->filled < c->length) {
++        // stops both). Not once the chunk failed (silent twice): the reader
++        // is told now, and the second request, as silent, is given up with
++        // it. It went on as the chunk's, and so did each request asked
++        // alongside it in turn, each waited for twice as long as the one
++        // before: a server that stayed silent failed the read after up to
++        // half a minute instead of two waits.
++        if (c->hedger >= 0 && c->filled < c->length && !c->failed) {
+             c->fetcher = c->hedger;
+             c->hedger = -1;
+         } else if (c->hedger >= 0) {

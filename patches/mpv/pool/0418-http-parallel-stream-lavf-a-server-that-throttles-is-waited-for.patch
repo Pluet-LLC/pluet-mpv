@@ -1,0 +1,417 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:00:00 +0000
+Subject: [PATCH] http_parallel, stream_lavf: a server that throttles is waited
+ for as it says, on no new connection
+
+A 429 Too Many Requests (or a 5xx) was a failed connection: the connection
+was closed, the chunk went to the next connection that had one, which
+asked at once on a new connection, and so on round them all, each with its
+own 250 ms backoff, which any bytes reset. Against a CDN's rate limit that
+was a new TLS connection about every quarter second (222 in one run of the
+Windows app's long TLS stream check), and the server's Retry-After (which
+FFmpeg read for its own reconnects only) was never heeded.
+
+Now, with FFmpeg 0417 handing back the reply's Retry-After:
+- a 429, or a 5xx with a Retry-After, stops every connection's new
+  requests until the time it said (at least 1 s; at most 60 s, then it is
+  asked once), or without one 2 s, doubling each time it does so again, up
+  to 30 s. The request it refused waits on its own connection and is then
+  asked again there, for the same bytes; it does not count as a failed
+  attempt (the read fails after BUSY_MS of nothing else, as before).
+- the replies the server is sending read on meanwhile: a chunk a reply
+  already brings is still fetched, and that reply is not asked to go any
+  further (a new request).
+- no more connections are used meanwhile, nor until it was calm for 30 s,
+  and one fewer each time it throttles again before then; the limit is not
+  raised again meanwhile, and no request is asked again alongside a late
+  one.
+- a keep-alive seek answered so returns the error (no new connection is
+  opened for it), and a 5xx with no Retry-After that no connection was
+  being sent anything through meanwhile (an outage, not a limit) holds
+  every connection's new requests for the refused one's backoff, instead
+  of the chunk going to the next connection at once.
+- stream_lavf.c, one connection: the reopen after a failed read waits as
+  long (interruptibly) instead of asking at once.
+- stats.throttled counts such answers.
+
+test_http_parallel.c test 19, a server that answers every new request 429
+with a Retry-After of 3 s (then 503 with a Retry-After as a date): before,
+12 such answers, 8 connections opened and requests asked before it said,
+32 MiB in 12.4 s; after, 3 answers (the requests already made), nothing
+asked before it said, no connection opened meanwhile, 32 MiB in 5.5 s
+(6.5 s with the date, which says a second more); the read never fails.
+---
+diff --git a/stream/http_parallel.c b/stream/http_parallel.c
+index 7d3a461..8672063 100644
+--- a/stream/http_parallel.c
++++ b/stream/http_parallel.c
+@@ -53,6 +53,15 @@
+ // of it is another connection's; between lanes it is a lane itself. And a
+ // request that is being made (its connection opening) holds its lane as one
+ // that is answered does, so that no other connection asks for a part of it.
++//
++// (0418) A server that says it is busy, with 429 Too Many Requests or with a
++// Retry-After, is asked nothing new by any connection until it said to ask
++// again (or, without a Retry-After, a while that doubles each time); the
++// replies it is sending read on meanwhile, and the request it refused waits
++// on its own connection's turn. No more connections are used while it does,
++// and for a while after; one fewer each time it does again before then. A
++// 5xx that says nothing of when holds every connection's new requests for
++// the refused one's backoff, so that its chunk does not go round them all.
+ 
+ #include <errno.h>
+ #include <pthread.h>
+@@ -88,6 +97,16 @@
+ #define RAISE_LIMIT_MAX_MS 480000
+ // How long a server may answer with errors only.
+ #define BUSY_MS 300000
++// (0418) A server that throttles: what its Retry-After may make the wait
++// (both forms; shorter is waited for THROTTLE_MIN_MS, longer RETRY_AFTER_MAX_MS
++// and then asked once), the wait without one (doubling each time it does
++// again, up to THROTTLE_MAX_MS), and how long after its last such answer no
++// more connections are used.
++#define THROTTLE_MIN_MS 1000
++#define RETRY_AFTER_MAX_MS 60000
++#define THROTTLE_MS 2000
++#define THROTTLE_MAX_MS 30000
++#define THROTTLE_CALM_MS 30000
+ 
+ struct chunk {
+     int64_t index;      // -1: free
+@@ -171,6 +190,15 @@ struct mp_http_parallel {
+     int wanted;
+     // Since when the server has answered with errors only, or 0.
+     int64_t busy_since;
++    // (0418) No connection makes a new request before this (ms), or 0; until
++    // when the server throttles (its last throttling answer's wait), and
++    // how many times in a row it did; the connections used at most meanwhile
++    // and until calm_at (0: no such cap).
++    int64_t quiet_until;
++    int64_t throttled_until;
++    int throttles;
++    int throttle_cap;
++    int64_t calm_at;
+     bool threads_started[MAX_CONNECTIONS];
+ 
+     int64_t pos;
+@@ -292,6 +320,57 @@ static bool server_busy(int err)
+     return err == AVERROR_HTTP_SERVER_ERROR || err == AVERROR_HTTP_TOO_MANY_REQUESTS;
+ }
+ 
++// (0418) Whether no new request may be made now. Lock held.
++static bool quiet(struct mp_http_parallel *p)
++{
++    return p->quiet_until && now_ms() < p->quiet_until;
++}
++
++// The Retry-After of the reply `avio` failed on (FFmpeg 0417), in ms, or -1.
++static int64_t retry_after_of(AVIOContext *avio)
++{
++    int64_t secs = -1;
++    if (!avio || av_opt_get_int(avio, "retry_after", AV_OPT_SEARCH_CHILDREN, &secs) < 0 || secs < 0)
++        return -1;
++    return secs > RETRY_AFTER_MAX_MS / 1000 ? RETRY_AFTER_MAX_MS : secs * 1000;
++}
++
++static int in_use(struct mp_http_parallel *p);
++
++// The server throttled `w`'s request (429, or a 5xx with a Retry-After of
++// `retry_after` ms, -1 without one). Lock held.
++static void throttle(struct mp_http_parallel *p, struct worker *w, int64_t retry_after, int err)
++{
++    int64_t now = now_ms();
++    // A second answer of the same round (another connection's request, made
++    // before the first was refused) changes nothing but the wait.
++    bool fresh = !quiet(p);
++    if (fresh)
++        p->throttles++;
++    int64_t wait = retry_after >= 0 ? FFMAX(retry_after, THROTTLE_MIN_MS) :
++                   FFMIN((int64_t)THROTTLE_MS << FFMIN(p->throttles - 1, 4), THROTTLE_MAX_MS);
++    // Not used up as a backoff of its own: its turn comes with the others'.
++    w->failures = 0;
++    w->not_before = 0;
++    p->stats.throttled++;
++    if (now + wait > p->quiet_until)
++        p->quiet_until = now + wait;
++    if (fresh) {
++        int was = in_use(p);
++        // Not one more connection meanwhile; one fewer each time it throttles
++        // again before it was calm for THROTTLE_CALM_MS.
++        if (!p->throttle_cap)
++            p->throttle_cap = was;
++        else if (p->throttle_cap > 1)
++            p->throttle_cap--;
++        logf_(p, AV_LOG_WARNING, "server is busy (%s); asking again in %.1f s%s, with %d connection(s)\n",
++              av_err2str(err), wait / 1000.0, retry_after >= 0 ? " as it said" : "",
++              in_use(p));
++    }
++    p->calm_at = p->quiet_until + THROTTLE_CALM_MS;
++    pthread_cond_broadcast(&p->wakeup);
++}
++
+ static int64_t num_chunks_total(struct mp_http_parallel *p)
+ {
+     return (p->params.size + p->chunk_size - 1) / p->chunk_size;
+@@ -310,7 +389,9 @@ static struct chunk *find_chunk(struct mp_http_parallel *p, int64_t index)
+ // server allows.
+ static int in_use(struct mp_http_parallel *p)
+ {
+-    return p->wanted < p->active_limit ? p->wanted : p->active_limit;
++    int n = p->wanted < p->active_limit ? p->wanted : p->active_limit;
++    // (0418) Never more while the server throttles.
++    return p->throttle_cap && n > p->throttle_cap ? p->throttle_cap : n;
+ }
+ 
+ // Gives up the requests that were sent nothing for read_timeout_ms. Run by
+@@ -523,7 +604,14 @@ static struct chunk *slot_for(struct mp_http_parallel *p, int64_t index)
+ static struct chunk *pick(struct worker *w)
+ {
+     struct mp_http_parallel *p = w->p;
+-    if (p->active_limit < p->num_workers && now_ms() >= p->raise_at) {
++    // (0418) Calm again for long enough: as many connections as before.
++    if (p->throttle_cap && now_ms() >= p->calm_at) {
++        logf_(p, AV_LOG_VERBOSE, "server is no longer busy\n");
++        p->throttle_cap = 0;
++        p->throttles = 0;
++    }
++    // (Not raised while a server throttles: it said why it refused.)
++    if (p->active_limit < p->num_workers && now_ms() >= p->raise_at && !p->throttle_cap) {
+         p->active_limit++;
+         p->raise_at = now_ms() + p->raise_after;
+         logf_(p, AV_LOG_VERBOSE, "trying %d connections again\n", p->active_limit);
+@@ -541,7 +629,7 @@ static struct chunk *pick(struct worker *w)
+     window(p, &first, &last);
+     for (int n = 0; n < p->num_chunks; n++) {
+         struct chunk *c = &p->chunks[n];
+-        if (c->hedge_wanted && c->hedger < 0 && c->fetcher >= 0 && c->fetcher != w->id &&
++        if (c->hedge_wanted && c->hedger < 0 && c->fetcher >= 0 && c->fetcher != w->id && !quiet(p) &&
+             !p->workers[c->fetcher].answered && c->index >= first && c->index <= last)
+         {
+             c->hedger = w->id;
+@@ -625,6 +713,10 @@ static struct chunk *pick(struct worker *w)
+         }
+         if (others && !flows)
+             continue;
++        // (0418) While the server throttles, only what a reply already
++        // brings: no new request.
++        if (quiet(p) && !flows)
++            continue;
+         if (flows) {
+             best = i;
+             break;
+@@ -663,9 +755,11 @@ static void close_connection(struct worker *w)
+ 
+ // A connection whose next bytes are `start`, asking for no more than `end`
+ // (0: to the end of the resource); `keep`: an open-ended reply read on as it
+-// is.
+-static int connect_at(struct worker *w, int64_t start, int64_t end, bool keep)
++// is. On a failure, `*retry_after` is the reply's Retry-After in ms, or -1.
++static int connect_at(struct worker *w, int64_t start, int64_t end, bool keep,
++                      int64_t *retry_after)
+ {
++    *retry_after = -1;
+     struct mp_http_parallel *p = w->p;
+     if (w->avio) {
+         // Grow or bound the request this reply continues with, then move.
+@@ -677,13 +771,20 @@ static int connect_at(struct worker *w, int64_t start, int64_t end, bool keep)
+         pthread_mutex_lock(&p->lock);
+         p->stats.requests++;
+         pthread_mutex_unlock(&p->lock);
+-        if (avio_seek(w->avio, start, SEEK_SET) == start) {
++        int64_t r = avio_seek(w->avio, start, SEEK_SET);
++        if (r == start) {
+             pthread_mutex_lock(&p->lock);
+             w->pos = start;
+             pthread_mutex_unlock(&p->lock);
+             return 0;
+         }
++        // (0418) The server answered the request, that it is busy: that is
++        // its answer, and a new connection would only ask it again at once.
++        *retry_after = retry_after_of(w->avio);
+         close_connection(w);
++        if (r < 0 && server_busy((int)r))
++            return (int)r;
++        *retry_after = -1;
+     }
+     AVDictionary *options = NULL;
+     av_dict_copy(&options, p->options, 0);
+@@ -702,6 +803,15 @@ static int connect_at(struct worker *w, int64_t start, int64_t end, bool keep)
+     // Opened outside the lock, and shown to the others under it.
+     AVIOContext *avio = NULL;
+     int err = avio_open2(&avio, p->url, AVIO_FLAG_READ, &cb, &options);
++    if (err < 0) {
++        // (0418) A reply that failed hands its Retry-After back (FFmpeg 0417).
++        AVDictionaryEntry *e = av_dict_get(options, "retry_after", NULL, 0);
++        if (e && server_busy(err)) {
++            long long secs = strtoll(e->value, NULL, 10);
++            if (secs >= 0)
++                *retry_after = secs > RETRY_AFTER_MAX_MS / 1000 ? RETRY_AFTER_MAX_MS : secs * 1000;
++        }
++    }
+     av_dict_free(&options);
+     if (err < 0)
+         return err;
+@@ -769,6 +879,13 @@ static void fetch(struct worker *w, struct chunk *c)
+         w->reply_end = reply_end;
+         // What it asks for is its own already (holds(), reserved_end()).
+         bool keep = continued && w->open_ended;
++        // (0418) While the server throttles, a reply read on is not asked to
++        // go any further: that would be a new request.
++        if (continued && quiet(p)) {
++            open_ended = w->open_ended;
++            reply_end = w->reply_end;
++            keep = true;
++        }
+         w->open_ended = open_ended;
+         w->stalled = 0;
+         w->waiting_since = asked;
+@@ -776,7 +893,8 @@ static void fetch(struct worker *w, struct chunk *c)
+         if (!continued)
+             logf_(p, AV_LOG_DEBUG, "connection %d asks for %lld-%s%lld\n", w->id + 1, (long long)start,
+                   open_ended ? "(open) " : "", (long long)reply_end);
+-        int err = connect_at(w, start - skip, open_ended ? 0 : reply_end, keep);
++        int64_t retry_after = -1;
++        int err = connect_at(w, start - skip, open_ended ? 0 : reply_end, keep, &retry_after);
+         pthread_mutex_lock(&p->lock);
+         // (Also when it failed: until the request is asked for again or given
+         // up, its lane is still this connection's, and only that far.)
+@@ -815,6 +933,9 @@ static void fetch(struct worker *w, struct chunk *c)
+             int r = avio_read_partial(w->avio, first ? w->first : dst, want);
+             if (r <= 0) {
+                 err = r ? r : AVERROR_EOF;
++                // (A reply read on that the server would not go on with.)
++                if (server_busy(err))
++                    retry_after = retry_after_of(w->avio);
+                 break;
+             }
+             pthread_mutex_lock(&p->lock);
+@@ -826,6 +947,8 @@ static void fetch(struct worker *w, struct chunk *c)
+                 }
+                 memcpy(dst, w->first, r);
+                 mine = true;
++                // A new request answered: the server no longer throttles.
++                p->throttles = 0;
+             }
+             got += r;
+             w->pos += r;
+@@ -923,6 +1046,22 @@ static void fetch(struct worker *w, struct chunk *c)
+         }
+         if (server_busy(err) && !p->busy_since)
+             p->busy_since = asked;
++        // (0418) A server that throttles: every connection waits until it
++        // said to ask again, and this one then asks for the same bytes.
++        if (err == AVERROR_HTTP_TOO_MANY_REQUESTS || (server_busy(err) && retry_after >= 0)) {
++            throttle(p, w, retry_after, err);
++            if (now_ms() - p->busy_since >= BUSY_MS) {
++                logf_(p, AV_LOG_ERROR, "chunk at %lld failed: %s for %d s\n", (long long)start,
++                      av_err2str(err), BUSY_MS / 1000);
++                c->failed = true;
++                break;
++            }
++            while (quiet(p) && !p->closing && !w->abort && in_window(p, c->index))
++                timed_wait(p, 20);
++            if (!in_window(p, c->index))
++                break;
++            continue;
++        }
+         int working = 0;
+         bool sending = false;
+         for (int n = 0; n < p->num_workers; n++) {
+@@ -933,7 +1072,12 @@ static void fetch(struct worker *w, struct chunk *c)
+         if (got == 0 && working > 0) {
+             // Refused. This chunk goes to a connection that works. If one was
+             // sent bytes meanwhile, the server has a limit: use as many as
+-            // work now.
++            // work now. (0418) If none was, the server is failing: no
++            // connection asks again before this one's backoff is over, or the
++            // chunk went from each to the next at once, every time on a new
++            // connection.
++            if (!sending && server_busy(err))
++                p->quiet_until = FFMAX(p->quiet_until, w->not_before);
+             if (sending && working < p->active_limit) {
+                 p->active_limit = working;
+                 // From a second refusal on it is asked for less often.
+diff --git a/stream/http_parallel.h b/stream/http_parallel.h
+index fb57771..7471d01 100644
+--- a/stream/http_parallel.h
++++ b/stream/http_parallel.h
+@@ -80,6 +80,7 @@ struct mp_http_parallel_stats {
+     int64_t retries;
+     int64_t taken_over;     // late requests whose chunk a flowing reply took
+     int64_t hedged;         // late requests a second one asked alongside beat
++    int64_t throttled;      // requests the server answered it was busy (0418)
+ };
+ 
+ struct mp_http_parallel *mp_http_parallel_create(const struct mp_http_parallel_params *params);
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+index fda642f..b4b969f 100644
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -87,6 +87,9 @@ struct priv {
+     // opened, to open it again at the place a read failed.
+     char *reopen_url;
+     AVDictionary *reopen_dict;
++    // (0418) Not opened again before this (mp_time_ns()), or 0: the server
++    // said it was busy, and when to ask again (Retry-After).
++    int64_t reopen_at;
+     // --stream-http-connections-adaptive: one connection until it falls
+     // behind the video (adapt_connections()).
+     bool adaptive;
+@@ -186,6 +189,18 @@ static void adapt_connections(stream_t *s, struct priv *p)
+     }
+ }
+ 
++// (0418) A reply that said the server is busy (429, or a 5xx with a
++// Retry-After, which FFmpeg's http.c hands back): when to ask again, as
++// mp_time_ns(), or 0. Bounded as http_parallel.c bounds it.
++static int64_t reopen_time(int err, int64_t retry_after)
++{
++    if (err != AVERROR_HTTP_TOO_MANY_REQUESTS &&
++        !(err == AVERROR_HTTP_SERVER_ERROR && retry_after >= 0))
++        return 0;
++    double secs = retry_after < 0 ? 2 : MPCLAMP(retry_after, 1, 60);
++    return mp_time_ns() + MP_TIME_S_TO_NS(secs);
++}
++
+ static int fill_buffer(stream_t *s, void *buffer, int max_len)
+ {
+     struct priv *p = s->priv;
+@@ -210,6 +225,17 @@ static int fill_buffer(stream_t *s, void *buffer, int max_len)
+         // connection when it gives up, or is left in the middle of a reply
+         // a timeout cut off), so the file is opened again there: http.c's
+         // "offset", which is where the new avio's reading starts.
++        // The server said when: not before then (stream.c asks again at
++        // once otherwise, and each time it was a new connection).
++        if (p->reopen_at) {
++            double wait = MP_TIME_NS_TO_S(p->reopen_at - mp_time_ns());
++            p->reopen_at = 0;
++            if (wait > 0 && mp_cancel_wait(s->cancel, wait)) {
++                p->read_deadline = 0;
++                p->read_failed = false;
++                return -1;
++            }
++        }
+         int64_t at = avio_tell(p->avio);
+         AVDictionary *dict = NULL;
+         av_dict_copy(&dict, p->reopen_dict, 0);
+@@ -217,6 +243,8 @@ static int fill_buffer(stream_t *s, void *buffer, int max_len)
+         AVIOInterruptCB cb = {.callback = interrupt_cb, .opaque = p};
+         AVIOContext *fresh = NULL;
+         int err = avio_open2(&fresh, p->reopen_url, AVIO_FLAG_READ, &cb, &dict);
++        AVDictionaryEntry *ra = av_dict_get(dict, "retry_after", NULL, 0);
++        p->reopen_at = reopen_time(err, ra ? strtoll(ra->value, NULL, 10) : -1);
+         av_dict_free(&dict);
+         if (err < 0 || !fresh) {
+             p->read_deadline = 0;
+@@ -231,6 +259,11 @@ static int fill_buffer(stream_t *s, void *buffer, int max_len)
+     int r = avio_read_partial(p->avio, buffer, max_len);
+     p->read_deadline = 0;
+     p->read_failed = r <= 0 && !mp_cancel_test(s->cancel);
++    if (r < 0 && p->reopen_url) {
++        int64_t retry_after = -1;
++        av_opt_get_int(p->avio, "retry_after", AV_OPT_SEARCH_CHILDREN, &retry_after);
++        p->reopen_at = reopen_time(r, retry_after);
++    }
+     return (r <= 0) ? -1 : r;
+ }
+ 

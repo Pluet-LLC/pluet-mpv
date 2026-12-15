@@ -1,0 +1,90 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:00:00 +0000
+Subject: [PATCH] avformat/http: hand back a busy reply's Retry-After; no second
+ request for a seek the server said no to
+
+http.c parses Retry-After (seconds or a date) for its own reconnects only;
+a caller that makes the next request itself (mpv's http_parallel.c, and
+stream_lavf.c's reopen) never learned when the server said to ask again,
+and asked at once. The "retry_after" option (exported, -1 without one)
+now gives the last reply's, in seconds; a failed open, whose context is
+gone, hands it back in its options.
+
+A keep-alive seek answered 429 or 503 made the same request again on a new
+connection (the fallback for a connection that cannot be reused), so every
+refusal was two: it now returns the error. Other failures fall back as
+before.
+
+Seen: a CDN answering 429 to a four-connection read; with mpv 0418 the
+connections wait as it says instead of opening a new connection every
+quarter second (222 in one test run).
+---
+diff --git a/libavformat/http.c b/libavformat/http.c
+index ee0db77..7ab5ce1 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -147,6 +147,11 @@ typedef struct HTTPContext {
+     uint64_t filesize_from_content_range;
+     int respect_retry_after;
+     unsigned int retry_after;
++    /* The last reply's Retry-After in seconds (a date made the seconds until
++     * it, at least 0), or -1 without one: the "retry_after" option, which a
++     * caller reads after an error, and which a failed open hands back in its
++     * options. */
++    int64_t reply_retry_after;
+     int reconnect_max_retries;
+     int reconnect_delay_total_max;
+     int reconnect_poll;
+@@ -211,6 +216,7 @@ static const AVOption http_options[] = {
+     { "reconnect_delay_total_max", "max total reconnect delay in seconds after which to give up", OFFSET(reconnect_delay_total_max), AV_OPT_TYPE_INT, { .i64 = 256 }, 0, UINT_MAX/1000/1000, D },
+     { "reconnect_poll", "retry every so many seconds at least, for as long as the growing delays up to reconnect_delay_max would (0: never)", OFFSET(reconnect_poll), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 3600, D },
+     { "respect_retry_after", "respect the Retry-After header when retrying connections", OFFSET(respect_retry_after), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, D },
++    { "retry_after", "the Retry-After of the last reply in seconds, -1 without one (exported)", OFFSET(reply_retry_after), AV_OPT_TYPE_INT64, { .i64 = -1 }, -1, INT64_MAX, D | AV_OPT_FLAG_EXPORT },
+     { "listen", "listen on HTTP", OFFSET(listen), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 2, D | E },
+     { "resource", "The resource requested by a client", OFFSET(resource), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, E },
+     { "reply_code", "The http status code to return to a client", OFFSET(reply_code), AV_OPT_TYPE_INT, { .i64 = 200}, INT_MIN, 599, E},
+@@ -869,6 +875,10 @@ static int http_open(URLContext *h, const char *uri, int flags,
+         return http_listen(h, uri, flags, options);
+     }
+     ret = http_open_cnx(h, options, 0);
++    /* The open failed on a reply that says when to ask again (a 429 or a
++     * 503, usually): the caller learns when, though the context goes. */
++    if (ret < 0 && options && s->reply_retry_after >= 0)
++        av_dict_set_int(options, "retry_after", s->reply_retry_after, 0);
+ bail_out:
+     if (ret < 0) {
+         av_dict_free(&s->chained_options);
+@@ -1418,8 +1428,10 @@ static int process_line(URLContext *h, char *line, int line_count, int *parsed_h
+                 int64_t now    = av_gettime() / 1000000;
+                 int64_t diff   = ((int64_t) retry) - now;
+                 s->retry_after = (unsigned int) FFMAX(0, diff);
++                s->reply_retry_after = FFMAX(0, diff);
+             } else {
+                 s->retry_after = strtoul(p, NULL, 10);
++                s->reply_retry_after = s->retry_after;
+             }
+         }
+     }
+@@ -1534,6 +1546,7 @@ static int http_read_header(URLContext *h)
+ 
+     av_freep(&s->new_location);
+     s->expires = 0;
++    s->reply_retry_after = -1;
+     s->chunksize = UINT64_MAX;
+     s->filesize_from_content_range = UINT64_MAX;
+     s->content_range_unknown_size = 0;
+@@ -2396,6 +2409,14 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+         ret = http_open_cnx(h, &options, 1);
+         if (ret >= 0 || http_end_of_resource(s, ret)) {
+             goto done;
++        } else if (s->http_code == 429 || s->http_code == 503) {
++            /* The server answered that it is busy, which it says on any
++             * connection: the request is not made again on a new one. */
++            ffurl_closep(&s->hd);
++            s->off = old_off;
++            s->end_of_resource = old_end_of_resource;
++            av_dict_free(&options);
++            return ret;
+         } else {
+             /* fall back to normal reconnection */
+             ffurl_closep(&s->hd);
