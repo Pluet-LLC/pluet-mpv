@@ -166,36 +166,36 @@
         "libmpv": {
           "frameworks": {
             "Libmpv": {
-              "asset": "Libmpv-c58b4b6286f4.xcframework.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-187d79448fdd",
-              "checksum": "a578893d02e50ad4a225d1ed483f7b17c8e8f715d7bc7771ed08c97c704312f4"
+              "asset": "Libmpv-851668e8342a.xcframework.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6f9b5a00dccc",
+              "checksum": "1640ce27f02cd986e518ea56960febb27dfe95ce3ff1d7991f0d058e1dc3d8b2"
             }
           },
-          "key": "c58b4b6286f4",
+          "key": "851668e8342a",
           "prebuilt": {
             "ios": {
-              "asset": "libmpv-all-c58b4b6286f4-ios.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-187d79448fdd"
+              "asset": "libmpv-all-851668e8342a-ios.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6f9b5a00dccc"
             },
             "isimulator": {
-              "asset": "libmpv-all-c58b4b6286f4-isimulator.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-187d79448fdd"
+              "asset": "libmpv-all-851668e8342a-isimulator.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6f9b5a00dccc"
             },
             "maccatalyst": {
-              "asset": "libmpv-all-c58b4b6286f4-maccatalyst.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-187d79448fdd"
+              "asset": "libmpv-all-851668e8342a-maccatalyst.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6f9b5a00dccc"
             },
             "macos": {
-              "asset": "libmpv-all-c58b4b6286f4-macos.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-187d79448fdd"
+              "asset": "libmpv-all-851668e8342a-macos.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6f9b5a00dccc"
             },
             "tvos": {
-              "asset": "libmpv-all-c58b4b6286f4-tvos.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-187d79448fdd"
+              "asset": "libmpv-all-851668e8342a-tvos.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6f9b5a00dccc"
             },
             "tvsimulator": {
-              "asset": "libmpv-all-c58b4b6286f4-tvsimulator.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-187d79448fdd"
+              "asset": "libmpv-all-851668e8342a-tvsimulator.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6f9b5a00dccc"
             }
           }
         }
