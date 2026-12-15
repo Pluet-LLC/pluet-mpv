@@ -22,11 +22,17 @@ if [[ -z "$source_dir" ]]; then
     (cd "$root" && python3 scripts/patches.py fetch-pinned mpv linux "$source_dir")
 fi
 : > "$workdir/stream_failed.inc"
-for f in stream_gave_up:bool stream_seek_stands:void stream_read_unbuffered:int stream_seek_unbuffered:bool \
+# 0415 (series.apple, where 0318's reader is): a read that failed is asked
+# again while playback has packets ahead.
+again=""
+if grep -q '^static int stream_read_again' "$source_dir/stream/stream.c"; then
+    again="stream_read_again:int"
+fi
+for f in stream_gave_up:bool stream_seek_stands:void $again stream_read_unbuffered:int stream_seek_unbuffered:bool \
     stream_seek:bool; do
     python3 "$root/scripts/extract.py" symbol "$source_dir/stream/stream.c" "$workdir/stream_failed.inc" \
         --append --fn "${f%%:*}" --return "${f##*:}"
 done
 cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
-    -I"$workdir" "$root/scripts/test_stream_failed.c" -o "$workdir/test"
+    ${again:+-DREAD_AGAIN} -I"$workdir" "$root/scripts/test_stream_failed.c" -o "$workdir/test"
 "$workdir/test"

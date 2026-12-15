@@ -296,3 +296,7 @@
 # watchdog's time bounds the wait (test_ao_avfoundation_sound_wait.sh,
 # test_ao_avfoundation_resume_heard.sh, test_avf_host_clock.sh).
 0413-avfoundation-a-passthrough-resume-waits-for-the-sound.patch
+# A network read that failed is asked again while playback has packets ahead
+# (--stream-network-retry), instead of 0383 ending the file once the
+# read-ahead has played out.
+0415-stream-a-network-read-that-failed-is-asked-again.patch

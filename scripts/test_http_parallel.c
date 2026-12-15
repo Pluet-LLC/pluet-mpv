@@ -745,7 +745,26 @@ int main(int argc, char **argv)
         double t_silent = now() - t0;
         CHECK(!silent && t_silent >= 0.7 && t_silent < 4,
               "a server that stays silent fails the read after two waits (%.2f s)", t_silent);
+        // 0415: the place that failed is read again where it is, with no
+        // seek, once the server sends: mp_http_parallel_retry() (the stream
+        // layer's read asked again) fetches the chunks that failed anew.
+        // Before it, the reader still finds the failure.
         atomic_store(&quiet->silent, 0);
+        static uint8_t one[4096];
+        CHECK(mp_http_parallel_read(p, one, sizeof(one)) < 0, "a failed chunk stays failed until asked again");
+        mp_http_parallel_retry(p);
+        t0 = now();
+        int64_t at = 20 * MiB;
+        bool right = true;
+        int got = 0;
+        while (got < 2 * MiB && right) {
+            int r = mp_http_parallel_read(p, one, sizeof(one));
+            right = r > 0;
+            for (int i = 0; right && i < r; i++)
+                right = one[i] == byte_at(at + got + i);
+            got += right ? r : 0;
+        }
+        CHECK(right && now() - t0 < 3, "a failed chunk asked again is read where it failed (%.2f s)", now() - t0);
         bool elsewhere = read_check(p, 70 * MiB, 2 * MiB);
         bool again = read_check(p, 20 * MiB, 3 * MiB);
         CHECK(elsewhere && again, "the place that failed is read once the server sends and a seek asks again");

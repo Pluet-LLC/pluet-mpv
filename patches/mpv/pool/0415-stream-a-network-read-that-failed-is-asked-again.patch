@@ -1,0 +1,372 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:00:00 +0000
+Subject: [PATCH] stream: a network read that failed is asked again while
+ playback has packets ahead
+
+With 0383 a network read that gave nothing short of the size marked the
+stream failed and gave the demuxer the end of the data at once. The demuxer
+then read nothing more, ever, also once the server was back: when what it
+had read ahead had played out, the file ended as failed (handle_eof()) and
+the client opened it again, with its loading screen, minutes after the
+server's silence. With --stream-http-read-timeout=4 and 0318's "twice" a
+silence of 14 s was enough, while two minutes were read ahead. Seen on an
+Apple TV playing from a media server whose disk was busy for some 25 s: the
+read-ahead fell from 120 s to nothing over 2 min 10 s with no byte read,
+then the file ended as failed.
+
+--stream-network-retry=<seconds> (0, the default: as before): a read that
+failed is asked again at the same place (0.5, 1, 2, then every 4 s) for as
+long as the demuxer says playback has packets ahead (stream->has_ahead,
+which demux.c sets for its thread), and that many seconds once it has none.
+Reading then goes on from where it stopped: the same bytes, so nothing is
+seen or heard while the read-ahead plays. A seek or a stop ends the wait at
+once (demux_read_interrupted(), s->cancel). Given up, the stream is failed
+as before, and 0383 ends the file once the read-ahead has played out.
+
+stream_lavf.c asks the server again on the read after a failed one: 0318's
+chunks that failed are fetched anew (mp_http_parallel_retry()), and a file
+read through one connection is opened again at its place (http.c's
+"offset"): the old avio answers every read with the error it had, http.c
+having closed its connection when it gave up or been cut off in the middle
+of a reply by the read timeout (0390). A read interrupted by that timeout
+counts as failed; one interrupted by a stop does not.
+
+Measured with libmpv (macOS, --vo=null --ao=null), a 6.6 Mbit/s Matroska
+file (H.264, E-AC-3 5.1, SRT) from a range server on the LAN that sends
+nothing for 25 s from 30 s in, cache-secs=120, 4 connections:
+- before: the read failed at 44.9 s and nothing was read again; the file
+  ended as failed at 160.9 s ("loading failed").
+- now (--stream-network-retry=20): asked again from 44.9 s, reading on at
+  55.0 s as the server sent again, 106 s ahead at the lowest, 120 s again a
+  second later; played to the end of the run (210 s).
+
+test_stream_failed.sh, test_http_parallel.sh.
+---
+ demux/demux.c          | 35 +++++++++++++++++++++++++++++
+ stream/http_parallel.c | 16 ++++++++++++++
+ stream/http_parallel.h |  3 +++
+ stream/stream.c        | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ stream/stream.h        | 12 ++++++++++
+ stream/stream_lavf.c   | 49 +++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 175 insertions(+)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index a1bad39..d7379d6 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -1239,12 +1239,47 @@ void demux_cancel_and_free(struct demuxer *demuxer)
+     demux_free(demuxer);
+ }
+ 
++// Whether playback still has packets ahead of it (stream->has_ahead): a
++// selected stream read eagerly whose reader has a packet queued, and *secs,
++// the most seconds any of them has; -1 if the read is to stop (a seek, the
++// end: demux_read_interrupted()). Called by the stream from this thread's
++// reads, which never hold the lock.
++static int stream_has_ahead(void *ctx, double *secs)
++{
++    struct demux_internal *in = ctx;
++    if (demux_read_interrupted(in->d_thread))
++        return -1;
++    bool any = false;
++    double most = 0;
++    mp_mutex_lock(&in->lock);
++    for (int n = 0; n < in->num_streams; n++) {
++        struct demux_stream *ds = in->streams[n]->ds;
++        if (!ds->selected || !ds->eager || !ds->reader_head)
++            continue;
++        any = true;
++        if (ds->queue->last_ts != MP_NOPTS_VALUE && ds->base_ts != MP_NOPTS_VALUE)
++            most = MPMAX(most, ds->queue->last_ts - ds->base_ts);
++    }
++    mp_mutex_unlock(&in->lock);
++    *secs = most;
++    return any;
++}
++
+ // Start the demuxer thread, which reads ahead packets on its own.
+ void demux_start_thread(struct demuxer *demuxer)
+ {
+     struct demux_internal *in = demuxer->in;
+     mp_assert(demuxer == in->d_user);
+ 
++    // A network read that fails is asked again while what was read ahead
++    // plays (stream.c, --stream-network-retry). Only with the thread: it
++    // reads with the lock let go.
++    struct stream *stream = in->d_thread->stream;
++    if (!in->threading && stream && stream->is_network) {
++        stream->has_ahead = stream_has_ahead;
++        stream->has_ahead_ctx = in;
++    }
++
+     if (!in->threading) {
+         in->threading = true;
+         if (mp_thread_create(&in->thread, demux_thread, in))
+diff --git a/stream/http_parallel.c b/stream/http_parallel.c
+index c34c00b..afc263f 100644
+--- a/stream/http_parallel.c
++++ b/stream/http_parallel.c
+@@ -778,6 +778,22 @@ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos)
+     pthread_mutex_unlock(&p->lock);
+ }
+ 
++void mp_http_parallel_retry(struct mp_http_parallel *p)
++{
++    pthread_mutex_lock(&p->lock);
++    for (int n = 0; n < p->num_workers; n++)
++        p->workers[n].failures = p->workers[n].not_before = 0;
++    for (int n = 0; n < p->num_chunks; n++) {
++        struct chunk *c = &p->chunks[n];
++        if (c->failed && c->fetcher < 0) {
++            c->failed = false;
++            c->stalls = 0;
++        }
++    }
++    pthread_cond_broadcast(&p->wakeup);
++    pthread_mutex_unlock(&p->lock);
++}
++
+ void mp_http_parallel_get_stats(struct mp_http_parallel *p, struct mp_http_parallel_stats *stats)
+ {
+     pthread_mutex_lock(&p->lock);
+diff --git a/stream/http_parallel.h b/stream/http_parallel.h
+index 72d013e..5506249 100644
+--- a/stream/http_parallel.h
++++ b/stream/http_parallel.h
+@@ -80,5 +80,8 @@ struct mp_http_parallel *mp_http_parallel_create(const struct mp_http_parallel_p
+ int mp_http_parallel_read(struct mp_http_parallel *p, void *buffer, int size);
+ // Only moves the read position; never blocks on the network.
+ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos);
++// A read failed (a chunk given up on): the chunks that failed are fetched
++// again, at once, as if the reader had just come to them.
++void mp_http_parallel_retry(struct mp_http_parallel *p);
+ void mp_http_parallel_get_stats(struct mp_http_parallel *p, struct mp_http_parallel_stats *stats);
+ void mp_http_parallel_destroy(struct mp_http_parallel *p);
+diff --git a/stream/stream.c b/stream/stream.c
+index 4c6fa9d..41704b7 100644
+--- a/stream/stream.c
++++ b/stream/stream.c
+@@ -122,6 +122,7 @@ static const stream_info_t *const stream_list[] = {
+ struct stream_opts {
+     int64_t buffer_size;
+     bool load_unsafe_playlists;
++    double network_retry;
+ };
+ 
+ #define OPT_BASE_STRUCT struct stream_opts
+@@ -131,6 +132,7 @@ const struct m_sub_options stream_conf = {
+         {"stream-buffer-size", OPT_BYTE_SIZE(buffer_size),
+             M_RANGE(STREAM_MIN_BUFFER_SIZE, STREAM_MAX_BUFFER_SIZE)},
+         {"load-unsafe-playlists", OPT_BOOL(load_unsafe_playlists)},
++        {"stream-network-retry", OPT_DOUBLE(network_retry), M_RANGE(0, 3600)},
+         {0}
+     },
+     .size = sizeof(struct stream_opts),
+@@ -380,6 +382,7 @@ static int stream_create_instance(const stream_info_t *sinfo,
+     s->path = talloc_strdup(s, path);
+     s->mode = flags & (STREAM_READ | STREAM_WRITE);
+     s->requested_buffer_size = opts->buffer_size;
++    s->network_retry = opts->network_retry;
+     s->allow_partial_read = flags & STREAM_ALLOW_PARTIAL_READ;
+ 
+     if (flags & STREAM_LESS_NOISE)
+@@ -545,6 +548,61 @@ static void stream_seek_stands(stream_t *s)
+     }
+ }
+ 
++// A network read failed short of the size (stream_gave_up()). With
++// --stream-network-retry and a reader that says what it has ahead
++// (has_ahead), it is asked again, at the same place, after 0.5, 1, 2, then
++// every 4 s: for as long as playback has packets ahead of it, and
++// network_retry seconds once it has none. A server busy for a while (its
++// disk, a restart) is then read on from where it stopped, with nothing seen
++// or heard while what was read ahead plays; before, the read ended at once
++// as the end of the data, nothing was read again, and once the read-ahead
++// had played out the file ended as failed (handle_eof()), however short the
++// server's absence had been. A stop or a seek (s->cancel) ends the wait at
++// once. Returns what the last read returned.
++static int stream_read_again(stream_t *s, void *buf, int len)
++{
++    if (!(s->network_retry > 0) || !s->has_ahead)
++        return -1;
++    int64_t pos = s->pos;
++    int64_t began = mp_time_ns();
++    int64_t dry_since = 0; // since when playback has had nothing ahead
++    double wait = 0.5, ahead = 0;
++    MP_WARN(s, "Reading failed at %lld of %lld; asking again while playback "
++            "has packets ahead.\n", (long long)pos, (long long)stream_get_size(s));
++    while (1) {
++        int any = s->has_ahead(s->has_ahead_ctx, &ahead);
++        if (any < 0)
++            return -1;
++        int64_t now = mp_time_ns();
++        if (any)
++            dry_since = 0;
++        else if (!dry_since)
++            dry_since = now;
++        if (dry_since && MP_TIME_NS_TO_S(now - dry_since) >= s->network_retry) {
++            MP_ERR(s, "Nothing at %lld for %.1f s, %.1f s with nothing ahead; "
++                   "giving up.\n", (long long)pos, MP_TIME_NS_TO_S(now - began),
++                   MP_TIME_NS_TO_S(now - dry_since));
++            return -1;
++        }
++        // In tenths, so a seek or a stop (has_ahead) is heard at once.
++        for (int n = 0; n < (int)(wait * 10 + 0.5); n++) {
++            if (mp_cancel_wait(s->cancel, 0.1) || s->has_ahead(s->has_ahead_ctx, &ahead) < 0)
++                return -1;
++        }
++        wait = MPMIN(wait * 2, 4);
++        int res = s->fill_buffer(s, buf, len);
++        if (res > 0) {
++            MP_WARN(s, "Reading at %lld again after %.1f s (%.1f s were ahead).\n",
++                    (long long)pos, MP_TIME_NS_TO_S(mp_time_ns() - began), ahead);
++            return res;
++        }
++        if (mp_cancel_test(s->cancel))
++            return -1;
++        MP_VERBOSE(s, "Still nothing at %lld after %.1f s, %.1f s ahead.\n",
++                   (long long)pos, MP_TIME_NS_TO_S(mp_time_ns() - began), ahead);
++    }
++}
++
+ static int stream_read_unbuffered(stream_t *s, void *buf, int len)
+ {
+     mp_assert(len >= 0);
+@@ -557,6 +615,8 @@ static int stream_read_unbuffered(stream_t *s, void *buf, int len)
+     // and what is there is not what was asked for.)
+     if (s->fill_buffer && !s->seek_failed && !mp_cancel_test(s->cancel)) {
+         res = s->fill_buffer(s, buf, len);
++        if (res <= 0 && stream_gave_up(s, s->pos))
++            res = stream_read_again(s, buf, len);
+         if (res <= 0 && stream_gave_up(s, s->pos)) {
+             if (!atomic_exchange(&s->io_failed, true)) {
+                 MP_ERR(s, "Reading failed at %lld of %lld.\n",
+diff --git a/stream/stream.h b/stream/stream.h
+index 675f78a..3701376 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -347,6 +347,18 @@ typedef struct stream {
+     // left, until a seek works, or the caller seeks back to where the
+     // stream stands (it can do without the place it had asked for).
+     bool seek_failed;
++    // --stream-network-retry: how long a network read that failed is asked
++    // again once the reader has nothing left ahead (0: it is not; seconds).
++    double network_retry;
++    // The demuxer's answer to whether playback still has packets ahead of it
++    // (demux.c sets it once its thread reads): a read that failed is asked
++    // again for as long as it does, and network_retry seconds after. Called
++    // from the thread that reads, with none of the demuxer's locks held.
++    // Returns -1 when the read should stop now (a seek, the end of
++    // playback), 0 with nothing ahead, 1 with packets ahead (*secs: how many
++    // seconds).
++    int (*has_ahead)(void *ctx, double *secs);
++    void *has_ahead_ctx;
+ 
+     // Read statistic for fill_buffer calls. All bytes read by fill_buffer() are
+     // added to this. The user can reset this as needed.
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+index a81e3d4..265b548 100644
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -79,8 +79,16 @@ struct priv {
+     // request sent nothing by then ends as failed: interrupt_cb().
+     int64_t read_timeout;
+     int64_t read_deadline;
++    // The last read failed: the next one asks the server again.
++    bool read_failed;
++    // An http(s) file read through one connection: where and how it was
++    // opened, to open it again at the place a read failed.
++    char *reopen_url;
++    AVDictionary *reopen_dict;
+ };
+ 
++static int interrupt_cb(void *ctx);
++
+ static const char *const http_like[] =
+     {"http", "https", "mmsh", "mmshttp", "httproxy", NULL};
+ 
+@@ -91,15 +99,45 @@ static int fill_buffer(stream_t *s, void *buffer, int max_len)
+ {
+     struct priv *p = s->priv;
+     if (p->parallel) {
++        // Read again after a failure (stream.c, --stream-network-retry):
++        // what failed is fetched anew.
++        if (p->read_failed)
++            mp_http_parallel_retry(p->parallel);
+         int r = mp_http_parallel_read(p->parallel, buffer, max_len);
++        p->read_failed = r <= 0 && !mp_cancel_test(s->cancel);
+         return (r <= 0) ? -1 : r;
+     }
+     // (http.c reads on from a new connection after an error of the
+     // connection's by itself; one given up here ends the read. Either way
+     // the stream layer and the player learn of a read that failed.)
+     p->read_deadline = p->read_timeout ? mp_time_ns() + p->read_timeout : 0;
++    if (p->read_failed && p->reopen_url) {
++        // A new request at the same place, on a new connection. The old
++        // avio answers every read with the error it had (http.c closes its
++        // connection when it gives up, or is left in the middle of a reply
++        // a timeout cut off), so the file is opened again there: http.c's
++        // "offset", which is where the new avio's reading starts.
++        int64_t at = avio_tell(p->avio);
++        AVDictionary *dict = NULL;
++        av_dict_copy(&dict, p->reopen_dict, 0);
++        av_dict_set_int(&dict, "offset", at, 0);
++        AVIOInterruptCB cb = {.callback = interrupt_cb, .opaque = p};
++        AVIOContext *fresh = NULL;
++        int err = avio_open2(&fresh, p->reopen_url, AVIO_FLAG_READ, &cb, &dict);
++        av_dict_free(&dict);
++        if (err < 0 || !fresh) {
++            p->read_deadline = 0;
++            p->read_failed = !mp_cancel_test(s->cancel);
++            return -1;
++        }
++        fresh->pos = at;
++        avio_close(p->avio);
++        p->avio = fresh;
++        p->read_deadline = p->read_timeout ? mp_time_ns() + p->read_timeout : 0;
++    }
+     int r = avio_read_partial(p->avio, buffer, max_len);
+     p->read_deadline = 0;
++    p->read_failed = r <= 0 && !mp_cancel_test(s->cancel);
+     return (r <= 0) ? -1 : r;
+ }
+ 
+@@ -157,6 +195,7 @@ static void close_f(stream_t *stream)
+      */
+     if (avio)
+         avio_close(avio);
++    av_dict_free(&p->reopen_dict);
+ }
+ 
+ static int control(stream_t *s, int cmd, void *arg)
+@@ -536,6 +575,10 @@ static int open_f(stream_t *stream)
+         !is_loopback(filename);
+     if (parallel)
+         av_dict_copy(&parallel_dict, dict, 0);
++    // (Also kept for one connection: a read that failed opens it again.)
++    AVDictionary *reopen_dict = NULL;
++    if (flags == AVIO_FLAG_READ && (bstr_equals0(proto, "http") || bstr_equals0(proto, "https")))
++        av_dict_copy(&reopen_dict, dict, 0);
+ 
+     int err = avio_open2(&avio, filename, flags, &cb, &dict);
+     if (err < 0) {
+@@ -599,6 +642,11 @@ static int open_f(stream_t *stream)
+             MP_WARN(stream, "cannot read through several connections, reading through one\n");
+         }
+     }
++    if (p->avio && reopen_dict && stream->seekable && p->size > 0) {
++        p->reopen_url = talloc_strdup(p, stream->effective_url ? stream->effective_url : filename);
++        p->reopen_dict = reopen_dict;
++        reopen_dict = NULL;
++    }
+     stream->seek = stream->seekable ? seek : NULL;
+     stream->fill_buffer = fill_buffer;
+     stream->write_buffer = write_buffer;
+@@ -614,6 +662,7 @@ static int open_f(stream_t *stream)
+ out:
+     av_dict_free(&dict);
+     av_dict_free(&parallel_dict);
++    av_dict_free(&reopen_dict);
+     talloc_free(temp);
+     return res;
+ }
