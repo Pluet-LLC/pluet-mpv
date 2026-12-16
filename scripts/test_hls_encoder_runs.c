@@ -252,6 +252,9 @@ static int current = -1, made = -1, probe_run, init_asks;
 // again: the segment's read breaks off, and every read after it, until the
 // player has done
 static int interrupted, break_at = -1, break_late;
+// The server answers the section with this many bytes of zeros (one that
+// does not read), while it is set
+static int bad_init;
 static int interrupt_cb(void *opaque) { return interrupted; }
 
 static void server_reset(void)
@@ -264,6 +267,7 @@ static void server_reset(void)
     interrupted = 0;
     break_at = -1;
     break_late = 0;
+    bad_init = 0;
 }
 
 static uint8_t *serve(const char *url, int *len)
@@ -281,6 +285,11 @@ static uint8_t *serve(const char *url, int *len)
         strcat(text, "#EXT-X-ENDLIST\n");
         *len = strlen(text);
         return (uint8_t *)text;
+    }
+    if (!strcmp(name, "init.mp4") && bad_init) {
+        init_asks++;
+        *len = bad_init;
+        return av_mallocz(bad_init);
     }
     if (!strcmp(name, "init.mp4")) {
         init_asks++;
@@ -502,6 +511,41 @@ static void test(void)
         interrupted = 0;
         seek_to(f, 26, 0.3, name);
         seek_to(f, 8, 0.6, name);
+        avformat_close_input(&f);
+    }
+
+    // A section that does not read when the demuxer opens again for it (a
+    // broken or hostile server): there is no demuxer for the playlist then
+    // (FFmpeg 0314/0320 keep it so until the next read opens it again). The
+    // reads give the error, a seek in that state is taken as any other, and
+    // once the server answers right the playlist plays on from the seek.
+    {
+        int stream, reads = 0, ret = 0;
+        AVPacket *pkt = av_packet_alloc();
+
+        server_reset();
+        f = open_();
+        read_frames(f, 0, 3, name, "the first frame");
+        stream = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+        bad_init = 1024;
+        if (av_seek_frame(f, stream, llrint(30 * GOP * DUR / 90000.0 / av_q2d(f->streams[stream]->time_base)),
+                          AVSEEK_FLAG_BACKWARD) < 0)
+            die("cannot seek");
+        while (reads++ < 10 * GOP && (ret = av_read_frame(f, pkt)) >= 0)
+            av_packet_unref(pkt);
+        check(ret < 0, "a section that does not read went on", name, ret, 0);
+        for (int i = 0; i < 3; i++)
+            check(av_read_frame(f, pkt) < 0, "a read with no section gave a frame", name, i, 0);
+        // Seeks while there is no demuxer, the section still bad, then good
+        if (av_seek_frame(f, stream, llrint(14 * GOP * DUR / 90000.0 / av_q2d(f->streams[stream]->time_base)),
+                          AVSEEK_FLAG_BACKWARD) < 0)
+            die("cannot seek");
+        check(av_read_frame(f, pkt) < 0, "a read with the section still bad gave a frame", name, 0, 0);
+        av_packet_unref(pkt);
+        av_packet_free(&pkt);
+        bad_init = 0;
+        seek_to(f, 22, 0.3, name);
+        seek_to(f, 6, 0.6, name);
         avformat_close_input(&f);
     }
 

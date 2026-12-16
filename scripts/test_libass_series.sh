@@ -12,7 +12,9 @@
 # libass tree for offline use; otherwise
 # fetch and patch the pinned source in a temporary directory. Needs the host's
 # freetype, fribidi, harfbuzz and libunibreak via pkg-config, autotools, and a
-# system font.
+# system font. SANITIZE=address,undefined (or thread) builds libass, without
+# its assembly, and the harnesses with that sanitizer; test_libass_stress.sh
+# adds a generated corpus.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_dir="${1:-}"
@@ -62,11 +64,20 @@ done
 
 build="$workdir/build"
 mkdir -p "$build"
+san_flags=()
+san_configure=()
+if [[ -n "${SANITIZE:-}" ]]; then
+    san_flags=(-g -fno-omit-frame-pointer "-fsanitize=$SANITIZE" -fno-sanitize-recover=all)
+    san_configure=(--disable-asm)
+fi
 (
     cd "$source_dir"
     [[ -f configure ]] || ./autogen.sh >/dev/null 2>&1
     cd "$build"
-    "$source_dir/configure" --disable-shared --enable-static --with-pic \
+    if [[ -n "${SANITIZE:-}" ]]; then
+        export CFLAGS="-O1 ${san_flags[*]}" LDFLAGS="-fsanitize=$SANITIZE"
+    fi
+    "$source_dir/configure" ${san_configure[@]+"${san_configure[@]}"} --disable-shared --enable-static --with-pic \
         --disable-require-system-font-provider --disable-fontconfig >"$build/configure.log" 2>&1 \
         || { cat "$build/configure.log" >&2; exit 1; }
     make -j"$(getconf _NPROCESSORS_ONLN)" >"$build/make.log" 2>&1 \
@@ -80,7 +91,7 @@ esac
 for harness in test_libass_change_detection test_libass_shape_cache \
         test_libass_event_index test_libass_key_padding test_libass_clipped_layers \
         test_libass_event_edits; do
-    cc -O1 -std=c11 -Wall -Wextra -Werror -I"$source_dir" \
+    cc -O1 ${san_flags[@]+"${san_flags[@]}"} -std=c11 -Wall -Wextra -Werror -I"$source_dir" \
         -o "$workdir/$harness" "$root/scripts/$harness.c" \
         "$build/libass/.libs/libass.a" \
         $(pkg-config --libs freetype2 fribidi harfbuzz libunibreak) \

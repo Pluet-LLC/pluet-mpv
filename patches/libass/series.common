@@ -69,3 +69,6 @@
 0015-ass-spare-a-run-the-layers-its-clip-hides.patch
 0016-ass-named-instances-of-variable-fonts.patch
 0017-ass-key-the-layout-cache-on-what-it-is-made-from.patch
+# Sizes and places from a script's values held within int's range, so their
+# arithmetic never wraps (found by scripts/test_libass_stress.sh).
+0018-ass-hold-sizes-and-places-from-a-script-s-values-within-int-s-range.patch

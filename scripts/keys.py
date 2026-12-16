@@ -71,7 +71,8 @@ record-frameworks records an apple library as
 
     platforms.apple.libraries.<library> = {
       "key": <key>,
-      "prebuilt": {<platform>: {"asset": <name>, "assetBase": <base>}},
+      "prebuilt": {<platform>: {"asset": <name>, "checksum": <sha256>,
+                                "assetBase": <base>}},
       "frameworks": {<Framework>: {"asset": <name>, "checksum": <sha256>,
                                    "assetBase": <base>}}
     }
@@ -794,6 +795,12 @@ def entry_problems(entry: dict | None, key: str, library: str, group: Group) -> 
             continue
         if asset != prebuilt_asset(library, key, platform):
             problems.append(f"prebuilt {platform} asset {asset!r} does not match the key")
+        # Recorded since restores are checked: a sha256 when there is one.
+        # (`make build use-prebuilt` restores only a zip with one, and
+        # compiles the library otherwise.)
+        checksum = recorded.get("checksum") if isinstance(recorded, dict) else None
+        if checksum is not None and not CHECKSUM_RE.match(checksum):
+            problems.append(f"prebuilt {platform}: checksum {checksum!r} is not a sha256")
         problems += _location_problems(f"prebuilt {platform}", recorded)
 
     frameworks = entry.get("frameworks") or {}
@@ -1104,7 +1111,13 @@ def cmd_record_frameworks(args, root: Path, group: Group) -> int:
         for platform in group.platforms:
             asset = prebuilt_asset(library, key, platform)
             if (release / asset).is_file():
-                prebuilt[platform] = {"asset": asset, "assetBase": base}
+                # A later `make build use-prebuilt` restores this zip instead
+                # of compiling the library, and checks it against this.
+                prebuilt[platform] = {
+                    "asset": asset,
+                    "checksum": _sha256_file(release / asset),
+                    "assetBase": base,
+                }
 
         if not prebuilt:
             # Not compiled in this run: it was restored from its published

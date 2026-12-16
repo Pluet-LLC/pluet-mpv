@@ -1,0 +1,16 @@
+# Written to the work directory by test_dovi_rpu_shape.sh, with @DOVI@ the
+# dovi_tool checkout at the commit versions.json records for libdovi.
+[package]
+name = "dovi-rpu-walk"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+dolby_vision = { path = "@DOVI@/dolby_vision" }
+
+# As libdovi is built for the app: a stop on a panic is what the check must
+# keep RPUs from; here panics unwind so that each is counted.
+[profile.release]
+panic = "unwind"
+overflow-checks = false

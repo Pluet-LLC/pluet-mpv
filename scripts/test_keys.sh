@@ -470,10 +470,21 @@ with tempfile.TemporaryDirectory() as tmp:
         sorted(entry["prebuilt"]) == sorted(PLATFORMS),
         f"every platform is recorded: {sorted(entry['prebuilt'])}",
     )
+    tvos_zip = repo / "dist/release" / f"FFmpeg-all-{expected_key}-tvos.zip"
     check(
-        entry["prebuilt"]["tvos"] == {"asset": f"FFmpeg-all-{expected_key}-tvos.zip", "assetBase": RUN_BASE},
-        f"prebuilt asset and its run's release: {entry['prebuilt']['tvos']}",
+        entry["prebuilt"]["tvos"] == {
+            "asset": f"FFmpeg-all-{expected_key}-tvos.zip",
+            "checksum": hashlib.sha256(tvos_zip.read_bytes()).hexdigest(),
+            "assetBase": RUN_BASE,
+        },
+        f"prebuilt asset, its SHA-256 and its run's release: {entry['prebuilt']['tvos']}",
     )
+    saved = (repo / "artifacts.json").read_text(encoding="utf-8")
+    broken = manifest_of(repo)
+    broken["platforms"]["apple"]["libraries"]["FFmpeg"]["prebuilt"]["tvos"]["checksum"] = "not-a-sha256"
+    (repo / "artifacts.json").write_text(json.dumps(broken, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    run(repo, "verify", expect=1)
+    (repo / "artifacts.json").write_text(saved, encoding="utf-8")
     check(
         entry["frameworks"]["Libavcodec"]["assetBase"] == RUN_BASE,
         "a framework is recorded in its run's release",

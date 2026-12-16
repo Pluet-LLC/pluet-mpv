@@ -1,0 +1,36 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 09:00:00 +0000
+Subject: [PATCH] avformat/hls: a segment whose run's section does not read
+ starts no run
+
+0320 places each segment of a server that starts an encoder for the
+segments it has not made with the section of the run that made it. When
+the section a run serves does not read (a server that answers it wrong
+for a while), the segments after it were taken for the run before it
+going on and recorded so. Once the server answered right, a seek back to
+one of them placed it with that earlier run's section: its pictures came
+out seconds early and were dropped as before the seek, and playback went
+on segments later.
+
+Such a segment now starts no run: the ones after it are placed as
+segments whose run is not known, as after a seek (test
+test_hls_encoder_runs.sh, a section that does not read).
+---
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 107af19..de87a10 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -2148,8 +2148,12 @@ static int job_init_section(HLSContext *c, struct playlist *v, struct segment *s
+     } else {
+         use = v->init_sec_buf, use_len = v->init_sec_data_len;
+     }
+-    if (!job_parse_init(use, use_len, &init))
++    if (!job_parse_init(use, use_len, &init)) {
++        /* A section that does not read says nothing of the run: the segments
++         * after this one are not taken for the run before it going on. */
++        v->cur_job = -1;
+         goto done;
++    }
+     start = job_start(&init, ids, tfdt, nb);
+     /* A run starts at its segment, at most a picture group before where the
+      * playlist puts it; a segment made before by the run going on now is

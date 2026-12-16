@@ -1,0 +1,55 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 09:00:00 +0000
+Subject: [PATCH] stream/http_parallel: a resource too large for chunk numbers
+ is read through one connection
+
+The reader works out chunk numbers and offsets from the size the server
+gives (its Content-Length or Content-Range), a lane's worth of chunks past
+the end included. For a size near the largest a 64-bit offset holds, the
+count of chunks did not fit: it came out negative and no chunk was ever
+asked for. Sizes over a quarter of that, and chunks over 1 GiB, are now
+left to the one connection, as without --stream-http-connections, which
+stream_lavf.c already falls back to when the reader is not made. The
+count of chunks is worked out without a sum that can pass the limit.
+
+Test: test_http_parallel.sh, test 20 (such sizes go to the one
+connection; a 1 TiB file still reads, start and end, through several).
+---
+diff --git a/stream/http_parallel.c b/stream/http_parallel.c
+index 8672063..dfdfe44 100644
+--- a/stream/http_parallel.c
++++ b/stream/http_parallel.c
+@@ -107,6 +107,14 @@
+ #define THROTTLE_MS 2000
+ #define THROTTLE_MAX_MS 30000
+ #define THROTTLE_CALM_MS 30000
++// The largest resource and chunk read through several connections. The size
++// is the server's (its Content-Length or Content-Range), and the reader works
++// out chunk numbers and offsets from it, a lane's worth of chunks past the
++// end included: a size near INT64_MAX made those overflow (the count of
++// chunks came out negative and nothing was fetched). A resource this large
++// is read through the one connection instead, as without the option.
++#define MAX_SIZE (INT64_MAX / 4)
++#define MAX_CHUNK_SIZE (1LL << 30)
+ 
+ struct chunk {
+     int64_t index;      // -1: free
+@@ -373,7 +381,7 @@ static void throttle(struct mp_http_parallel *p, struct worker *w, int64_t retry
+ 
+ static int64_t num_chunks_total(struct mp_http_parallel *p)
+ {
+-    return (p->params.size + p->chunk_size - 1) / p->chunk_size;
++    return p->params.size / p->chunk_size + (p->params.size % p->chunk_size != 0);
+ }
+ 
+ static struct chunk *find_chunk(struct mp_http_parallel *p, int64_t index)
+@@ -1161,7 +1169,8 @@ static void *worker_thread(void *arg)
+ struct mp_http_parallel *mp_http_parallel_create(const struct mp_http_parallel_params *params)
+ {
+     struct mp_http_parallel *p = calloc(1, sizeof(*p));
+-    if (!p || params->size <= 0 || params->connections < 2 || params->chunk_size < 65536)
++    if (!p || params->size <= 0 || params->size > MAX_SIZE || params->connections < 2 ||
++        params->chunk_size < 65536 || params->chunk_size > MAX_CHUNK_SIZE)
+         goto fail;
+     p->params = *params;
+     p->url = strdup(params->url);

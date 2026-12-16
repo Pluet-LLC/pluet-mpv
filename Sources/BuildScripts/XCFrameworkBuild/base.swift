@@ -105,10 +105,13 @@ class ArgumentOptions {
 /// missing library entry is a soft miss so that a fresh checkout can still
 /// build everything from source.
 final class BinaryManifest {
-    /// One published per-platform zip and where it is downloaded from.
+    /// One published per-platform zip, where it is downloaded from, and the
+    /// SHA-256 recorded when it was published (nil for a record from before
+    /// restores were checked: such a zip is never restored).
     struct Asset {
         let name: String
         let url: String
+        let sha256: String?
     }
 
     struct Entry {
@@ -158,10 +161,11 @@ final class BinaryManifest {
                 // record names its asset's download base; one recorded before
                 // per-run releases is the bare name, served from the section's.
                 if let asset = recorded as? String {
-                    prebuilt[platform] = Asset(name: asset, url: "\(assetBase)/\(asset)")
+                    prebuilt[platform] = Asset(name: asset, url: "\(assetBase)/\(asset)", sha256: nil)
                 } else if let record = recorded as? [String: Any], let asset = record["asset"] as? String {
                     let base = record["assetBase"] as? String ?? assetBase
-                    prebuilt[platform] = Asset(name: asset, url: "\(base)/\(asset)")
+                    prebuilt[platform] = Asset(name: asset, url: "\(base)/\(asset)",
+                                               sha256: (record["checksum"] as? String)?.lowercased())
                 }
             }
             var frameworks: Set<String> = []
@@ -184,6 +188,25 @@ final class BinaryManifest {
 
     func entry(for library: Library) -> Entry? {
         entries[library.rawValue]
+    }
+
+    static func isSHA256(_ value: String?) -> Bool {
+        guard let value, value.count == 64 else {
+            return false
+        }
+        return value.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+    }
+
+    /// Throws unless the file's SHA-256 is the one recorded for `asset`.
+    static func verify(_ file: URL, asset: Asset) throws {
+        guard let expected = asset.sha256, isSHA256(expected) else {
+            throw BuildInputError(message: "\(asset.name): no SHA-256 recorded in artifacts.json; refusing to restore it")
+        }
+        let actual = try BuildInputs.sha256(of: file)
+        guard actual == expected else {
+            throw BuildInputError(message: "\(asset.name) from \(asset.url) has SHA-256 \(actual), "
+                                  + "artifacts.json records \(expected)")
+        }
     }
 }
 
@@ -380,6 +403,14 @@ class BaseBuild {
             print("Prebuilt \(library.rawValue) is missing frameworks \(missingFrameworks.joined(separator: ",")); building from source")
             return nil
         }
+        // A zip is only restored when its SHA-256 was recorded as it was
+        // published: release assets are not what this commit trusts, its
+        // manifest is.
+        let unchecked = BaseBuild.platforms.filter { !BinaryManifest.isSHA256(entry.prebuilt[$0]?.sha256) }
+        if !unchecked.isEmpty {
+            print("Prebuilt \(library.rawValue) has no recorded SHA-256 for \(unchecked.map(\.rawValue).joined(separator: ",")); building from source")
+            return nil
+        }
         return entry
     }
 
@@ -395,18 +426,23 @@ class BaseBuild {
                 continue
             }
             let zipURL = unpackedURL + asset.name
-            // delete invalid downloaded files
-            let attributes = try? FileManager.default.attributesOfItem(atPath: zipURL.path)
-            if let fileSize = attributes?[FileAttributeKey.size] as? UInt64, fileSize <= 0 {
+            // A zip left by an earlier run is used only if it is the one the
+            // manifest records; anything else is downloaded again.
+            if FileManager.default.fileExists(atPath: zipURL.path),
+               (try? BinaryManifest.verify(zipURL, asset: asset)) == nil {
                 try? FileManager.default.removeItem(at: zipURL)
+                try? FileManager.default.removeItem(at: unpackedURL + ["lib", platform.rawValue])
             }
             if !FileManager.default.fileExists(atPath: zipURL.path) {
                 do {
                     try Utility.launch(path: "wget", arguments: ["-O", asset.name, asset.url], currentDirectoryURL: unpackedURL)
+                    // Checked before anything in it is unpacked or used.
+                    try BinaryManifest.verify(zipURL, asset: asset)
                 } catch {
                     try? FileManager.default.removeItem(at: zipURL)
                     throw error
                 }
+                try? FileManager.default.removeItem(at: unpackedURL + ["lib", platform.rawValue])
             }
             // the per-platform zips share one layout, so unpacking them all into the same
             // directory rebuilds exactly the tree `packageRelease()` would have produced

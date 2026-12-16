@@ -1044,6 +1044,54 @@ throttle:
         CHECK(st.throttled >= 1, "and it is counted as throttling (%" PRId64 ")", st.throttled);
     }
 
+    // 20. (0419) A server that says its file is nearly INT64_MAX bytes long (its
+    //     Content-Range): the count of chunks overflowed and came out
+    //     negative, no chunk was ever wanted and the read waited until it
+    //     was cancelled. A size the reader cannot count in is read through
+    //     the one connection, as without the option (the reader is not
+    //     made, the connection stays the caller's); a large real one,
+    //     1 TiB, is still read through several.
+    {
+        struct server *big = start_server(0, 0, 0);
+        const int64_t sizes[] = { INT64_MAX - 1000, INT64_MAX - 2 * MiB, INT64_MAX / 4 + 1, 1LL << 40 };
+        for (int k = 0; k < 4; k++) {
+            big->size = sizes[k];
+            char url[128];
+            url_of(big, url, sizeof(url));
+            AVDictionary *d = options(), *copy = NULL;
+            av_dict_copy(&copy, d, 0);
+            AVIOContext *avio = NULL;
+            adopt_abort = 0;
+            AVIOInterruptCB cb = {.callback = primary_interrupt};
+            if (avio_open2(&avio, url, AVIO_FLAG_READ, &cb, &d) < 0) {
+                printf("cannot open %s\n", url);
+                exit(2);
+            }
+            av_dict_free(&d);
+            int64_t told = avio_size(avio);
+            struct mp_http_parallel_params params = {
+                .url = url, .options = copy, .size = told, .connections = 4,
+                .chunk_size = 2 * MiB, .sequential_threshold = 512 * 1024, .adopt = avio,
+                .adopt_abort = &adopt_abort, .thread_start = thread_start,
+            };
+            struct mp_http_parallel *p = mp_http_parallel_create(&params);
+            av_dict_free(&copy);
+            if (k < 3) {
+                CHECK(told == sizes[k] && !p, "a server's size of INT64_MAX - %" PRId64 " is read through "
+                      "the one connection", INT64_MAX - sizes[k]);
+                if (p)
+                    mp_http_parallel_destroy(p);
+                else
+                    avio_closep(&avio);
+            } else {
+                bool ok = p && read_check(p, 0, 3 * MiB) && read_check(p, sizes[k] - 3 * MiB, 3 * MiB);
+                CHECK(ok, "a 1 TiB file is read through several connections, its start and its end");
+                if (p)
+                    mp_http_parallel_destroy(p);
+            }
+        }
+    }
+
     printf(failures ? "%d FAILED\n" : "http parallel: all passed\n", failures);
     return failures ? 1 : 0;
 }

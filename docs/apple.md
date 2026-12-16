@@ -226,10 +226,13 @@ from the parser. It cannot stop a crafted RPU with a correct CRC32.
   before unpacking it. A cached archive whose hash still matches is not
   unpacked again, so what was extracted from it earlier in `dist/` is trusted
   as it is; `make clean` starts over.
-- **`use-prebuilt` binaries.** The per-platform zips `make build use-prebuilt`
-  restores from `artifacts.json` (`prebuilt.<platform>`) carry no hash there,
-  and the Swift driver does not verify them; only the third-party prebuilts
-  in `versions.json` are verified.
+- **`use-prebuilt` binaries.** Each per-platform zip `make build use-prebuilt`
+  restores from `artifacts.json` (`prebuilt.<platform>`) has the SHA-256
+  `keys.py record-frameworks` recorded when it was published, and the Swift
+  driver checks it before anything in the zip is unpacked or used (a zip left
+  by an earlier run too). A library whose record has no SHA-256 (from before
+  this check) is compiled from source; a downloaded zip that does not match
+  stops the build (`scripts/test_prebuilt_restore.sh`).
 - **First CI run after these patches.** Every Apple content key changes (new
   patches, the driver, the prebuilt hashes in `versions.json`), so the first
   publish run builds every Apple library from source.

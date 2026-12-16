@@ -313,3 +313,7 @@
 # 0417 hands back) is asked nothing new until it said, and on no new
 # connection; what it sends is read on (test_http_parallel.sh, test 19).
 0418-http-parallel-stream-lavf-a-server-that-throttles-is-waited-for.patch
+# A resource too large for the reader's chunk numbers (a size near the
+# largest offset, or chunks over 1 GiB) is read through the one connection
+# (test_http_parallel.sh, test 20).
+0419-http-parallel-a-resource-too-large-for-chunk-numbers-is-read-through-one-connection.patch

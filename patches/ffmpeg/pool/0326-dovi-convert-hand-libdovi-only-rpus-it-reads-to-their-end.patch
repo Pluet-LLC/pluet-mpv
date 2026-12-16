@@ -1,0 +1,370 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 09:00:00 +0000
+Subject: [PATCH] avcodec/dovi_convert: hand libdovi only RPUs it reads to
+ their end
+
+0301 hands libdovi an RPU only with a CRC32 that matches, which keeps a
+damaged stream away from it. A matching CRC32 says nothing of whether
+libdovi can read what it covers: anyone who writes a stream can compute
+it, and libdovi 3.3.2 stops the whole process (its C API aborts on a
+panic) on some RPUs it cannot read.
+
+The check now also walks the RPU's syntax the way libdovi's parser reads
+it, header, mapping and display management data, with the checks the
+parser makes as it reads, the values it handles and the counts the data
+can hold, and refuses an RPU it cannot read to its end ("RPU syntax
+libdovi cannot read"). Such a frame is treated as any refused RPU is
+(the last RPU converted, or the base layer alone).
+
+What libdovi converts is unchanged: every RPU of its own tests is taken
+(test_dovi_rpu_check.sh), and test_dovi_rpu_shape.sh runs the check
+beside libdovi itself on mutated RPUs with matching CRC32s: none the
+check takes stops libdovi.
+---
+diff --git a/libavcodec/dovi_convert.c b/libavcodec/dovi_convert.c
+index aa037fd..5fdc19f 100644
+--- a/libavcodec/dovi_convert.c
++++ b/libavcodec/dovi_convert.c
+@@ -43,9 +43,6 @@
+  * refused without calling in. Nothing valid is refused, since libdovi
+  * rejects every one of these shapes itself.
+  *
+- * It cannot stop a crafted RPU with a correct CRC32 from reaching a panic in
+- * the parser; only a libdovi without one can.
+- *
+  * Bounds, all libdovi's own: at least 25 bytes; the NAL header and RPU
+  * prefix 7C 01 19 08 09 (rpu_type 2); after its emulation prevention bytes
+  * are dropped and trailing zero bytes trimmed, the prefix byte, a payload
+@@ -57,6 +54,321 @@
+  */
+ #define DOVI_RPU_MAX_NAL_SIZE (64 * 1024)
+ 
++/*
++ * On top of the CRC32: the RPU's syntax, walked the way libdovi 3.3.2's
++ * parser reads it. Anyone who writes a stream can give an RPU a matching
++ * CRC32, and an RPU libdovi cannot read to its end without stopping the
++ * process must not reach it. Only an RPU this walk reads to its end is taken:
++ *  - every field libdovi reads is in the data, and each ue(v) has at most
++ *    31 leading zero bits;
++ *  - the checks libdovi's parser makes as it reads hold (rpu_type 2, the
++ *    header's bit depths, level and denominator, the polynomial and MMR
++ *    orders, the NLQ method, zero alignment and padding bits, extension
++ *    block levels and lengths for their CM version);
++ *  - a mapping method is 0 or 1, and a curve's pieces all use the one
++ *    method (libdovi writes them with the curve's last one);
++ *  - no polynomial piece is a linear interpolation (libdovi does not
++ *    implement it);
++ *  - level 8, 9 and 10 blocks have one of the lengths libdovi knows;
++ *  - a count of pivots or extension blocks is no larger than the bits left
++ *    could hold, so what libdovi sets aside for it stays within the RPU's
++ *    size.
++ * What libdovi checks after it has parsed the whole RPU (its validate step)
++ * is left to it: it returns an error there. Every RPU of libdovi's own tests
++ * is taken, and the walk is checked against libdovi itself on mutated RPUs
++ * (test_dovi_rpu_shape.sh).
++ */
++typedef struct DoviRpuBits {
++    const uint8_t *in;   /* the escaped RPU, from its prefix byte */
++    size_t in_len, in_pos;
++    uint64_t left;       /* unescaped bits left before the trailing zeros */
++    uint8_t cur;
++    int nbits;
++    int bad;
++} DoviRpuBits;
++
++static unsigned dovi_rpu_bit(DoviRpuBits *b)
++{
++    if (!b->left) {
++        b->bad = 1;
++        return 0;
++    }
++    if (!b->nbits) {
++        b->cur = 0;
++        while (b->in_pos < b->in_len) {
++            size_t i = b->in_pos++;
++            if (i >= 2 && !b->in[i - 2] && !b->in[i - 1] && b->in[i] == 3)
++                continue;
++            b->cur = b->in[i];
++            break;
++        }
++        b->nbits = 8;
++    }
++    b->left--;
++    b->nbits--;
++    return b->cur >> b->nbits & 1;
++}
++
++static uint64_t dovi_rpu_u(DoviRpuBits *b, unsigned n)
++{
++    uint64_t v = 0;
++    if (n > 64 || n > b->left) {
++        b->bad = 1;
++        return 0;
++    }
++    while (n--)
++        v = v << 1 | dovi_rpu_bit(b);
++    return v;
++}
++
++static uint64_t dovi_rpu_ue(DoviRpuBits *b)
++{
++    unsigned zeros = 0;
++    while (!b->bad && !dovi_rpu_bit(b)) {
++        if (++zeros > 31) {
++            b->bad = 1;
++            return 0;
++        }
++    }
++    if (b->bad)
++        return 0;
++    return dovi_rpu_u(b, zeros) + ((uint64_t)1 << zeros) - 1;
++}
++
++static int dovi_rpu_aligned(DoviRpuBits *b)
++{
++    /* zero bits up to the next byte boundary */
++    while (!b->bad && b->nbits)
++        if (dovi_rpu_bit(b))
++            return 0;
++    return !b->bad;
++}
++
++/*
++ * One extension metadata block of CM v2.9 (v40 = 0) or v4.0 (v40 = 1): 1 if
++ * it reads, 0 if not, 2 if libdovi stops at its level with an error (one it
++ * does not know, or one of the other CM version), reading nothing further.
++ */
++static int dovi_rpu_ext_block(DoviRpuBits *b, int v40)
++{
++    static const uint8_t v29_levels[] = { 1, 2, 4, 5, 6, 255 };
++    static const uint8_t v40_levels[] = { 3, 8, 9, 10, 11, 254 };
++    uint64_t length = dovi_rpu_ue(b), used;
++    unsigned level = dovi_rpu_u(b, 8);
++
++    if (b->bad)
++        return 0;
++    if (!memchr(v40 ? v40_levels : v29_levels, level, 6))
++        return 2;
++    switch (level) {
++    case 1:   used = 36;  if (length != 5)  return 0; break;
++    case 2:   used = 85;  if (length != 11) return 0; break;
++    case 4:   used = 24;  if (length != 3)  return 0; break;
++    case 5:   used = 52;  if (length != 7)  return 0; break;
++    case 6:   used = 64;  if (length != 8)  return 0; break;
++    case 255: used = 48;  if (length != 6)  return 0; break;
++    case 3:   used = 36;  if (length != 5)  return 0; break;
++    case 11:  used = 32;  if (length != 4)  return 0; break;
++    case 254: used = 16;  if (length != 2)  return 0; break;
++    case 8:
++        switch (length) {
++        case 10: used = 80;  break;
++        case 12: used = 92;  break;
++        case 13: used = 104; break;
++        case 19: used = 152; break;
++        case 25: used = 200; break;
++        default: return 0;
++        }
++        break;
++    case 9:
++        if (length != 1 && length != 17)
++            return 0;
++        used = length == 1 ? 8 : 136;
++        break;
++    default: /* 10 */
++        if (length != 5 && length != 21)
++            return 0;
++        used = length == 5 ? 40 : 168;
++        break;
++    }
++    /* the block's fields, then its zero padding up to its length */
++    for (uint64_t i = 0; i < used; i += 8)
++        dovi_rpu_u(b, used - i < 8 ? used - i : 8);
++    for (uint64_t i = used; i < 8 * length && !b->bad; i++)
++        if (dovi_rpu_bit(b))
++            return 0;
++    return !b->bad;
++}
++
++/* The CM v2.9 or v4.0 metadata: as dovi_rpu_ext_block() */
++static int dovi_rpu_dm_data(DoviRpuBits *b, int v40)
++{
++    uint64_t blocks = dovi_rpu_ue(b);
++
++    /* each block takes at least its ue(v) length and 8 bit level */
++    if (b->bad || blocks > b->left / 9 || !dovi_rpu_aligned(b))
++        return 0;
++    for (uint64_t i = 0; i < blocks; i++) {
++        int ret = dovi_rpu_ext_block(b, v40);
++        if (ret != 1)
++            return ret;
++    }
++    return 1;
++}
++
++/*
++ * 1 if libdovi 3.3.2 reads it to its end, or stops at an extension block's
++ * level with an error, without a panic on the way; 0 otherwise.
++ */
++static int dovi_rpu_shape(const uint8_t *rpu, size_t len, size_t end)
++{
++    DoviRpuBits bits = { .in = rpu, .in_len = len, .left = (uint64_t)end * 8 };
++    DoviRpuBits *b = &bits;
++    uint64_t format, rpu_profile, denom = 0, denom_len = 0, data_type = 0;
++    uint64_t bl_depth = 0, el_depth = 0, vdr_depth = 0, reserved3 = 0;
++    int full_range = 0, el_resampling = 0, no_residual = 0, dm_present, use_prev;
++    int profile, nlq = 0, ret;
++    uint64_t pivots[3];
++
++    if (dovi_rpu_u(b, 8) != 0x19 || dovi_rpu_u(b, 6) != 2)
++        return 0;
++    format = dovi_rpu_u(b, 11);
++    rpu_profile = dovi_rpu_u(b, 4);
++    if (dovi_rpu_u(b, 4) != 0) /* vdr_rpu_level */
++        return 0;
++    if (dovi_rpu_u(b, 1)) { /* vdr_seq_info_present_flag */
++        dovi_rpu_u(b, 1);
++        data_type = dovi_rpu_u(b, 2);
++        if (data_type == 0)
++            denom = dovi_rpu_ue(b);
++        dovi_rpu_u(b, 2);
++        full_range = dovi_rpu_u(b, 1);
++        if (!(format & 0x700)) {
++            bl_depth = dovi_rpu_ue(b);
++            el_depth = dovi_rpu_ue(b) & 0xFF;
++            vdr_depth = dovi_rpu_ue(b);
++            dovi_rpu_u(b, 1);
++            reserved3 = dovi_rpu_u(b, 3);
++            el_resampling = dovi_rpu_u(b, 1);
++            no_residual = dovi_rpu_u(b, 1);
++        }
++        if (data_type > 1)
++            return 0;
++        denom_len = data_type == 0 ? denom : 32;
++    }
++    dm_present = dovi_rpu_u(b, 1);
++    use_prev = dovi_rpu_u(b, 1);
++    if (use_prev)
++        dovi_rpu_ue(b);
++    if (b->bad)
++        return 0;
++
++    /* the header checks libdovi makes before it reads on */
++    profile = rpu_profile == 0 ? (full_range ? 5 : 0) :
++              rpu_profile == 1 ? (el_resampling && !no_residual ?
++                                  (vdr_depth == 4 ? 7 : 4) : 8) : 0;
++    if ((profile == 5 && (rpu_profile != 0 || !full_range)) ||
++        ((profile == 7 || profile == 8) && rpu_profile != 1) ||
++        bl_depth != 2 || el_depth != 2 || vdr_depth > 6 || denom > 23)
++        return 0;
++
++    if (!use_prev) {
++        dovi_rpu_ue(b); /* vdr_rpu_id */
++        dovi_rpu_ue(b); /* mapping_color_space */
++        dovi_rpu_ue(b); /* mapping_chroma_format_idc */
++        for (int c = 0; c < 3; c++) {
++            pivots[c] = dovi_rpu_ue(b) + 2;
++            if (b->bad || pivots[c] > b->left / 10)
++                return 0;
++            for (uint64_t i = 0; i < pivots[c]; i++)
++                dovi_rpu_u(b, 10);
++        }
++        if (!(format & 0x700) && !no_residual) {
++            if (dovi_rpu_u(b, 3) != 0) /* nlq_method_idc */
++                return 0;
++            dovi_rpu_u(b, 10);
++            dovi_rpu_u(b, 10);
++            nlq = 1;
++        }
++        dovi_rpu_ue(b); /* num_x_partitions_minus1 */
++        dovi_rpu_ue(b); /* num_y_partitions_minus1 */
++        for (int c = 0; c < 3 && !b->bad; c++) {
++            uint64_t method = 2;
++            for (uint64_t i = 0; i + 1 < pivots[c] && !b->bad; i++) {
++                uint64_t idc = dovi_rpu_ue(b);
++                if (b->bad || idc > 1 || (method != 2 && idc != method))
++                    return 0;
++                method = idc;
++                if (idc == 0) {
++                    uint64_t order = dovi_rpu_ue(b);
++                    if (b->bad || order > 1)
++                        return 0;
++                    if (order == 0 && dovi_rpu_u(b, 1))
++                        return 0; /* linear interpolation */
++                    for (uint64_t j = 0; j < order + 2; j++) {
++                        if (data_type == 0)
++                            dovi_rpu_ue(b);
++                        dovi_rpu_u(b, denom_len);
++                    }
++                } else {
++                    uint64_t order = dovi_rpu_u(b, 2);
++                    if (b->bad || order > 2)
++                        return 0;
++                    if (data_type == 0)
++                        dovi_rpu_ue(b);
++                    dovi_rpu_u(b, denom_len);
++                    for (uint64_t j = 0; j < (order + 1) * 7; j++) {
++                        if (data_type == 0)
++                            dovi_rpu_ue(b);
++                        dovi_rpu_u(b, denom_len);
++                    }
++                }
++            }
++        }
++        if (nlq) {
++            for (int c = 0; c < 3; c++) {
++                dovi_rpu_u(b, 10); /* nlq_offset */
++                for (int k = 0; k < 3; k++) {
++                    if (data_type == 0)
++                        dovi_rpu_ue(b);
++                    dovi_rpu_u(b, denom_len);
++                }
++            }
++        }
++    }
++
++    if (dm_present) {
++        dovi_rpu_ue(b);
++        dovi_rpu_ue(b);
++        dovi_rpu_ue(b);
++        if (reserved3 != 1) {
++            /* the YCbCr to RGB and RGB to LMS matrices and offsets, the
++             * signal's EOTF and format, the source's PQ range and size */
++            for (int i = 0; i < 9; i++)
++                dovi_rpu_u(b, 16);
++            for (int i = 0; i < 3; i++)
++                dovi_rpu_u(b, 32);
++            for (int i = 0; i < 9; i++)
++                dovi_rpu_u(b, 16);
++            dovi_rpu_u(b, 48);
++            dovi_rpu_u(b, 32);
++            dovi_rpu_u(b, 5 + 2 + 2 + 2 + 12 + 12 + 10);
++        }
++        if (b->bad)
++            return 0;
++        ret = dovi_rpu_dm_data(b, 0);
++        if (ret == 1 && b->left >= 56)
++            ret = dovi_rpu_dm_data(b, 1);
++        if (ret != 1)
++            return ret == 2;
++    }
++
++    /* zero bits to the byte, anything up to the CRC32 and final byte */
++    if (!dovi_rpu_aligned(b) || b->left < 40)
++        return 0;
++    return 1;
++}
++
+ static uint32_t dovi_rpu_crc32_update(uint32_t crc, uint8_t byte)
+ {
+     crc ^= (uint32_t)byte << 24;
+@@ -124,6 +436,10 @@ int ff_dovi_p7_rpu_check(const uint8_t *nal, size_t size, const char **why)
+         *why = "CRC32 mismatch";
+         return AVERROR_INVALIDDATA;
+     }
++    if (!dovi_rpu_shape(rpu, len, end)) {
++        *why = "RPU syntax libdovi cannot read";
++        return AVERROR_INVALIDDATA;
++    }
+     return 0;
+ }
+ // --- end dovi p7 rpu check

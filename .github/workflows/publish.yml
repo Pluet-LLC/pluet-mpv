@@ -107,6 +107,9 @@ jobs:
       - name: Test build input verification
         run: bash ./scripts/test_build_inputs.sh
 
+      - name: Test prebuilt restore verification
+        run: bash ./scripts/test_prebuilt_restore.sh
+
       # FFmpeg 0042's NEON inverse MDCT against the C transform: checkasm's
       # av_tx test and the strided path it misses. macos-26 is arm64.
       - name: Test NEON inverse MDCT
@@ -188,6 +191,33 @@ jobs:
 
       - name: Test libass series harnesses
         run: bash ./scripts/test_libass_series.sh
+
+      # The same harnesses, and a generated corpus of scripts rendered with
+      # the threaded renderer, under AddressSanitizer and
+      # UndefinedBehaviorSanitizer, then ThreadSanitizer.
+      - name: Test libass series under ASan and UBSan
+        run: SANITIZE=address,undefined bash ./scripts/test_libass_series.sh
+
+      - name: Test libass series under TSan
+        run: SANITIZE=thread bash ./scripts/test_libass_series.sh
+
+      - name: Stress libass under ASan and UBSan
+        run: COUNT=80 SANITIZE=address,undefined bash ./scripts/test_libass_stress.sh
+
+      - name: Stress libass under TSan
+        run: COUNT=40 SANITIZE=thread bash ./scripts/test_libass_stress.sh
+
+      # FFmpeg 0326's RPU walk beside libdovi itself (the pinned dovi_tool
+      # and toolchain/apple.txt's Rust).
+      - name: Install the pinned Rust toolchain
+        run: |
+          brew install rustup
+          rust_version="$(sed -n 's/^rust=//p' toolchain/apple.txt)"
+          rustup toolchain install "$rust_version" --profile minimal --no-self-update \
+            --component rustc,cargo,rust-std --target aarch64-apple-darwin
+
+      - name: Test the RPU check against libdovi
+        run: MUTANTS=100000 bash ./scripts/test_dovi_rpu_shape.sh
 
       - name: Test patch framework
         run: ./scripts/test_patches.sh

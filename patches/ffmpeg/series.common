@@ -96,6 +96,11 @@
 # longest a segment's answer took, ends the stream there (test
 # test_hls_last_segment.sh). After 0320.
 0321-hls-end-at-a-last-segment-never-served.patch
+# A segment whose run's section does not read starts no run: the segments
+# after it are not taken for the run before it, and a seek back to them
+# once the server answers right lands where it was asked (test
+# test_hls_encoder_runs.sh). After 0320.
+0325-hls-a-segment-whose-run-s-section-does-not-read-starts-no-run.patch
 # The requests an HLS playlist or a DASH manifest leads to take its
 # certificate check options (test test_tls_certificate_checks.sh). After
 # 0043.
