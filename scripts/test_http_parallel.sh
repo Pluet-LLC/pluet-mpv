@@ -39,6 +39,13 @@ cc -O2 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compa
     "$build/libavformat/libavformat.a" "$build/libavcodec/libavcodec.a" "$build/libavutil/libavutil.a" \
     -lm -lpthread
 perl -e 'alarm 900; exec @ARGV' "$workdir/test"
+# check_stalls() on the state the silent server's read hung in (0416): what
+# came in the ms a request was made is not heard after it.
+cc -O2 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -pthread \
+    -I"$build" -I"$ffmpeg_dir" -I"$mpv_dir" -o "$workdir/test-heard" "$root/scripts/test_http_parallel_heard.c" \
+    "$build/libavformat/libavformat.a" "$build/libavcodec/libavcodec.a" "$build/libavutil/libavutil.a" \
+    -lm -lpthread
+"$workdir/test-heard"
 # The interrupt flags FFmpeg's I/O polls through these callbacks are left out
 # of the check. clang leaves the callbacks uninstrumented and reports without
 # symbols: on macOS the runtime symbolizes through atos, which can hang where
