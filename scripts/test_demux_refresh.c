@@ -68,6 +68,10 @@ struct demux_internal {
     struct demuxer *d_user;
     struct demux_packet_pool *packet_pool;
     struct demux_cache *cache;
+    // The packet read_packet() wrote to the cache file before it took the
+    // lock, and where (mpv patch 0420); none here, as with no disk cache.
+    struct demux_packet *cache_written;
+    int64_t cache_written_pos;
     bool after_seek;
     bool after_seek_to_start;
     bool seeking;
@@ -150,6 +154,7 @@ static void rig_init(struct rig *r, enum stream_type type)
     r->demuxer.opts = &r->opts;
     r->in.d_thread = r->in.d_user = &r->demuxer;
     r->in.demux_ts = r->in.highest_av_pts = MP_NOPTS_VALUE;
+    r->in.cache_written_pos = -1;
     r->sh.type = type;
     r->sh.ds = &r->ds;
     r->ds.in = &r->in;
