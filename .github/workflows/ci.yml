@@ -251,6 +251,27 @@ jobs:
           shutil.rmtree(work, ignore_errors=True)
           PY
 
+      # 0420's behaviour, frame by frame, needs a libmpv: the linux series'
+      # mpv, built with the runner's own FFmpeg, libass and libplacebo, and
+      # only what a null video and audio output need. ffmpeg (with libx264)
+      # makes the test clip.
+      - name: Build a libmpv of the linux series
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config ffmpeg \
+            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev \
+            libswscale-dev libswresample-dev libass-dev libplacebo-dev zlib1g-dev
+          python3 scripts/patches.py fetch-pinned mpv linux "$RUNNER_TEMP/libmpv-src"
+          meson setup "$RUNNER_TEMP/libmpv-build" "$RUNNER_TEMP/libmpv-src" \
+            --buildtype=release --auto-features=disabled -Dlibmpv=true -Dcplayer=false
+          ninja -C "$RUNNER_TEMP/libmpv-build"
+
+      - name: Test the demux cache writer with that libmpv
+        run: |
+          export MPV_CFLAGS="-I$RUNNER_TEMP/libmpv-src/include"
+          export MPV_LIBS="-L$RUNNER_TEMP/libmpv-build -lmpv -Wl,-rpath,$RUNNER_TEMP/libmpv-build"
+          bash scripts/test_demux_cache_writer.sh "$RUNNER_TEMP/libmpv-src"
+
   apple-licences:
     name: Apple licence texts
     # Sources/_MPVKit/licenses, which every app linking MPVKit embeds, must be
