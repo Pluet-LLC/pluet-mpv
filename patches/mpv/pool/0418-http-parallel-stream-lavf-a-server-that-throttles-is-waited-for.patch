@@ -42,7 +42,7 @@ asked before it said, no connection opened meanwhile, 32 MiB in 5.5 s
 (6.5 s with the date, which says a second more); the read never fails.
 ---
 diff --git a/stream/http_parallel.c b/stream/http_parallel.c
-index 7d3a461..8672063 100644
+index 972130e..6bb1c3a 100644
 --- a/stream/http_parallel.c
 +++ b/stream/http_parallel.c
 @@ -53,6 +53,15 @@
@@ -78,10 +78,10 @@ index 7d3a461..8672063 100644
  
  struct chunk {
      int64_t index;      // -1: free
-@@ -171,6 +190,15 @@ struct mp_http_parallel {
-     int wanted;
-     // Since when the server has answered with errors only, or 0.
-     int64_t busy_since;
+@@ -177,6 +196,15 @@ struct mp_http_parallel {
+     // lock: what came after a request is told from what came before it, also
+     // within the ms it was made in (which now_ms() cannot).
+     uint64_t events;
 +    // (0418) No connection makes a new request before this (ms), or 0; until
 +    // when the server throttles (its last throttling answer's wait), and
 +    // how many times in a row it did; the connections used at most meanwhile
@@ -94,7 +94,7 @@ index 7d3a461..8672063 100644
      bool threads_started[MAX_CONNECTIONS];
  
      int64_t pos;
-@@ -292,6 +320,57 @@ static bool server_busy(int err)
+@@ -298,6 +326,57 @@ static bool server_busy(int err)
      return err == AVERROR_HTTP_SERVER_ERROR || err == AVERROR_HTTP_TOO_MANY_REQUESTS;
  }
  
@@ -152,7 +152,7 @@ index 7d3a461..8672063 100644
  static int64_t num_chunks_total(struct mp_http_parallel *p)
  {
      return (p->params.size + p->chunk_size - 1) / p->chunk_size;
-@@ -310,7 +389,9 @@ static struct chunk *find_chunk(struct mp_http_parallel *p, int64_t index)
+@@ -316,7 +395,9 @@ static struct chunk *find_chunk(struct mp_http_parallel *p, int64_t index)
  // server allows.
  static int in_use(struct mp_http_parallel *p)
  {
@@ -163,7 +163,7 @@ index 7d3a461..8672063 100644
  }
  
  // Gives up the requests that were sent nothing for read_timeout_ms. Run by
-@@ -523,7 +604,14 @@ static struct chunk *slot_for(struct mp_http_parallel *p, int64_t index)
+@@ -534,7 +615,14 @@ static struct chunk *slot_for(struct mp_http_parallel *p, int64_t index)
  static struct chunk *pick(struct worker *w)
  {
      struct mp_http_parallel *p = w->p;
@@ -179,7 +179,7 @@ index 7d3a461..8672063 100644
          p->active_limit++;
          p->raise_at = now_ms() + p->raise_after;
          logf_(p, AV_LOG_VERBOSE, "trying %d connections again\n", p->active_limit);
-@@ -541,7 +629,7 @@ static struct chunk *pick(struct worker *w)
+@@ -552,7 +640,7 @@ static struct chunk *pick(struct worker *w)
      window(p, &first, &last);
      for (int n = 0; n < p->num_chunks; n++) {
          struct chunk *c = &p->chunks[n];
@@ -188,7 +188,7 @@ index 7d3a461..8672063 100644
              !p->workers[c->fetcher].answered && c->index >= first && c->index <= last)
          {
              c->hedger = w->id;
-@@ -625,6 +713,10 @@ static struct chunk *pick(struct worker *w)
+@@ -636,6 +724,10 @@ static struct chunk *pick(struct worker *w)
          }
          if (others && !flows)
              continue;
@@ -199,7 +199,7 @@ index 7d3a461..8672063 100644
          if (flows) {
              best = i;
              break;
-@@ -663,9 +755,11 @@ static void close_connection(struct worker *w)
+@@ -674,9 +766,11 @@ static void close_connection(struct worker *w)
  
  // A connection whose next bytes are `start`, asking for no more than `end`
  // (0: to the end of the resource); `keep`: an open-ended reply read on as it
@@ -213,7 +213,7 @@ index 7d3a461..8672063 100644
      struct mp_http_parallel *p = w->p;
      if (w->avio) {
          // Grow or bound the request this reply continues with, then move.
-@@ -677,13 +771,20 @@ static int connect_at(struct worker *w, int64_t start, int64_t end, bool keep)
+@@ -688,13 +782,20 @@ static int connect_at(struct worker *w, int64_t start, int64_t end, bool keep)
          pthread_mutex_lock(&p->lock);
          p->stats.requests++;
          pthread_mutex_unlock(&p->lock);
@@ -235,7 +235,7 @@ index 7d3a461..8672063 100644
      }
      AVDictionary *options = NULL;
      av_dict_copy(&options, p->options, 0);
-@@ -702,6 +803,15 @@ static int connect_at(struct worker *w, int64_t start, int64_t end, bool keep)
+@@ -713,6 +814,15 @@ static int connect_at(struct worker *w, int64_t start, int64_t end, bool keep)
      // Opened outside the lock, and shown to the others under it.
      AVIOContext *avio = NULL;
      int err = avio_open2(&avio, p->url, AVIO_FLAG_READ, &cb, &options);
@@ -251,7 +251,7 @@ index 7d3a461..8672063 100644
      av_dict_free(&options);
      if (err < 0)
          return err;
-@@ -769,6 +879,13 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -781,6 +891,13 @@ static void fetch(struct worker *w, struct chunk *c)
          w->reply_end = reply_end;
          // What it asks for is its own already (holds(), reserved_end()).
          bool keep = continued && w->open_ended;
@@ -265,7 +265,7 @@ index 7d3a461..8672063 100644
          w->open_ended = open_ended;
          w->stalled = 0;
          w->waiting_since = asked;
-@@ -776,7 +893,8 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -788,7 +905,8 @@ static void fetch(struct worker *w, struct chunk *c)
          if (!continued)
              logf_(p, AV_LOG_DEBUG, "connection %d asks for %lld-%s%lld\n", w->id + 1, (long long)start,
                    open_ended ? "(open) " : "", (long long)reply_end);
@@ -275,7 +275,7 @@ index 7d3a461..8672063 100644
          pthread_mutex_lock(&p->lock);
          // (Also when it failed: until the request is asked for again or given
          // up, its lane is still this connection's, and only that far.)
-@@ -815,6 +933,9 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -828,6 +946,9 @@ static void fetch(struct worker *w, struct chunk *c)
              int r = avio_read_partial(w->avio, first ? w->first : dst, want);
              if (r <= 0) {
                  err = r ? r : AVERROR_EOF;
@@ -285,7 +285,7 @@ index 7d3a461..8672063 100644
                  break;
              }
              pthread_mutex_lock(&p->lock);
-@@ -826,6 +947,8 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -839,6 +960,8 @@ static void fetch(struct worker *w, struct chunk *c)
                  }
                  memcpy(dst, w->first, r);
                  mine = true;
@@ -294,7 +294,7 @@ index 7d3a461..8672063 100644
              }
              got += r;
              w->pos += r;
-@@ -923,6 +1046,22 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -937,6 +1060,22 @@ static void fetch(struct worker *w, struct chunk *c)
          }
          if (server_busy(err) && !p->busy_since)
              p->busy_since = asked;
@@ -317,7 +317,7 @@ index 7d3a461..8672063 100644
          int working = 0;
          bool sending = false;
          for (int n = 0; n < p->num_workers; n++) {
-@@ -933,7 +1072,12 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -947,7 +1086,12 @@ static void fetch(struct worker *w, struct chunk *c)
          if (got == 0 && working > 0) {
              // Refused. This chunk goes to a connection that works. If one was
              // sent bytes meanwhile, the server has a limit: use as many as

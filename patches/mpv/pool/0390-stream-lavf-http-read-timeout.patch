@@ -51,7 +51,7 @@ index 01a7a0d..1182d40 100644
      Set AVOptions on streams opened with libavformat. Unknown or misspelled
      options are silently ignored. (They are mentioned in the terminal output
 diff --git a/stream/http_parallel.c b/stream/http_parallel.c
-index 2a9ce34..c34c00b 100644
+index f7dd142..2ae5c85 100644
 --- a/stream/http_parallel.c
 +++ b/stream/http_parallel.c
 @@ -71,6 +71,7 @@ struct chunk {
@@ -62,10 +62,10 @@ index 2a9ce34..c34c00b 100644
      bool read;          // the reader took bytes from it
      uint64_t used;      // LRU stamp
  };
-@@ -97,6 +98,11 @@ struct worker {
-     int64_t received;
-     int64_t not_before;
+@@ -99,6 +100,11 @@ struct worker {
      int failures;       // in a row, for the backoff
+     // p->events when it last received bytes.
+     uint64_t received_event;
 +    // Since when it waits for bytes of a request (ms), or 0, and whether
 +    // that was too long (check_stalls()): the request is given up. Read by
 +    // the connection's interrupt callback.
@@ -74,7 +74,7 @@ index 2a9ce34..c34c00b 100644
  };
  
  struct mp_http_parallel {
-@@ -153,7 +159,7 @@ static int worker_interrupt(void *ctx)
+@@ -159,7 +165,7 @@ static int worker_interrupt(void *ctx)
  {
      struct worker *w = ctx;
      struct mp_http_parallel *p = w->p;
@@ -83,7 +83,7 @@ index 2a9ce34..c34c00b 100644
          return 1;
      return p->params.interrupt ? p->params.interrupt(p->params.interrupt_ctx) : 0;
  }
-@@ -194,6 +200,26 @@ static bool backing_off(struct worker *w)
+@@ -200,6 +206,26 @@ static bool backing_off(struct worker *w)
      return now_ms() < w->not_before;
  }
  
@@ -110,7 +110,7 @@ index 2a9ce34..c34c00b 100644
  // The server (or a proxy in front of it) cannot answer now, which says
  // nothing about the resource.
  static bool server_busy(int err)
-@@ -242,6 +268,7 @@ static void release_slot(struct mp_http_parallel *p, struct chunk *c)
+@@ -248,6 +274,7 @@ static void release_slot(struct mp_http_parallel *p, struct chunk *c)
      c->index = -1;
      c->begin = c->filled = 0;
      c->failed = false;
@@ -118,10 +118,10 @@ index 2a9ce34..c34c00b 100644
      c->read = false;
  }
  
-@@ -437,8 +464,10 @@ static void fetch(struct worker *w, struct chunk *c)
-         if (w->avio && w->pos == start && w->reply_end > reply_end)
+@@ -444,8 +471,10 @@ static void fetch(struct worker *w, struct chunk *c)
              reply_end = w->reply_end;
          w->reply_end = reply_end;
+         uint64_t asked_event = ++p->events;
 -        pthread_mutex_unlock(&p->lock);
          int64_t asked = now_ms();
 +        w->stalled = 0;
@@ -130,16 +130,16 @@ index 2a9ce34..c34c00b 100644
          int err = connect_at(w, start, open_ended ? 0 : end);
          pthread_mutex_lock(&p->lock);
          w->open_ended = err >= 0 && open_ended;
-@@ -457,6 +486,8 @@ static void fetch(struct worker *w, struct chunk *c)
-             c->filled += r;
+@@ -465,6 +494,8 @@ static void fetch(struct worker *w, struct chunk *c)
              p->stats.bytes += r;
              w->received = now_ms();
+             w->received_event = ++p->events;
 +            w->waiting_since = w->received;
 +            c->stalls = 0;
              w->failures = 0;
              p->busy_since = 0;
              bool stop = w->abort || p->closing;
-@@ -466,6 +497,15 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -474,6 +505,15 @@ static void fetch(struct worker *w, struct chunk *c)
                  break;
          }
          pthread_mutex_lock(&p->lock);
@@ -155,7 +155,7 @@ index 2a9ce34..c34c00b 100644
          if (c->filled == c->length || w->abort || p->closing) {
              if ((w->abort || p->closing) && c->filled < c->length) {
                  // An interrupted reply is unusable. One that got all its
-@@ -490,6 +530,25 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -498,6 +538,25 @@ static void fetch(struct worker *w, struct chunk *c)
          if (p->params.interrupt && p->params.interrupt(p->params.interrupt_ctx))
              break;
          back_off(w);
@@ -181,7 +181,7 @@ index 2a9ce34..c34c00b 100644
          if (server_busy(err) && !p->busy_since)
              p->busy_since = asked;
          int working = 0;
-@@ -529,6 +588,7 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -537,6 +596,7 @@ static void fetch(struct worker *w, struct chunk *c)
      c->fetcher = -1;
      w->chunk = -1;
      w->abort = 0;
@@ -189,7 +189,7 @@ index 2a9ce34..c34c00b 100644
      // A stop that came after the last bytes left the connection usable,
      // also the one taken over from the stream layer, whose interrupt flag
      // the stop raised.
-@@ -678,6 +738,7 @@ int mp_http_parallel_read(struct mp_http_parallel *p, void *buffer, int size)
+@@ -686,6 +746,7 @@ int mp_http_parallel_read(struct mp_http_parallel *p, void *buffer, int size)
              r = AVERROR_EXIT;
              break;
          }
@@ -197,7 +197,7 @@ index 2a9ce34..c34c00b 100644
          timed_wait(p, 20);
      }
      pthread_mutex_unlock(&p->lock);
-@@ -696,8 +757,10 @@ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos)
+@@ -704,8 +765,10 @@ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos)
          for (int n = 0; n < p->num_chunks; n++) {
              struct chunk *c = &p->chunks[n];
              // A failed chunk gets another try once asked for again.

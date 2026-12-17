@@ -38,7 +38,7 @@ connections before, 4 of 8 runs at 6 (earlier runs up to 8); 6 in every
 run after, three times over. Test 9 still opens 6 in 12 of 12 runs.
 ---
 diff --git a/stream/http_parallel.c b/stream/http_parallel.c
-index 64ac3c6..7d3a461 100644
+index 2f041e2..972130e 100644
 --- a/stream/http_parallel.c
 +++ b/stream/http_parallel.c
 @@ -46,6 +46,13 @@
@@ -55,7 +55,7 @@ index 64ac3c6..7d3a461 100644
  
  #include <errno.h>
  #include <pthread.h>
-@@ -372,6 +379,14 @@ static int64_t where(struct worker *o)
+@@ -383,6 +390,14 @@ static int64_t where(struct worker *o)
      return o->chunk >= 0 && !o->answered ? o->from : o->pos;
  }
  
@@ -70,7 +70,7 @@ index 64ac3c6..7d3a461 100644
  // Chunks per connection ahead of the reader: one at first, and one more for
  // each connection's chunk the reader has read on through, up to a lane of
  // LANE_CHUNKS. A reader that has just come somewhere (a seek, the index at
-@@ -388,7 +403,7 @@ static int64_t depth(struct mp_http_parallel *p)
+@@ -399,7 +414,7 @@ static int64_t depth(struct mp_http_parallel *p)
  // where it stands (it flows on into it, so it is no other's to ask for).
  static int64_t reserved_end(struct mp_http_parallel *p, struct worker *o)
  {
@@ -79,7 +79,7 @@ index 64ac3c6..7d3a461 100644
          return -1;
      if (!o->open_ended)
          return o->reply_end;
-@@ -396,6 +411,50 @@ static int64_t reserved_end(struct mp_http_parallel *p, struct worker *o)
+@@ -407,6 +422,50 @@ static int64_t reserved_end(struct mp_http_parallel *p, struct worker *o)
      return end < o->reply_end ? end : o->reply_end;
  }
  
@@ -130,7 +130,7 @@ index 64ac3c6..7d3a461 100644
  // The chunks the reader wants now: its own, and once it reads on
  // sequentially, a lane of chunks more per connection ahead of it.
  static void window(struct mp_http_parallel *p, int64_t *first, int64_t *last)
-@@ -508,7 +567,7 @@ static struct chunk *pick(struct worker *w)
+@@ -519,7 +578,7 @@ static struct chunk *pick(struct worker *w)
          // is late, and this reply takes the chunk over (the other connection
          // asks for something else once it has let go). Late requests never
          // hold up the reader while a reply that flows reaches their bytes.
@@ -139,7 +139,7 @@ index 64ac3c6..7d3a461 100644
          if (c && c->fetcher >= 0 && c->fetcher != w->id && flows && c->filled == c->begin) {
              struct worker *o = &p->workers[c->fetcher];
              if (!o->answered) {
-@@ -537,7 +596,7 @@ static struct chunk *pick(struct worker *w)
+@@ -548,7 +607,7 @@ static struct chunk *pick(struct worker *w)
          struct worker *owner = NULL;
          for (int n = 0; n < p->num_workers; n++) {
              struct worker *o = &p->workers[n];
@@ -148,7 +148,7 @@ index 64ac3c6..7d3a461 100644
                  continue;
              bool lane = where(o) >= 0 && start >= where(o) && start < reserved_end(p, o);
              if (lane || (o->chunk >= 0 && !reading_on && o->open_ended &&
-@@ -548,7 +607,7 @@ static struct chunk *pick(struct worker *w)
+@@ -559,7 +618,7 @@ static struct chunk *pick(struct worker *w)
                      owner = o;
              }
          }
@@ -157,7 +157,7 @@ index 64ac3c6..7d3a461 100644
              // This reply runs on into another's lane: the same as above
              // when that one has not been answered; when it has, this one
              // leaves it to that one.
-@@ -564,9 +623,9 @@ static struct chunk *pick(struct worker *w)
+@@ -575,9 +634,9 @@ static struct chunk *pick(struct worker *w)
              if (owner)
                  continue;
          }
@@ -169,7 +169,7 @@ index 64ac3c6..7d3a461 100644
              best = i;
              break;
          }
-@@ -595,21 +654,23 @@ static void close_connection(struct worker *w)
+@@ -606,21 +665,23 @@ static void close_connection(struct worker *w)
      w->avio = NULL;
      w->pos = -1;
      w->adopted = false;
@@ -197,7 +197,7 @@ index 64ac3c6..7d3a461 100644
              av_opt_set_int(w->avio, "end_offset", end, AV_OPT_SEARCH_CHILDREN);
          if (w->pos == start)
              return 0;
-@@ -664,32 +725,34 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -675,32 +736,34 @@ static void fetch(struct worker *w, struct chunk *c)
          // The reader's own chunk, or one the reader's open-ended reply runs
          // on into, stays open-ended: the file flows through that connection
          // as through one alone. The others ask for a lane of chunks.
@@ -249,7 +249,7 @@ index 64ac3c6..7d3a461 100644
          }
          // A reply read on goes as far as the furthest it was asked for (a
          // bounded one is continued with another request); a new one, as far
-@@ -704,21 +767,44 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -716,21 +779,45 @@ static void fetch(struct worker *w, struct chunk *c)
              w->from = start;
          }
          w->reply_end = reply_end;
@@ -288,6 +288,7 @@ index 64ac3c6..7d3a461 100644
 +            p->stats.bytes += r;
 +            p->stats.wasted += r;
 +            w->received = now_ms();
++            w->received_event = ++p->events;
 +            w->waiting_since = w->received;
 +            w->failures = 0;
 +            p->busy_since = 0;
@@ -298,7 +299,7 @@ index 64ac3c6..7d3a461 100644
              int want = end - start - got > 262144 ? 262144 : (int)(end - start - got);
              uint8_t *dst = c->data + (start - base) + got;
              // A new reply's first bytes are the chunk's only once it is
-@@ -751,7 +837,7 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -764,7 +851,7 @@ static void fetch(struct worker *w, struct chunk *c)
              c->stalls = 0;
              w->failures = 0;
              p->busy_since = 0;
@@ -307,7 +308,7 @@ index 64ac3c6..7d3a461 100644
              pthread_cond_broadcast(&p->wakeup);
              pthread_mutex_unlock(&p->lock);
              if (stop)
-@@ -876,8 +962,13 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -889,8 +976,13 @@ static void fetch(struct worker *w, struct chunk *c)
          c->hedge_wanted = false;
          // A second request for the rest of the chunk goes on as its only one
          // (this one was given up for it, failed, or the reader left: a seek
