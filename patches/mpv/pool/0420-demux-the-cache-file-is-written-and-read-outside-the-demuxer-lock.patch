@@ -1,0 +1,422 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:00:00 +0000
+Subject: [PATCH] demux: the cache file is written and read outside the
+ demuxer lock
+
+With --cache-on-disk, add_packet_locked() wrote every packet to the cache
+file (demux_cache_write: lseek and write) while holding in->lock, and
+dequeue_packet() read packets back (demux_cache_read) under the same lock.
+Every decoder's next packet therefore waited for every write. Reading ahead
+at a fast connection's full speed onto a slow storage (an Apple TV 4K of the
+2nd generation, filling at 50 to 115 MB/s, and at 22 MB/s and more too), the
+lock was held for writes nearly all the time: the video decoder starved,
+frames were held for 3 to 4 refreshes and dropped, and the sound ran up to
+2.8 s ahead until the fill stopped.
+
+Now:
+- read_packet() writes the packet it has just read to the cache file on the
+  demuxer thread before it takes the lock, and add_packet_locked() only
+  swaps the packet's data for its place in the file. Only that thread
+  creates, writes and (at shutdown) frees in->cache and updates the options,
+  so both are safe to read there without the lock. A packet that is then
+  dropped (a refresh, a stream not selected) leaves bytes in the file that
+  are never read; the file only ever grew anyway.
+- dequeue_packet() reads a packet from the file with the lock let go. What
+  is at a place in the file never changes once written, and the packet's
+  attributes are copied first, so nothing it needs can go away meanwhile;
+  if the reader's place was set anew while it read (a seek, a track switch:
+  ds->reader_gen), the packet is thrown away and the reader waits for the
+  new ones, as after any seek. Backward playback keeps the read under the
+  lock, since it counts packets as it goes.
+- cache.c uses positional I/O (pread/pwrite; ReadFile/WriteFile with an
+  offset on Windows), so the writer and the readers share no file position,
+  and publishes the file's end (atomic) only once the whole packet is in.
+- A write that fails (a full storage) stops the file growing, once, with
+  one message: from then on packets stay in memory, as with the cache off,
+  and what was written stays readable. Turning --cache-on-disk off mid-file
+  stops writing and keeps reading what was written, as before.
+
+Test: test_demux_cache_writer.sh (where each call is made, and with a libmpv
+build: seeks into the cache, pruning, the cache turned off mid-file, a full
+storage and the end of the file, every frame checked against a plain
+decode).
+---
+diff --git a/demux/cache.c b/demux/cache.c
+index afee101..b984f54 100644
+--- a/demux/cache.c
++++ b/demux/cache.c
+@@ -17,6 +17,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdatomic.h>
+ #include <stdlib.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+@@ -32,6 +33,10 @@
+ #include "options/m_option.h"
+ #include "osdep/io.h"
+ 
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
+ struct demux_cache_opts {
+     char *cache_dir;
+     int unlink_files;
+@@ -62,8 +67,15 @@ struct demux_cache {
+     char *filename;
+     bool need_unlink;
+     int fd;
+-    int64_t file_pos;
+-    uint64_t file_size;
++    // Pluet: the file is written by the demuxer thread outside the demuxer
++    // lock (demux.c, read_packet) and read under it by whoever dequeues a
++    // packet, so there is no shared file position: every access says where
++    // (pread/pwrite). file_size is where the next packet goes; only the
++    // writer moves it, others read it for the statistics.
++    atomic_uint_least64_t file_size;
++    // A write failed (the storage full, say): nothing more is written, and
++    // packets stay in memory, as with cache-on-disk off.
++    bool failed;
+ };
+ 
+ struct pkt_header {
+@@ -138,66 +150,43 @@ fail:
+ 
+ uint64_t demux_cache_get_size(struct demux_cache *cache)
+ {
+-    return cache->file_size;
+-}
+-
+-static bool do_seek(struct demux_cache *cache, uint64_t pos)
+-{
+-    if (cache->file_pos == pos)
+-        return true;
+-
+-    off_t res = lseek(cache->fd, pos, SEEK_SET);
+-
+-    if (res == (off_t)-1) {
+-        MP_ERR(cache, "Failed to seek in cache file.\n");
+-        cache->file_pos = -1;
+-    } else {
+-        cache->file_pos = res;
+-    }
+-
+-    return cache->file_pos >= 0;
++    return atomic_load(&cache->file_size);
+ }
+ 
+-static bool write_raw(struct demux_cache *cache, void *ptr, size_t len)
++// One positional write or read of all of [len] bytes at [pos]; the file's
++// own position is never used, so a writer and a reader on other threads
++// don't disturb each other.
++static bool pos_io(struct demux_cache *cache, void *ptr, size_t len,
++                   uint64_t pos, bool write)
+ {
+-    ssize_t res = write(cache->fd, ptr, len);
+-
+-    if (res < 0) {
+-        MP_ERR(cache, "Failed to write to cache file: %s\n", mp_strerror(errno));
+-        return false;
+-    }
+-
+-    cache->file_pos += res;
+-    cache->file_size = MPMAX(cache->file_size, cache->file_pos);
+-
+-    // Should never happen, unless the disk is full, or someone succeeded to
+-    // trick us to write into a pipe or a socket.
+-    if (res != len) {
+-        MP_ERR(cache, "Could not write all data.\n");
+-        return false;
+-    }
+-
+-    return true;
+-}
+-
+-static bool read_raw(struct demux_cache *cache, void *ptr, size_t len)
+-{
+-    ssize_t res = read(cache->fd, ptr, len);
+-
+-    if (res < 0) {
+-        MP_ERR(cache, "Failed to read cache file: %s\n", mp_strerror(errno));
+-        return false;
+-    }
+-
+-    cache->file_pos += res;
+-
+-    // Should never happen, unless the file was cut short, or someone succeeded
+-    // to rick us to write into a pipe or a socket.
+-    if (res != len) {
+-        MP_ERR(cache, "Could not read all data.\n");
+-        return false;
++    unsigned char *p = ptr;
++    while (len > 0) {
++#ifdef _WIN32
++        HANDLE h = (HANDLE)_get_osfhandle(cache->fd);
++        DWORD chunk = len > (1u << 30) ? (1u << 30) : (DWORD)len;
++        OVERLAPPED ov = {.Offset = (DWORD)pos, .OffsetHigh = (DWORD)(pos >> 32)};
++        DWORD done = 0;
++        BOOL ok = write ? WriteFile(h, p, chunk, &done, &ov)
++                        : ReadFile(h, p, chunk, &done, &ov);
++        ssize_t res = ok ? (ssize_t)done : -1;
++        if (!ok)
++            errno = EIO;
++#else
++        ssize_t res = write ? pwrite(cache->fd, p, len, pos)
++                            : pread(cache->fd, p, len, pos);
++        if (res < 0 && errno == EINTR)
++            continue;
++#endif
++        if (res <= 0) {
++            MP_ERR(cache, "Failed to %s the cache file: %s\n",
++                   write ? "write" : "read",
++                   res < 0 ? mp_strerror(errno) : "short");
++            return false;
++        }
++        p += res;
++        pos += res;
++        len -= res;
+     }
+-
+     return true;
+ }
+ 
+@@ -223,10 +212,11 @@ int64_t demux_cache_write(struct demux_cache *cache, struct demux_packet *dp)
+     mp_assert(dp->avpacket->side_data_elems >= 0 &&
+            dp->avpacket->side_data_elems <= INT32_MAX);
+ 
+-    if (!do_seek(cache, cache->file_size))
++    if (cache->failed)
+         return -1;
+ 
+-    uint64_t pos = cache->file_pos;
++    uint64_t pos = atomic_load(&cache->file_size);
++    uint64_t at = pos;
+ 
+     struct pkt_header hd = {
+         .data_len  = dp->len,
+@@ -234,11 +224,13 @@ int64_t demux_cache_write(struct demux_cache *cache, struct demux_packet *dp)
+         .num_sd = dp->avpacket->side_data_elems,
+     };
+ 
+-    if (!write_raw(cache, &hd, sizeof(hd)))
++    if (!pos_io(cache, &hd, sizeof(hd), at, true))
+         goto fail;
++    at += sizeof(hd);
+ 
+-    if (!write_raw(cache, dp->buffer, dp->len))
++    if (!pos_io(cache, dp->buffer, dp->len, at, true))
+         goto fail;
++    at += dp->len;
+ 
+     // The handling of FFmpeg side data requires an extra long comment to
+     // explain why this code is fragile and insane.
+@@ -272,45 +264,50 @@ int64_t demux_cache_write(struct demux_cache *cache, struct demux_packet *dp)
+             .len = sd->size,
+         };
+ 
+-        if (!write_raw(cache, &sd_hd, sizeof(sd_hd)))
++        if (!pos_io(cache, &sd_hd, sizeof(sd_hd), at, true))
+             goto fail;
+-        if (!write_raw(cache, sd->data, sd->size))
++        at += sizeof(sd_hd);
++        if (!pos_io(cache, sd->data, sd->size, at, true))
+             goto fail;
++        at += sd->size;
+     }
+ 
++    // Published only once the whole packet is in the file.
++    atomic_store(&cache->file_size, at);
+     return pos;
+ 
+ fail:
+-    // Reset file_size (try not to append crap forever).
+-    do_seek(cache, pos);
+-    cache->file_size = cache->file_pos;
++    // Stop here: what was half written past file_size is never read, and
++    // from now on packets stay in memory (one error, not one per packet).
++    cache->failed = true;
++    MP_ERR(cache, "The cache file stops growing; reading ahead in memory.\n");
+     return -1;
+ }
+ 
+ struct demux_packet *demux_cache_read(struct demux_cache *cache, uint64_t pos)
+ {
+-    if (!do_seek(cache, pos))
+-        return NULL;
+-
+     struct pkt_header hd;
+ 
+-    if (!read_raw(cache, &hd, sizeof(hd)))
++    if (!pos_io(cache, &hd, sizeof(hd), pos, false))
+         return NULL;
++    pos += sizeof(hd);
+ 
+     struct demux_packet *dp = new_demux_packet(cache->packet_pool, hd.data_len);
+     if (!dp)
+         goto fail;
+ 
+-    if (!read_raw(cache, dp->buffer, dp->len))
++    if (!pos_io(cache, dp->buffer, dp->len, pos, false))
+         goto fail;
++    pos += dp->len;
+ 
+     dp->avpacket->flags = hd.av_flags;
+ 
+     for (uint32_t n = 0; n < hd.num_sd; n++) {
+         struct sd_header sd_hd;
+ 
+-        if (!read_raw(cache, &sd_hd, sizeof(sd_hd)))
++        if (!pos_io(cache, &sd_hd, sizeof(sd_hd), pos, false))
+             goto fail;
++        pos += sizeof(sd_hd);
+ 
+         if (sd_hd.len > INT_MAX)
+             goto fail;
+@@ -320,8 +317,9 @@ struct demux_packet *demux_cache_read(struct demux_cache *cache, uint64_t pos)
+         if (!sd)
+             goto fail;
+ 
+-        if (!read_raw(cache, sd, sd_hd.len))
++        if (!pos_io(cache, sd, sd_hd.len, pos, false))
+             goto fail;
++        pos += sd_hd.len;
+     }
+ 
+     return dp;
+diff --git a/demux/demux.c b/demux/demux.c
+index 296993b..3622444 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -202,6 +202,10 @@ struct demux_internal {
+     int events;
+ 
+     struct demux_cache *cache;
++    // Pluet: the packet read_packet() has just written to the cache file
++    // outside the lock, and where (add_packet_locked() takes it from here).
++    struct demux_packet *cache_written;
++    int64_t cache_written_pos;
+ 
+     bool warned_queue_overflow;
+     bool eof;                   // whether we're in EOF state
+@@ -401,6 +405,10 @@ struct demux_stream {
+ 
+     // demuxer state
+     bool selected;          // user wants packets from this stream
++    // Pluet: goes up whenever the reader's place is set anew (a seek, a
++    // track switch), so a packet read from the cache file outside the lock
++    // (dequeue_packet) is known to be stale by the time the lock is back.
++    uint64_t reader_gen;
+     bool eager;             // try to keep at least 1 packet queued
+                             // if false, this stream is disabled, or passively
+                             // read (like subtitles)
+@@ -832,6 +840,7 @@ static void free_empty_cached_ranges(struct demux_internal *in)
+ 
+ static void ds_clear_reader_queue_state(struct demux_stream *ds)
+ {
++    ds->reader_gen++;
+     ds->reader_head = NULL;
+     ds->eof = false;
+     ds->need_wakeup = true;
+@@ -2208,13 +2217,17 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+ 
+     record_packet(in, dp);
+ 
+-    if (in->cache && in->d_user->opts->disk_cache && !dp->is_wrapped_avframe) {
+-        int64_t pos = demux_cache_write(in->cache, dp);
+-        if (pos >= 0) {
+-            demux_packet_unref_contents(dp);
+-            dp->is_cached = true;
+-            dp->cached_data.pos = pos;
+-        }
++    // Pluet: the packet is already in the cache file, written by
++    // read_packet() before it took the lock (writing here, under the lock,
++    // held up every reader of every stream for each write: on a slow
++    // storage, at the connection's full speed, the decoder starved). Any
++    // other packet (closed captions from the decoder) stays in memory.
++    if (dp == in->cache_written && in->cache_written_pos >= 0 &&
++        in->cache && in->d_user->opts->disk_cache)
++    {
++        demux_packet_unref_contents(dp);
++        dp->is_cached = true;
++        dp->cached_data.pos = in->cache_written_pos;
+     }
+ 
+     queue->correct_pos &= dp->pos >= 0 && dp->pos > queue->last_pos;
+@@ -2435,12 +2448,26 @@ static bool read_packet(struct demux_internal *in)
+     if (demux->desc->read_packet && !demux_read_interrupted(demux))
+         eof = !demux->desc->read_packet(demux, &pkt);
+ 
++    // Pluet: into the cache file here, still outside the lock, so the
++    // storage never holds up a reader. Only this thread creates, writes and
++    // (at shutdown) frees in->cache and updates the options, so both are
++    // safe to read here. If the packet is then dropped (a refresh after a
++    // seek), its bytes in the file are never read: the file only grows, as
++    // before.
++    int64_t cache_pos = -1;
++    if (pkt && pkt->len && in->cache && in->d_user->opts->disk_cache &&
++        !pkt->is_wrapped_avframe)
++        cache_pos = demux_cache_write(in->cache, pkt);
++
+     mp_mutex_lock(&in->lock);
+     update_cache(in);
+ 
+     if (pkt) {
+         mp_assert(pkt->stream >= 0 && pkt->stream < in->num_streams);
++        in->cache_written = pkt;
++        in->cache_written_pos = cache_pos;
+         add_packet_locked(in->streams[pkt->stream], pkt);
++        in->cache_written = NULL;
+     }
+ 
+     if (!in->seeking) {
+@@ -2899,7 +2926,39 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
+ 
+     struct demux_packet *pkt = advance_reader_head(ds);
+     mp_assert(pkt);
+-    pkt = read_packet_from_cache(in, pkt);
++    if (pkt->is_cached && !in->back_demuxing) {
++        // Pluet: a packet in the cache file is read with the lock let go,
++        // so the storage never holds up the demuxer thread or the other
++        // streams' readers while it reads. What is at that place in the file
++        // never changes once written (the file only grows), and nothing
++        // here frees the cache while a reader is in here, so only the
++        // packet's own attributes are kept across, and the read is thrown
++        // away if the reader's place was set anew meanwhile (reader_gen; a
++        // seek or a track switch, which also asks for a wakeup). Backward
++        // playback keeps the read under the lock: it counts packets as it
++        // goes.
++        struct demux_packet meta = {0};
++        demux_packet_copy_attribs(&meta, pkt);
++        uint64_t pos = pkt->cached_data.pos;
++        uint64_t gen = ds->reader_gen;
++        struct demux_cache *cache = in->cache;
++        mp_assert(cache);
++        mp_mutex_unlock(&in->lock);
++        struct demux_packet *read = demux_cache_read(cache, pos);
++        mp_mutex_lock(&in->lock);
++        if (ds->reader_gen != gen) {
++            talloc_free(read);
++            return 0;
++        }
++        if (!read) {
++            MP_ERR(in, "Failed to retrieve packet from cache.\n");
++            return 0;
++        }
++        demux_packet_copy_attribs(read, &meta);
++        pkt = read;
++    } else {
++        pkt = read_packet_from_cache(in, pkt);
++    }
+     if (!pkt)
+         return 0;
+     ds->lazy_eof = false;
+@@ -4014,6 +4073,7 @@ static void execute_cache_seek(struct demux_internal *in,
+         struct demux_queue *queue = range->streams[n];
+ 
+         struct demux_packet *target = find_seek_target(queue, pts, flags);
++        ds->reader_gen++;
+         ds->reader_head = target;
+         ds->skip_to_keyframe = !target;
+         if (ds->reader_head)

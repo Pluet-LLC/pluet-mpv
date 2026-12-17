@@ -317,3 +317,7 @@
 # largest offset, or chunks over 1 GiB) is read through the one connection
 # (test_http_parallel.sh, test 20).
 0419-http-parallel-a-resource-too-large-for-chunk-numbers-is-read-through-one-connection.patch
+# The demuxer's cache file is written and read outside the demuxer lock,
+# so a fill at any speed onto any storage never holds up a decoder
+# (test_demux_cache_writer.sh).
+0420-demux-the-cache-file-is-written-and-read-outside-the-demuxer-lock.patch

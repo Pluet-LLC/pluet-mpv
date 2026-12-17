@@ -132,6 +132,9 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_demux_hysteresis.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_stream_failed.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_player_stream_failed.sh', str(dest)], check=True)
+                # 0420 (series.apple, .linux, .windows): the cache file
+                # written and read outside the demuxer lock.
+                subprocess.run(['bash', 'scripts/test_demux_cache_writer.sh', str(dest)], check=True)
               if component == 'mpv' and group in ('linux', 'windows'):
                 # 0025/0306/0373: the hwdec error recovery and the decoder
                 # that takes over, as these series have them.

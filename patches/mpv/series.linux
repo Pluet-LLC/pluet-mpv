@@ -14,3 +14,7 @@
 # 64 MiB of packets kept for the decoder that takes over; the defaults by
 # platform (here 0373's: one keyframe, 2 seconds) (test_hwdec_recovery.sh).
 0411-vd-lavc-apple-hwdec-recovery-defaults-and-64-mib-kept.patch
+# The demuxer's cache file is written and read outside the demuxer lock,
+# so a fill at any speed onto any storage never holds up a decoder
+# (test_demux_cache_writer.sh).
+0420-demux-the-cache-file-is-written-and-read-outside-the-demuxer-lock.patch
