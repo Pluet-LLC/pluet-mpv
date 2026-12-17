@@ -1,5 +1,7 @@
 // Built and run by test_demux_cache_writer.sh against a libmpv with patch 0420.
 // Shared bits of the cache-writer harnesses (libmpv client API).
+// clock_gettime, CLOCK_MONOTONIC, SIGXFSZ and RLIMIT_FSIZE under -std=c11 on glibc.
+#define _GNU_SOURCE
 #include <mpv/client.h>
 #include <stdio.h>
 #include <stdlib.h>
