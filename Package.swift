@@ -33,6 +33,11 @@ let package = Package(
                 .linkedFramework("AppKit", .when(platforms: [.macOS])),
                 .linkedFramework("UIKit", .when(platforms: [.iOS, .tvOS])),
                 .linkedFramework("CoreAudio"),
+                // libmpv's spatial bridge uses CoreMedia's Swift overlay (CMTime's operators). From the
+                // 27 SDKs the overlay is part of CoreMedia.framework and the bridge, built with them,
+                // autolinks no libswiftCoreMedia; an app built with an earlier SDK finds those symbols
+                // only there. In the 27 SDKs this library re-exports CoreMedia, so it costs nothing.
+                .linkedLibrary("swiftCoreMedia"),
             ]
         ),
         .target(
