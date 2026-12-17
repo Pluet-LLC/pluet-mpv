@@ -347,9 +347,21 @@ int main(void)
               "keeps what the renderer holds (%d of %d buffers)", s.count, paused.count);
         CHECK(anchors == anchors_then + 1 && NEAR(anchor_ns, s.p.pcm_sched_at + paused.p.end_time_av - paused.time),
               "tells the core when that ends");
-        sleep_ms(300);
+        // The renderer is asked for more once what it holds is under the
+        // lookahead (macOS: max-lookahead 0.5 s, the feed timer set for half
+        // that, with 50 ms leeway): about 250 to 300 ms after this start, and
+        // on a busy machine later. Waited for until the sound held runs out,
+        // which is when a read is late (the sound would stop).
+        int64_t held_ns = s.p.end_time_av - s.clock;
+        while (reads == reads_then && mp_time_ns() - t < held_ns)
+            sleep_ms(5);
+        int64_t read_after = mp_time_ns() - t;
+        if (read_after < MS(300))
+            sleep_ms((int)((MS(300) - read_after) / MS(1)));
         s = look(ao);
-        CHECK(reads > reads_then && s.contiguous, "and the new sound follows it without lying over it");
+        CHECK(reads > reads_then && read_after < held_ns && s.contiguous,
+              "and the new sound follows it without lying over it (read %.0f ms after the start, "
+              "%.0f ms held)", read_after / 1e6, held_ns / 1e6);
         CHECK(logged(NULL) == 0, "nothing warned so far");
 
         // The output changes: the system tells of it twice. The clock stops,
