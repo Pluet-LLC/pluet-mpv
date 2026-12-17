@@ -302,16 +302,24 @@ int main(void)
               "the clock went on when it was set to (%.1f ms off)",
               ((s.time - paused.time) - (s.mp - sched_at)) / 1e6);
 
-        // A pause while the clock's start is still ahead.
-        core_paused = true;
-        audio_out_avfoundation.set_pause(ao, true);
-        paused = look(ao);
-        core_paused = false;
-        audio_out_avfoundation.set_pause(ao, false);
-        sleep_ms(30);
-        core_paused = true;
-        audio_out_avfoundation.set_pause(ao, true);
-        s = look(ao);
+        // A pause while the clock's start is still ahead. The pause comes
+        // 30 ms after the resume, well inside the 100 ms ahead; on a busy
+        // machine (a shared CI runner) the sleep can last past the start,
+        // and then this is not the case being checked: it is done again.
+        for (int tries = 0;; tries++) {
+            core_paused = true;
+            audio_out_avfoundation.set_pause(ao, true);
+            paused = look(ao);
+            core_paused = false;
+            int64_t resumed = mp_time_ns();
+            audio_out_avfoundation.set_pause(ao, false);
+            sleep_ms(30);
+            core_paused = true;
+            audio_out_avfoundation.set_pause(ao, true);
+            s = look(ao);
+            if (mp_time_ns() - resumed < ahead - MS(10) || tries == 20)
+                break;
+        }
         CHECK(!s.p.pcm_running && !s.p.pcm_sched_at && s.time == paused.time && s.clock == s.time,
               "a pause before the clock started leaves it where it stood");
         // The start it was set for comes and goes: the pause took it back,
