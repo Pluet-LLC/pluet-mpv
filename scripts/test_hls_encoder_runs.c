@@ -359,22 +359,26 @@ static int64_t mem_seek(void *opaque, int64_t offset, int whence)
 }
 static int io_open(AVFormatContext *s, AVIOContext **pb, const char *url, int flags, AVDictionary **opts)
 {
-    struct mem *m = av_mallocz(sizeof(*m));
     const char *name = strrchr(url, '/') ? strrchr(url, '/') + 1 : url;
     int size = 4096;
+    struct mem *m;
     uint8_t *buf;
 
+    // (Before anything is allocated: an open refused while the read is
+    // broken off has no io_close to free it.)
     if (interrupted)
         return AVERROR_EXIT;
+    if (!(m = av_mallocz(sizeof(*m))))
+        die("out of memory");
     m->data = serve(url, &m->len);
     if (break_at >= 0 && atoi(name) == break_at && strcmp(name, "init.mp4")) {
         // In what is read to place it, or after: as the demuxer opens again
         m->breaks = break_late ? moof_end(m->data, m->len) : 1, break_at = -1;
         size = 16;
     }
-    buf = av_malloc(size);
-    *pb = avio_alloc_context(buf, size, 0, m, mem_read, NULL, mem_seek);
-    return *pb ? 0 : AVERROR(ENOMEM);
+    if (!(buf = av_malloc(size)) || !(*pb = avio_alloc_context(buf, size, 0, m, mem_read, NULL, mem_seek)))
+        die("out of memory");
+    return 0;
 }
 static int io_close(AVFormatContext *s, AVIOContext *pb)
 {
