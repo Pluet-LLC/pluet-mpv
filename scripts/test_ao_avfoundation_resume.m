@@ -306,22 +306,34 @@ int main(void)
         // 30 ms after the resume, well inside the 100 ms ahead; on a busy
         // machine (a shared CI runner) the sleep can last past the start,
         // and then this is not the case being checked: it is done again.
-        for (int tries = 0;; tries++) {
+        // Whether it came before the start is when the pause was made, set
+        // against the start the resume set: the synchronizer stops as of
+        // that moment, though setRate:0 returns only some 40 ms later (more
+        // on a busy machine), so the time after the pause says nothing of it.
+        int64_t pause_before_start = 0;
+        int tries = 0;
+        for (;; tries++) {
             core_paused = true;
             audio_out_avfoundation.set_pause(ao, true);
             paused = look(ao);
             core_paused = false;
-            int64_t resumed = mp_time_ns();
             audio_out_avfoundation.set_pause(ao, false);
+            int64_t start_at = look(ao).p.pcm_sched_at;
             sleep_ms(30);
             core_paused = true;
+            int64_t pause_at = mp_time_ns();
             audio_out_avfoundation.set_pause(ao, true);
             s = look(ao);
-            if (mp_time_ns() - resumed < ahead - MS(10) || tries == 20)
+            pause_before_start = start_at - pause_at;
+            if (pause_before_start >= MS(10) || tries == 20)
                 break;
         }
+        CHECK(pause_before_start >= MS(10),
+              "the pause is made before the clock's start (%.1f ms before it, %d tries)",
+              pause_before_start / 1e6, tries + 1);
         CHECK(!s.p.pcm_running && !s.p.pcm_sched_at && s.time == paused.time && s.clock == s.time,
-              "a pause before the clock started leaves it where it stood");
+              "a pause before the clock started leaves it where it stood (moved %.1f ms)",
+              (s.time - paused.time) / 1e6);
         // The start it was set for comes and goes: the pause took it back,
         // and the clock does not start by itself (nothing is played).
         sleep_ms(250);
