@@ -9,7 +9,10 @@ On 0318:
   restarted. It now counts as the server's limit only if that server sent
   bytes on another connection meanwhile, and one more connection is tried
   again after half a minute, and after twice as long each time that is
-  refused.
+  refused. Meanwhile is after the request was made, in the order the two
+  happened under the lock, not by the ms: a refusal often comes in the ms
+  it was asked in, and bytes from just before the request then counted
+  (test_http_parallel_refused.c).
 - The worker turned down asked again at once, for as long as another
   connection object existed (even one waiting to reconnect), and the waits
   after other failures ended with the next wakeup, of which a waiting reader
@@ -30,12 +33,12 @@ without bytes, now 4.2 (one connection: 11.1 and 5.1). A silent server of
 
 scripts/test_http_parallel.sh.
 ---
- stream/http_parallel.c | 111 +++++++++++++++++++++++++++++++++++++++++--------
+ stream/http_parallel.c | 119 +++++++++++++++++++++++++++++++++++++++++--------
  stream/stream_lavf.c   |   3 ++
- 2 files changed, 96 insertions(+), 18 deletions(-)
+ 2 files changed, 104 insertions(+), 18 deletions(-)
 
 diff --git a/stream/http_parallel.c b/stream/http_parallel.c
-index 72832cb..c3e80fe 100644
+index 72832cb..2d307dd 100644
 --- a/stream/http_parallel.c
 +++ b/stream/http_parallel.c
 @@ -29,9 +29,11 @@
@@ -66,7 +69,7 @@ index 72832cb..c3e80fe 100644
  
  struct chunk {
      int64_t index;      // -1: free
-@@ -84,6 +92,11 @@ struct worker {
+@@ -84,6 +92,13 @@ struct worker {
      int64_t chunk;
      bool open_ended;
      bool adopted;
@@ -75,10 +78,12 @@ index 72832cb..c3e80fe 100644
 +    int64_t received;
 +    int64_t not_before;
 +    int failures;       // in a row, for the backoff
++    // p->events when it last received bytes.
++    uint64_t received_event;
  };
  
  struct mp_http_parallel {
-@@ -99,8 +112,12 @@ struct mp_http_parallel {
+@@ -99,8 +114,16 @@ struct mp_http_parallel {
      int num_chunks;
      struct worker workers[MAX_CONNECTIONS];
      int num_workers;
@@ -89,10 +94,14 @@ index 72832cb..c3e80fe 100644
 +    int64_t raise_at, raise_after;
 +    // Since when the server has answered with errors only, or 0.
 +    int64_t busy_since;
++    // Counts the requests made and the reads that brought bytes, under the
++    // lock: what came after a request is told from what came before it, also
++    // within the ms it was made in (which now_ms() cannot).
++    uint64_t events;
      bool threads_started[MAX_CONNECTIONS];
  
      int64_t pos;
-@@ -154,6 +171,36 @@ static void timed_wait(struct mp_http_parallel *p, int64_t ms)
+@@ -154,6 +177,36 @@ static void timed_wait(struct mp_http_parallel *p, int64_t ms)
      pthread_cond_timedwait(&p->wakeup, &p->lock, &ts);
  }
  
@@ -129,7 +138,7 @@ index 72832cb..c3e80fe 100644
  static int64_t num_chunks_total(struct mp_http_parallel *p)
  {
      return (p->params.size + p->chunk_size - 1) / p->chunk_size;
-@@ -233,7 +280,12 @@ static struct chunk *slot_for(struct mp_http_parallel *p, int64_t index)
+@@ -233,7 +286,12 @@ static struct chunk *slot_for(struct mp_http_parallel *p, int64_t index)
  static struct chunk *pick(struct worker *w)
  {
      struct mp_http_parallel *p = w->p;
@@ -143,25 +152,28 @@ index 72832cb..c3e80fe 100644
          return NULL;
      int64_t first, last;
      window(p, &first, &last);
-@@ -367,6 +419,7 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -366,7 +424,9 @@ static void fetch(struct worker *w, struct chunk *c)
+         if (w->avio && w->pos == start && w->reply_end > reply_end)
              reply_end = w->reply_end;
          w->reply_end = reply_end;
++        uint64_t asked_event = ++p->events;
          pthread_mutex_unlock(&p->lock);
 +        int64_t asked = now_ms();
          int err = connect_at(w, start, open_ended ? 0 : end);
          pthread_mutex_lock(&p->lock);
          w->open_ended = err >= 0 && open_ended;
-@@ -384,6 +437,9 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -384,6 +444,10 @@ static void fetch(struct worker *w, struct chunk *c)
              w->pos += r;
              c->filled += r;
              p->stats.bytes += r;
 +            w->received = now_ms();
++            w->received_event = ++p->events;
 +            w->failures = 0;
 +            p->busy_since = 0;
              bool stop = w->abort || p->closing;
              pthread_cond_broadcast(&p->wakeup);
              pthread_mutex_unlock(&p->lock);
-@@ -402,7 +458,8 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -402,7 +466,8 @@ static void fetch(struct worker *w, struct chunk *c)
              break;
          }
          // The connection failed: retry on a new one, with backoff. A server
@@ -171,7 +183,7 @@ index 72832cb..c3e80fe 100644
          pthread_mutex_unlock(&p->lock);
          close_connection(w);
          pthread_mutex_lock(&p->lock);
-@@ -410,22 +467,36 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -410,22 +475,36 @@ static void fetch(struct worker *w, struct chunk *c)
          // at a seek): no new connection for it.
          if (!in_window(p, c->index))
              break;
@@ -188,7 +200,7 @@ index 72832cb..c3e80fe 100644
 +        for (int n = 0; n < p->num_workers; n++) {
 +            struct worker *o = &p->workers[n];
 +            working += o != w && o->avio;
-+            sending = sending || (o != w && o->avio && o->received >= asked);
++            sending = sending || (o != w && o->avio && o->received_event > asked_event);
 +        }
          if (got == 0 && working > 0) {
 -            // Refused while other connections work: the server has a limit.
@@ -219,7 +231,7 @@ index 72832cb..c3e80fe 100644
              logf_(p, AV_LOG_ERROR, "chunk at %lld failed: %s\n", (long long)start, av_err2str(err));
              c->failed = true;
              break;
-@@ -433,7 +504,8 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -433,7 +512,8 @@ static void fetch(struct worker *w, struct chunk *c)
          p->stats.retries++;
          logf_(p, AV_LOG_WARNING, "connection %d failed at %lld (%s), retrying\n", w->id + 1,
                (long long)(start + got), av_err2str(err));
@@ -229,7 +241,7 @@ index 72832cb..c3e80fe 100644
      }
      c->fetcher = -1;
      w->chunk = -1;
-@@ -592,6 +664,9 @@ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos)
+@@ -592,6 +672,9 @@ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos)
      if (pos != p->pos) {
          p->pos = pos;
          p->run_start = pos;

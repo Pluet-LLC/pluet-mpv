@@ -46,6 +46,14 @@ cc -O2 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compa
     "$build/libavformat/libavformat.a" "$build/libavcodec/libavcodec.a" "$build/libavutil/libavutil.a" \
     -lm -lpthread
 "$workdir/test-heard"
+# fetch() on a connection turned down in the ms it asked in (0333): bytes of
+# another connection count as sent meanwhile only when they came after the
+# request.
+cc -O2 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -pthread \
+    -I"$build" -I"$ffmpeg_dir" -I"$mpv_dir" -o "$workdir/test-refused" "$root/scripts/test_http_parallel_refused.c" \
+    "$build/libavformat/libavformat.a" "$build/libavcodec/libavcodec.a" "$build/libavutil/libavutil.a" \
+    -lm -lpthread
+perl -e 'alarm 60; exec @ARGV' "$workdir/test-refused"
 # The interrupt flags FFmpeg's I/O polls through these callbacks are left out
 # of the check. clang leaves the callbacks uninstrumented and reports without
 # symbols: on macOS the runtime symbolizes through atos, which can hang where

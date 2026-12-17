@@ -111,7 +111,7 @@ index d7379d6..f0b0398 100644
  
      if (!in->threading) {
 diff --git a/stream/http_parallel.c b/stream/http_parallel.c
-index afc263f..64ac3c6 100644
+index 7e30ead..2f041e2 100644
 --- a/stream/http_parallel.c
 +++ b/stream/http_parallel.c
 @@ -34,6 +34,18 @@
@@ -167,7 +167,7 @@ index afc263f..64ac3c6 100644
      bool read;          // the reader took bytes from it
      uint64_t used;      // LRU stamp
  };
-@@ -103,6 +133,14 @@ struct worker {
+@@ -105,6 +135,14 @@ struct worker {
      // the connection's interrupt callback.
      int64_t waiting_since;
      volatile int stalled;
@@ -182,7 +182,7 @@ index afc263f..64ac3c6 100644
  };
  
  struct mp_http_parallel {
-@@ -122,6 +160,8 @@ struct mp_http_parallel {
+@@ -124,6 +162,8 @@ struct mp_http_parallel {
      // down, and raised again by one at raise_at.
      int active_limit;
      int64_t raise_at, raise_after;
@@ -190,8 +190,8 @@ index afc263f..64ac3c6 100644
 +    int wanted;
      // Since when the server has answered with errors only, or 0.
      int64_t busy_since;
-     bool threads_started[MAX_CONNECTIONS];
-@@ -184,6 +224,44 @@ static int64_t now_ms(void)
+     // Counts the requests made and the reads that brought bytes, under the
+@@ -190,6 +230,44 @@ static int64_t now_ms(void)
      return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
  }
  
@@ -236,7 +236,7 @@ index afc263f..64ac3c6 100644
  // A worker's next request is at least this far from its failed one, whoever
  // wakes it up in between. Lock held.
  static void back_off(struct worker *w)
-@@ -200,6 +278,34 @@ static bool backing_off(struct worker *w)
+@@ -206,6 +284,34 @@ static bool backing_off(struct worker *w)
      return now_ms() < w->not_before;
  }
  
@@ -271,7 +271,7 @@ index afc263f..64ac3c6 100644
  // Gives up the requests that were sent nothing for read_timeout_ms. Run by
  // the reader while it waits for bytes: nobody misses any until then. Lock
  // held.
-@@ -210,9 +316,52 @@ static void check_stalls(struct mp_http_parallel *p)
+@@ -216,9 +322,52 @@ static void check_stalls(struct mp_http_parallel *p)
      int64_t now = now_ms();
      for (int n = 0; n < p->num_workers; n++) {
          struct worker *w = &p->workers[n];
@@ -326,7 +326,7 @@ index afc263f..64ac3c6 100644
          w->stalled = 1;
          // The connection taken over has the stream layer's callback.
          if (w->adopted && p->params.adopt_abort)
-@@ -220,36 +369,47 @@ static void check_stalls(struct mp_http_parallel *p)
+@@ -226,36 +375,47 @@ static void check_stalls(struct mp_http_parallel *p)
      }
  }
  
@@ -388,7 +388,7 @@ index afc263f..64ac3c6 100644
      if (*last > total - 1)
          *last = total - 1;
  }
-@@ -267,6 +427,8 @@ static void release_slot(struct mp_http_parallel *p, struct chunk *c)
+@@ -273,6 +433,8 @@ static void release_slot(struct mp_http_parallel *p, struct chunk *c)
          p->stats.wasted += c->filled - c->begin;
      c->index = -1;
      c->begin = c->filled = 0;
@@ -397,7 +397,7 @@ index afc263f..64ac3c6 100644
      c->failed = false;
      c->stalls = 0;
      c->read = false;
-@@ -312,7 +474,7 @@ static struct chunk *pick(struct worker *w)
+@@ -318,7 +480,7 @@ static struct chunk *pick(struct worker *w)
          p->raise_at = now_ms() + p->raise_after;
          logf_(p, AV_LOG_VERBOSE, "trying %d connections again\n", p->active_limit);
      }
@@ -406,7 +406,7 @@ index afc263f..64ac3c6 100644
          return NULL;
      // Playback is being stopped, or a read was cancelled: nothing is asked
      // for until that is over. A fetch that is cancelled comes straight back
-@@ -323,6 +485,15 @@ static struct chunk *pick(struct worker *w)
+@@ -329,6 +491,15 @@ static struct chunk *pick(struct worker *w)
          return NULL;
      int64_t first, last;
      window(p, &first, &last);
@@ -422,7 +422,7 @@ index afc263f..64ac3c6 100644
      int64_t best = -1;
      // The reader's own chunk starts where the reader is, unless what it has
      // reaches there.
-@@ -336,24 +507,67 @@ static struct chunk *pick(struct worker *w)
+@@ -342,24 +513,67 @@ static struct chunk *pick(struct worker *w)
      }
      for (int64_t i = first; i <= last; i++) {
          struct chunk *c = find_chunk(p, i);
@@ -500,7 +500,7 @@ index afc263f..64ac3c6 100644
          }
          if (others && w->pos != start)
              continue;
-@@ -452,41 +666,93 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -458,43 +672,95 @@ static void fetch(struct worker *w, struct chunk *c)
      while (c->filled < c->length && !p->closing && !w->abort) {
          int64_t base = c->index * p->chunk_size;
          int64_t start = base + c->filled, end = base + c->length;
@@ -548,6 +548,7 @@ index afc263f..64ac3c6 100644
 +        if (continued && w->reply_end > reply_end)
              reply_end = w->reply_end;
 -        w->reply_end = reply_end;
+         uint64_t asked_event = ++p->events;
          int64_t asked = now_ms();
 +        if (!continued) {
 +            w->asked = asked;
@@ -600,12 +601,13 @@ index afc263f..64ac3c6 100644
              c->filled += r;
              p->stats.bytes += r;
              w->received = now_ms();
+             w->received_event = ++p->events;
              w->waiting_since = w->received;
 +            w->answered = true;
              c->stalls = 0;
              w->failures = 0;
              p->busy_since = 0;
-@@ -498,6 +764,20 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -506,6 +772,20 @@ static void fetch(struct worker *w, struct chunk *c)
          }
          pthread_mutex_lock(&p->lock);
          w->waiting_since = 0;
@@ -626,7 +628,7 @@ index afc263f..64ac3c6 100644
          // Given up as silent (check_stalls()): a failure like the
          // connection's own timeout, though it reads as an interrupt.
          bool stalled = w->stalled && c->filled < c->length && !w->abort && !p->closing;
-@@ -534,6 +814,17 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -542,6 +822,17 @@ static void fetch(struct worker *w, struct chunk *c)
          // reader is told, rather than kept waiting for as long as connections
          // can be had.
          if (stalled) {
@@ -644,7 +646,7 @@ index afc263f..64ac3c6 100644
              if (++c->stalls >= 2) {
                  logf_(p, AV_LOG_ERROR, "chunk at %lld failed: no bytes for %lld ms, twice\n",
                        (long long)start, (long long)p->params.read_timeout_ms);
-@@ -585,7 +876,21 @@ static void fetch(struct worker *w, struct chunk *c)
+@@ -593,7 +884,21 @@ static void fetch(struct worker *w, struct chunk *c)
          while (backing_off(w) && !p->closing && !w->abort)
              timed_wait(p, 20);
      }
@@ -667,7 +669,7 @@ index afc263f..64ac3c6 100644
      w->chunk = -1;
      w->abort = 0;
      w->waiting_since = 0;
-@@ -611,7 +916,7 @@ static void *worker_thread(void *arg)
+@@ -619,7 +924,7 @@ static void *worker_thread(void *arg)
              continue;
          }
          // A connection beyond the server's limit is given back.
@@ -676,7 +678,7 @@ index afc263f..64ac3c6 100644
              pthread_mutex_unlock(&p->lock);
              close_connection(w);
              pthread_mutex_lock(&p->lock);
-@@ -636,14 +941,17 @@ struct mp_http_parallel *mp_http_parallel_create(const struct mp_http_parallel_p
+@@ -644,14 +949,17 @@ struct mp_http_parallel *mp_http_parallel_create(const struct mp_http_parallel_p
      p->chunk_size = params->chunk_size;
      p->num_workers = params->connections > MAX_CONNECTIONS ? MAX_CONNECTIONS : params->connections;
      p->active_limit = p->num_workers;
@@ -696,7 +698,7 @@ index afc263f..64ac3c6 100644
          p->chunks[n].data = malloc(p->chunk_size);
          if (!p->chunks[n].data)
              goto fail;
-@@ -661,7 +969,8 @@ struct mp_http_parallel *mp_http_parallel_create(const struct mp_http_parallel_p
+@@ -669,7 +977,8 @@ struct mp_http_parallel *mp_http_parallel_create(const struct mp_http_parallel_p
      // without this reader.
      if (params->adopt) {
          p->workers[0].avio = params->adopt;
@@ -706,7 +708,7 @@ index afc263f..64ac3c6 100644
          p->workers[0].reply_end = params->size;
          p->workers[0].adopted = true;
          p->workers[0].open_ended = true;
-@@ -771,7 +1080,11 @@ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos)
+@@ -779,7 +1088,11 @@ void mp_http_parallel_seek(struct mp_http_parallel *p, int64_t pos)
              struct worker *w = &p->workers[c->fetcher];
              if (own ? at < c->begin || at > c->filled + 262144 :
                        !in_window(p, c->index) && w->reply_end - w->pos > SHORT_SEEK)
@@ -718,7 +720,7 @@ index afc263f..64ac3c6 100644
          }
          pthread_cond_broadcast(&p->wakeup);
      }
-@@ -794,6 +1107,35 @@ void mp_http_parallel_retry(struct mp_http_parallel *p)
+@@ -802,6 +1115,35 @@ void mp_http_parallel_retry(struct mp_http_parallel *p)
      pthread_mutex_unlock(&p->lock);
  }
  
