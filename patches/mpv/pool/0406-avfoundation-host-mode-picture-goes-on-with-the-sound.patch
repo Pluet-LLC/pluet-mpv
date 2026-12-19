@@ -41,7 +41,7 @@ test_avf_host_clock.sh.
  3 files changed, 292 insertions(+), 5 deletions(-)
 
 diff --git a/video/out/vo.c b/video/out/vo.c
-index 71e9506..67b57f1 100644
+index 0ad7ea1..c812939 100644
 --- a/video/out/vo.c
 +++ b/video/out/vo.c
 @@ -175,6 +175,12 @@ struct vo_internal {
@@ -78,10 +78,10 @@ index 71e9506..67b57f1 100644
      if (r && next_pts >= 0) {
          // Don't show the frame too early - it would basically freeze the
          // display by disallowing OSD redrawing or VO interaction.
-@@ -1207,12 +1227,18 @@ static MP_THREAD_VOID vo_thread(void *ptr)
-         bool send_pause = in->paused != in->driver_paused;
-         in->driver_paused = in->paused;
-         bool vo_paused = in->driver_paused;
+@@ -1217,12 +1237,18 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+         bool vo_paused = in->paused;
+         bool send_pause = vo_paused != in->told_paused;
+         in->told_paused = vo_paused;
 +        // (Not across a pause or a resume the driver has not heard of.)
 +        bool send_plan = in->send_plan && in->plan_wanted && !send_pause;
 +        int64_t plan_pts = in->plan_pts;
@@ -97,7 +97,7 @@ index 71e9506..67b57f1 100644
          if (wait_until > now && redraw) {
              // Allow manual redraws at most at display fps.
              int64_t max_interval = in->vsync_interval > 1 ? in->vsync_interval : 0;
-@@ -1260,6 +1286,9 @@ void vo_set_paused(struct vo *vo, bool paused)
+@@ -1270,6 +1296,9 @@ void vo_set_paused(struct vo *vo, bool paused)
      mp_mutex_lock(&in->lock);
      if (in->paused != paused) {
          in->paused = paused;
@@ -107,7 +107,7 @@ index 71e9506..67b57f1 100644
          if (in->paused && in->dropped_frame) {
              in->request_redraw = true;
              wakeup_core(vo);
-@@ -1270,6 +1299,24 @@ void vo_set_paused(struct vo *vo, bool paused)
+@@ -1280,6 +1309,24 @@ void vo_set_paused(struct vo *vo, bool paused)
      mp_mutex_unlock(&in->lock);
  }
  
@@ -133,7 +133,7 @@ index 71e9506..67b57f1 100644
  {
      mp_mutex_lock(&vo->in->lock);
 diff --git a/video/out/vo.h b/video/out/vo.h
-index 7a99c11..e137e58 100644
+index 631f898..f0b4092 100644
 --- a/video/out/vo.h
 +++ b/video/out/vo.h
 @@ -63,6 +63,9 @@ enum mp_voctrl {
@@ -146,7 +146,7 @@ index 7a99c11..e137e58 100644
      /* signal a redraw occurred */
      VOCTRL_REDRAW,
  
-@@ -563,6 +566,7 @@ void vo_set_queue_params(struct vo *vo, int64_t offset_ns, int num_req_frames,
+@@ -562,6 +565,7 @@ void vo_set_queue_params(struct vo *vo, int64_t offset_ns, int num_req_frames,
  // the timer alone for target moves under 1 ms (or the slack, if less), which
  // the audio clock makes on most core wakeups. 0 disables.
  void vo_set_queue_slack(struct vo *vo, int64_t slack_ns);
@@ -155,10 +155,10 @@ index 7a99c11..e137e58 100644
  double vo_get_audio_speed_hint(struct vo *vo);
  void vo_set_audio_speed_applied(struct vo *vo, bool applied);
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
-index c6aff33..0ed07a6 100644
+index 50214b9..cf8cc61 100644
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
-@@ -2358,6 +2358,7 @@ static bool avf_rate_step_pending(int64_t at_host_ns, int64_t now_ns)
+@@ -2362,6 +2362,7 @@ static bool avf_rate_step_pending(int64_t at_host_ns, int64_t now_ns)
      int64_t stopped_ns;     // where it stands (timebase time)
      int64_t last_stamp_ns;  // the latest stamp handed over (timebase time; 0: none)
      bool fresh;             // no timed frame handed over since the start or a reset
@@ -166,7 +166,7 @@ index c6aff33..0ed07a6 100644
  };
  
  // How a frame is stamped.
-@@ -2410,9 +2411,64 @@ static void avf_host_clock_start(struct avf_host_clock *c, int64_t host_now_ns)
+@@ -2414,9 +2415,64 @@ static void avf_host_clock_start(struct avf_host_clock *c, int64_t host_now_ns)
      if (!c->stopped)
          return;
      c->stopped = false;
@@ -231,7 +231,7 @@ index c6aff33..0ed07a6 100644
  // A reset (now_ns: timebase time): the clock goes past the last stamp handed
  // over, if it is not there yet. Returns where it was moved to, 0: nowhere.
  static int64_t avf_host_clock_reset(struct avf_host_clock *c, int64_t now_ns)
-@@ -2851,6 +2907,16 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+@@ -2866,6 +2922,16 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
      // Where the frames handed over end (the last stamp plus its duration),
      // and that at the last resume, for the log.
      int64_t host_queue_end_ns, host_resume_end_ns;
@@ -248,7 +248,7 @@ index c6aff33..0ed07a6 100644
      // Host mode: frames stamped inside their refresh ("avf vsync snap"). The
      // refresh clock is an MPVDisplayRefreshClock (iOS/tvOS), made on the
      // first frame that wants it.
-@@ -3736,6 +3802,9 @@ static void reset_media_timing(struct priv *p)
+@@ -3743,6 +3809,9 @@ static void reset_media_timing(struct priv *p)
  // it back. Both run on mach_absolute_time, so an untouched timebase stays
  // within microseconds; only CoreMedia clamping or stopping it crosses this.
  #define AVF_HOST_TIMEBASE_TOLERANCE_NS MP_TIME_MS_TO_NS(5)
@@ -258,7 +258,7 @@ index c6aff33..0ed07a6 100644
  
  // --- avf host timebase drift (host-testable; keep freestanding) ---
  // Whether a host-mode timebase has left mp_time_ns(). before_ns and after_ns
-@@ -3843,10 +3912,106 @@ static void host_ring_push(struct priv *p, struct mp_image *img, int64_t stamp_n
+@@ -3850,10 +3919,106 @@ static void host_ring_push(struct priv *p, struct mp_image *img, int64_t stamp_n
      }
  }
  
@@ -365,7 +365,7 @@ index c6aff33..0ed07a6 100644
      if (c->stopped || !p->timebase)
          return;
      int64_t now = mp_time_ns() + c->shift_ns;
-@@ -3858,16 +4023,61 @@ static void host_clock_pause(struct vo *vo)
+@@ -3865,16 +4030,61 @@ static void host_clock_pause(struct vo *vo)
      p->host_step_pending = false;
  }
  
@@ -430,7 +430,7 @@ index c6aff33..0ed07a6 100644
  }
  
  static void host_clock_reset(struct vo *vo)
-@@ -3877,6 +4087,11 @@ static void host_clock_reset(struct vo *vo)
+@@ -3884,6 +4094,11 @@ static void host_clock_reset(struct vo *vo)
      host_ring_clear(p);
      p->host_step_pending = false;
      p->unsent_frame_id = 0;
@@ -442,7 +442,7 @@ index c6aff33..0ed07a6 100644
      p->host_queue_end_ns = p->host_resume_end_ns = 0;
      if (!p->timebase)
          return;
-@@ -4657,7 +4872,7 @@ static int64_t vsync_snap_frame(struct vo *vo, int64_t target_ns)
+@@ -4669,7 +4884,7 @@ static int64_t vsync_snap_frame(struct vo *vo, int64_t target_ns)
      // refresh at which its timebase (mp_time_ns() plus the offset) has
      // reached the stamp, so a refresh at V is a boundary at V + offset.
      // (Media mode passes host times it worked out from the timebase itself.)
@@ -451,7 +451,7 @@ index c6aff33..0ed07a6 100644
          (!p->vsync_tb_checked_ns ||
           now - p->vsync_tb_checked_ns >= MP_TIME_MS_TO_NS(1000)))
      {
-@@ -10644,6 +10859,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -10671,6 +10886,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      struct vo_frame host_frame = *frame;
      enum avf_host_frame host_kind = AVF_HOST_TIMED;
      if (p->presentation_host) {
@@ -461,7 +461,7 @@ index c6aff33..0ed07a6 100644
          // The frame a skip left out is not drawn again: the last one sent is.
          bool left_out = frame->frame_id && frame->frame_id == p->unsent_frame_id;
          if (left_out && p->host_ring_n) {
-@@ -10667,8 +10885,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -10694,8 +10912,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      }
  
      p->next_image = mp_image_new_ref(frame->current);
@@ -474,7 +474,7 @@ index c6aff33..0ed07a6 100644
  
      double pts = p->next_image->pts;
      if (pts == MP_NOPTS_VALUE)
-@@ -10728,6 +10949,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -10753,6 +10974,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
          }
          struct avf_host_clock *c = &p->host_clock;
          bool timed = frame->pts > 0 && !frame->redraw && !frame->still;
@@ -484,7 +484,7 @@ index c6aff33..0ed07a6 100644
          if (c->stopped && host_kind != AVF_HOST_TIMED) {
              // Shown now, or (a late subtitle for a frame still queued) right
              // after the newest frame.
-@@ -10736,6 +10960,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -10761,6 +10985,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
              } else {
                  p->next_host_stamp_ns = avf_host_clock_show(c, host_kind);
                  host_clock_apply(p);
@@ -494,7 +494,7 @@ index c6aff33..0ed07a6 100644
              }
              p->next_host_stamp_valid = true;
          } else if (!p->vsync_frame_unsent) {
-@@ -10762,6 +10989,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -10787,6 +11014,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
              }
          }
          p->host_step_pending = !c->stopped && frame->still && !frame->redraw;
@@ -502,7 +502,7 @@ index c6aff33..0ed07a6 100644
      }
      p->next_untimed = !(frame->pts > 0) || frame->redraw || frame->still ||
                        p->next_host_stamp_valid || p->vsync_paused;
-@@ -10963,6 +11191,7 @@ static void uninit(struct vo *vo)
+@@ -10988,6 +11216,7 @@ static void uninit(struct vo *vo)
          p->ready_queue = NULL;
      }
      rate_switch_cancel(p);
@@ -510,7 +510,7 @@ index c6aff33..0ed07a6 100644
      if (p->rate_queue) {
          dispatch_release(p->rate_queue);
          p->rate_queue = NULL;
-@@ -11099,6 +11328,13 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -11124,6 +11353,13 @@ static int control(struct vo *vo, uint32_t request, void *data)
          }
          ahead_set_paused(p, false);
          return VO_TRUE;

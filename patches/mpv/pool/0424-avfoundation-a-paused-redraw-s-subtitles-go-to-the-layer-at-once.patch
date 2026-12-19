@@ -31,10 +31,10 @@ at all. Problem as found by Plezy's engine (edde746/mpv-build 2e83c4e) in
 iOS simulator screenshots.
 ---
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
-index a94acef..00b36c2 100644
+index 7b9492f..d98ed04 100644
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
-@@ -2962,6 +2962,9 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+@@ -2977,6 +2977,9 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
      int64_t next_host_stamp_ns;
      // The frame flip_page has is shown at once (no time to be ready by).
      bool next_untimed;
@@ -44,7 +44,7 @@ index a94acef..00b36c2 100644
      // The last frame drawn was a frame step's: a pause shows it.
      bool host_step_pending;
      // The frame a skip left out last (vo_frame.frame_id; 0: none).
-@@ -9240,6 +9243,23 @@ static void prime_osd_layer(struct vo *vo)
+@@ -9252,6 +9255,23 @@ static void prime_osd_layer(struct vo *vo)
  // hands the layer's video receiver an empty configuration on every seek,
  // and on macOS 27 tearing receivers down on a visible layer can wedge the
  // display (AVF_LAYER_RETIRE_DELAY_NS). A transparent sample looks the same.
@@ -68,7 +68,7 @@ index a94acef..00b36c2 100644
  static void clear_osd_layer(struct vo *vo)
  {
      struct priv *p = vo->priv;
-@@ -9257,16 +9277,42 @@ static void clear_osd_layer(struct vo *vo)
+@@ -9269,16 +9289,42 @@ static void clear_osd_layer(struct vo *vo)
      CVPixelBufferRef pixbuf = create_empty_osd_pixel_buffer(vo);
      if (!pixbuf)
          return;
@@ -120,7 +120,7 @@ index a94acef..00b36c2 100644
  }
  
  // Callback for osd_draw - renders subtitle bitmaps
-@@ -10869,10 +10915,15 @@ static void flip_page(struct vo *vo)
+@@ -10896,10 +10942,15 @@ static void flip_page(struct vo *vo)
              p->rec_cur->make_us = (int32_t)((mp_time_ns() - t) / 1000);
  
          int64_t osd_pts_ns = sample_presentation_pts_ns(p);
@@ -138,15 +138,15 @@ index a94acef..00b36c2 100644
  
          // A snapped frame waits for its point of the refresh, with its OSD
          // and video samples made, so that what goes to the layer goes there
-@@ -10984,6 +11035,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
-     p->next_restart = false;
+@@ -11011,6 +11062,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     p->rejoin.this_frame = false;
      p->next_host_stamp_valid = false;
      p->next_untimed = false;
 +    p->next_osd_at_once = false;
      if (!frame->current || (frame->repeat && !frame->redraw)) {
          p->next_pts = MP_NOPTS_VALUE;
          p->next_present_host_ns = mp_time_ns();
-@@ -11131,6 +11183,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -11156,6 +11208,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      }
      p->next_untimed = !(frame->pts > 0) || frame->redraw || frame->still ||
                        p->next_host_stamp_valid || p->vsync_paused;

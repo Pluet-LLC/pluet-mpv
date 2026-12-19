@@ -18,7 +18,7 @@ pause or a seek.
  1 file changed, 34 insertions(+), 1 deletion(-)
 
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
-index 8a1f64d..abf2599 100644
+index 17f3d11..50214b9 100644
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
 @@ -50,6 +50,16 @@
@@ -38,7 +38,7 @@ index 8a1f64d..abf2599 100644
  #include <unistd.h>
  #include <pthread/qos.h>
  #import <IOSurface/IOSurfaceRef.h>
-@@ -8242,7 +8252,7 @@ - (instancetype)init
+@@ -8254,7 +8264,7 @@ - (instancetype)init
  static bool subref_on(struct vo *vo)
  {
      struct priv *p = vo->priv;
@@ -47,7 +47,7 @@ index 8a1f64d..abf2599 100644
             p->displayLayer && p->osdLayer;
  }
  
-@@ -8288,6 +8298,8 @@ static int64_t subref_stamp(CMSampleBufferRef buf)
+@@ -8300,6 +8310,8 @@ static int64_t subref_stamp(CMSampleBufferRef buf)
  static void subref_model(struct vo *vo, const struct avf_subref_entry *v,
                           struct avf_subref_entry *o)
  {
@@ -56,7 +56,7 @@ index 8a1f64d..abf2599 100644
      struct priv *p = vo->priv;
      o->modeled = true;
      int64_t vsync = 0;
-@@ -8325,6 +8337,8 @@ static void subref_model(struct vo *vo, const struct avf_subref_entry *v,
+@@ -8337,6 +8349,8 @@ static void subref_model(struct vo *vo, const struct avf_subref_entry *v,
  // The video layer was handed buf.
  static void subref_note_video(struct vo *vo, CMSampleBufferRef buf)
  {
@@ -65,7 +65,7 @@ index 8a1f64d..abf2599 100644
      struct priv *p = vo->priv;
      struct avf_subref *sr = &p->subref;
      if (!subref_on(vo))
-@@ -8364,6 +8378,8 @@ static void subref_note_video(struct vo *vo, CMSampleBufferRef buf)
+@@ -8376,6 +8390,8 @@ static void subref_note_video(struct vo *vo, CMSampleBufferRef buf)
  static void subref_note_osd(struct vo *vo, CMSampleBufferRef buf, bool enqueued,
                              bool wants_flush)
  {
@@ -74,7 +74,7 @@ index 8a1f64d..abf2599 100644
      struct priv *p = vo->priv;
      struct avf_subref *sr = &p->subref;
      if (!subref_on(vo))
-@@ -8395,6 +8411,8 @@ static void subref_note_osd(struct vo *vo, CMSampleBufferRef buf, bool enqueued,
+@@ -8407,6 +8423,8 @@ static void subref_note_osd(struct vo *vo, CMSampleBufferRef buf, bool enqueued,
  // Judge what a look saw: which frame and which subtitle the layers showed.
  static void subref_judge_look(struct vo *vo, const struct avf_subref_seen *seen)
  {
@@ -83,7 +83,7 @@ index 8a1f64d..abf2599 100644
      struct priv *p = vo->priv;
      struct avf_subref *sr = &p->subref;
      const int64_t now = seen->at_ns;
-@@ -8473,6 +8491,8 @@ static void subref_judge_look(struct vo *vo, const struct avf_subref_seen *seen)
+@@ -8485,6 +8503,8 @@ static void subref_judge_look(struct vo *vo, const struct avf_subref_seen *seen)
  // is done, and ask for the next (one at a time).
  static void subref_look(struct vo *vo)
  {
@@ -92,7 +92,7 @@ index 8a1f64d..abf2599 100644
      struct priv *p = vo->priv;
      struct avf_subref *sr = &p->subref;
      if (!subref_on(vo))
-@@ -8551,6 +8571,8 @@ static void subref_tag(struct priv *p, char *buf, size_t size)
+@@ -8563,6 +8583,8 @@ static void subref_tag(struct priv *p, char *buf, size_t size)
  // The switches, in words: at a VO's first frame and whenever one changes.
  static void subref_switches(struct vo *vo, const char *why)
  {
@@ -101,7 +101,7 @@ index 8a1f64d..abf2599 100644
      struct priv *p = vo->priv;
      if (!mp_msg_test(vo->log, MSGL_V))
          return;
-@@ -8621,6 +8643,8 @@ static void subref_fmt_video(const struct avf_subref_tally *t, char *buf, size_t
+@@ -8633,6 +8655,8 @@ static void subref_fmt_video(const struct avf_subref_tally *t, char *buf, size_t
  // session's worst.
  static void subref_end_stretch(struct vo *vo, int64_t now, const char *why)
  {
@@ -110,7 +110,7 @@ index 8a1f64d..abf2599 100644
      struct priv *p = vo->priv;
      struct avf_subref *sr = &p->subref;
      if (!sr->stretch_on)
-@@ -8674,6 +8698,8 @@ static void subref_end_stretch(struct vo *vo, int64_t now, const char *why)
+@@ -8686,6 +8710,8 @@ static void subref_end_stretch(struct vo *vo, int64_t now, const char *why)
  // A start, a seek or an unpause: a stretch begins (and the one before ends).
  static void subref_start_stretch(struct vo *vo, const char *kind)
  {
@@ -119,7 +119,7 @@ index 8a1f64d..abf2599 100644
      struct priv *p = vo->priv;
      struct avf_subref *sr = &p->subref;
      if (!subref_on(vo))
-@@ -8690,6 +8716,8 @@ static void subref_start_stretch(struct vo *vo, const char *kind)
+@@ -8702,6 +8728,8 @@ static void subref_start_stretch(struct vo *vo, const char *kind)
  // A flush (seek, stop): what was queued and not yet shown never shows.
  static void subref_flushed(struct vo *vo)
  {
@@ -128,7 +128,7 @@ index 8a1f64d..abf2599 100644
      struct priv *p = vo->priv;
      struct avf_subref *sr = &p->subref;
      if (!p->timebase)
-@@ -8704,6 +8732,8 @@ static void subref_flushed(struct vo *vo)
+@@ -8716,6 +8744,8 @@ static void subref_flushed(struct vo *vo)
  // After each hand-over: the window's lines, and a stretch's end.
  static void subref_tick(struct vo *vo)
  {
@@ -137,7 +137,7 @@ index 8a1f64d..abf2599 100644
      struct priv *p = vo->priv;
      struct avf_subref *sr = &p->subref;
      if (!subref_on(vo))
-@@ -8747,6 +8777,8 @@ static void subref_tick(struct vo *vo)
+@@ -8759,6 +8789,8 @@ static void subref_tick(struct vo *vo)
  // the same counts.
  static void subref_session(struct vo *vo, const char *when)
  {
@@ -146,11 +146,11 @@ index 8a1f64d..abf2599 100644
      struct priv *p = vo->priv;
      struct avf_subref *sr = &p->subref;
      if (!mp_msg_test(vo->log, MSGL_V))
-@@ -11147,6 +11179,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -11172,6 +11204,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
      // the video and subtitle layers show, and log how often they were on
      // different refreshes (subref lines). -report: any change logs the session's line now (the
      // app sets it before closing the player).
 +    // (Both subref options: only in builds with MPV_AVF_SUBREF.)
      {"subref-look", OPT_BOOL(subref_look)},
-     // Upstream 0056 ported onto 0307 (default no: as before): the first
-     // timed frames after the start, a seek or a resume wait for their own
+     // Rejoin frames (default no): after the start, a seek or a resume, the
+     // first timed frames in host mode hold for their own subtitles and are

@@ -8,7 +8,7 @@
 #include <string.h>
 
 #include "avf_subref.inc"
-#include "avf_restart_stamp.inc"
+#include "avf_rejoin_stamp.inc"
 
 static int failures, checks;
 
@@ -128,16 +128,16 @@ int main(void)
     check(avf_subref_predict(3.5, 2.5, false), "different zones");
     check(!avf_subref_predict(4.0, 3.6, true), "both over: honoured");
 
-    // The restart stamp (0313): a refresh under 3.5 refreshes past the
+    // The rejoin stamp (0313): a refresh under 3.5 refreshes past the
     // hand-over moves on by whole refreshes; one past it stays.
     {
         int64_t vs = 0, st = 1 * P + P * 3 / 4;   // 75% into refresh 1
-        int64_t moved = avf_host_restart_stamp_ns(st, 0, vs, P);
-        check((moved - st) % P == 0 && moved > st, "restart: moved by whole refreshes");
+        int64_t moved = avf_rejoin_stamp_ns(st, 0, vs, P);
+        check((moved - st) % P == 0 && moved > st, "rejoin: moved by whole refreshes");
         int64_t refresh = moved + P - (moved % P);
-        check(refresh >= P * 7 / 2 && refresh - P < P * 7 / 2, "restart: first refresh past 3.5");
-        check(avf_host_restart_stamp_ns(10 * P + 1, 0, vs, P) == 10 * P + 1, "restart: far enough stays");
-        check(avf_host_restart_stamp_ns(st, 0, vs, 0) == st, "restart: no period, no change");
+        check(refresh >= P * 7 / 2 && refresh - P < P * 7 / 2, "rejoin: first refresh past 3.5");
+        check(avf_rejoin_stamp_ns(10 * P + 1, 0, vs, P) == 10 * P + 1, "rejoin: far enough stays");
+        check(avf_rejoin_stamp_ns(st, 0, vs, 0) == st, "rejoin: no period, no change");
     }
 
     printf("test_avf_subref: %d checks, %d failures\n", checks, failures);

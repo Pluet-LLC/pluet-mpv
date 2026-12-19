@@ -11,7 +11,9 @@ jobs:
   build:
     permissions:
       contents: write
-    runs-on: macos-15
+    # The SDK publish.yml builds with (macos-26): older SDKs leave out Core
+    # Video colour-space calls vo_avfoundation uses on iOS and Mac Catalyst.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 

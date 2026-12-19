@@ -34,10 +34,10 @@ queue lead.
  1 file changed, 239 insertions(+), 1 deletion(-)
 
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
-index 92bc891..8a1f64d 100644
+index d8a3354..17f3d11 100644
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
-@@ -2206,6 +2206,126 @@ static double avf_av_servo_update(struct avf_av_servo *v, double av_ms,
+@@ -2210,6 +2210,126 @@ static double avf_av_servo_update(struct avf_av_servo *v, double av_ms,
  }
  // --- end avf vsync snap ---
  
@@ -164,7 +164,7 @@ index 92bc891..8a1f64d 100644
  // --- avf host clock (host-testable; keep freestanding) ---
  // Host mode's timebase is mp_time_ns() plus a shift, and it stands still while
  // playback is paused. It ran on through a pause before: the frames handed over
-@@ -2956,6 +3076,17 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+@@ -2963,6 +3083,17 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
      double servo_integral;
      int64_t last_servo_eval_ns;
      struct avf_rate_est rate_est;
@@ -182,7 +182,7 @@ index 92bc891..8a1f64d 100644
  
      // Periodic presentation-pacing diagnostics (logged every ~5s)
      int64_t diag_window_start_ns;
-@@ -3553,8 +3684,24 @@ static int64_t sample_presentation_pts_ns(struct priv *p)
+@@ -3560,8 +3691,24 @@ static int64_t sample_presentation_pts_ns(struct priv *p)
      return current_media_time_ns(p);
  }
  
@@ -207,7 +207,7 @@ index 92bc891..8a1f64d 100644
      p->next_present_host_ns = 0;
      p->next_media_stamp_valid = false;
      p->next_media_pts_ns = 0;
-@@ -5112,7 +5259,7 @@ static void vsync_snap_media_frame(struct vo *vo)
+@@ -5124,7 +5271,7 @@ static void vsync_snap_media_frame(struct vo *vo)
      struct priv *p = vo->priv;
      double rate = p->timebase_applied_rate;
      if (!p->timebase || !p->timebase_anchor_valid || p->playback_paused ||
@@ -216,7 +216,7 @@ index 92bc891..8a1f64d 100644
      {
          avf_vsync_snap_unlock(&p->vsync_snap);
          p->vsync_stats.have_prev = false;
-@@ -5131,6 +5278,54 @@ static void vsync_snap_media_frame(struct vo *vo)
+@@ -5143,6 +5290,54 @@ static void vsync_snap_media_frame(struct vo *vo)
      }
  }
  
@@ -271,7 +271,7 @@ index 92bc891..8a1f64d 100644
  static void update_media_timebase_for_frame(struct vo *vo)
  {
      struct priv *p = vo->priv;
-@@ -5143,6 +5338,25 @@ static void update_media_timebase_for_frame(struct vo *vo)
+@@ -5155,6 +5350,25 @@ static void update_media_timebase_for_frame(struct vo *vo)
          : now;
      int64_t media_pts_ns = p->next_media_pts_ns;
  
@@ -297,7 +297,7 @@ index 92bc891..8a1f64d 100644
      double rate = p->timebase_rate > 0.0 ? p->timebase_rate : 1.0;
      bool rate_changed = false;
      if (p->next_timebase_rate_valid && !p->playback_paused &&
-@@ -5222,6 +5436,8 @@ static void set_media_timebase_paused(struct vo *vo, bool paused)
+@@ -5234,6 +5448,8 @@ static void set_media_timebase_paused(struct vo *vo, bool paused)
      if (!p->timebase)
          return;
      p->playback_paused = paused;
@@ -306,7 +306,7 @@ index 92bc891..8a1f64d 100644
  
      if (paused) {
          CMTime media_time = CMTimebaseGetTime(p->timebase);
-@@ -5323,6 +5539,7 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+@@ -5335,6 +5551,7 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
      p->not_ready_drop_count = 0;
      p->last_not_ready_drop_ns = 0;
      p->last_video_enqueue_ns = 0;
@@ -314,17 +314,17 @@ index 92bc891..8a1f64d 100644
      p->timebase_anchor_valid = false;
      p->osd_change_id = 0;
      // The flush took the frames that were queued, and a layer that came back
-@@ -9695,6 +9912,9 @@ static int preinit(struct vo *vo)
+@@ -9722,6 +9939,9 @@ static int preinit(struct vo *vo)
      // the frames queued).
-     vo->pause_with_frame = p->opts->restart_frames || p->presentation_host;
-     restart_window(vo, "start");
+     vo->hear_pause_first = p->opts->rejoin_frames || p->presentation_host;
+     rejoin_begin(vo, "start");
 +    p->rate_queue = dispatch_queue_create("avfoundation rate",
 +        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
 +                                                QOS_CLASS_USER_INTERACTIVE, 0));
      p->ready_queue = dispatch_queue_create("avfoundation ready",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
                                                  QOS_CLASS_USER_INTERACTIVE, 0));
-@@ -10536,6 +10756,19 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -10561,6 +10781,19 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
              p->timebase_rate > 0.0 ? p->timebase_rate : 1.0,
              &p->next_timebase_rate);
      }
@@ -344,7 +344,7 @@ index 92bc891..8a1f64d 100644
      p->next_media_stamp_valid = false;
      if (!p->presentation_host && p->next_media_pts_valid && !frame->redraw &&
          !frame->still && p->opts->vsync_snap != AVF_VSYNC_SNAP_NO)
-@@ -10697,6 +10930,11 @@ static void uninit(struct vo *vo)
+@@ -10722,6 +10955,11 @@ static void uninit(struct vo *vo)
          dispatch_release(p->ready_queue);
          p->ready_queue = NULL;
      }

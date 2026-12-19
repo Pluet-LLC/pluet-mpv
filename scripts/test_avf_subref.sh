@@ -22,8 +22,8 @@ python3 "$root/scripts/extract.py" region "$source_dir/video/out/vo_avfoundation
     "$workdir/avf_subref.inc" --start "avf subtitle refresh match" \
     --require "avf_subref_judge"
 python3 "$root/scripts/extract.py" region "$source_dir/video/out/vo_avfoundation.m" \
-    "$workdir/avf_restart_stamp.inc" --start "avf restart stamp" \
-    --require "avf_host_restart_stamp_ns"
+    "$workdir/avf_rejoin_stamp.inc" --start "avf rejoin stamp" \
+    --require "avf_rejoin_stamp_ns"
 
 cc -O2 -std=c11 -Wall -Wextra -Werror -I"$workdir" \
     -o "$workdir/test" "$root/scripts/test_avf_subref.c"

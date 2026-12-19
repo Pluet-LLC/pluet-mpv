@@ -33,7 +33,7 @@ frames it handed over and has not seen replaced (at most 16; the layer holds
 their buffers that long anyway) to know which is up.
 
 vo.c tells the VO of a pause or a resume before the frame it draws
-(pause_with_frame, 0313's hook) in host mode too; --avfoundation-restart-frames
+(hear_pause_first, 0313's hook) in host mode too; --avfoundation-rejoin-frames
 itself stays off.
 
 The log says what cannot be checked without a device ("host clock: ..."):
@@ -49,10 +49,10 @@ lead, and paused seeks, redraws, late subtitles and frame steps.
  1 file changed, 370 insertions(+), 33 deletions(-)
 
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
-index 40e93cd..30eb3d1 100644
+index 98a80ff..1ebbeea 100644
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
-@@ -2167,6 +2167,146 @@ static double avf_av_servo_update(struct avf_av_servo *v, double av_ms,
+@@ -2171,6 +2171,146 @@ static double avf_av_servo_update(struct avf_av_servo *v, double av_ms,
  }
  // --- end avf vsync snap ---
  
@@ -199,7 +199,7 @@ index 40e93cd..30eb3d1 100644
  // Where in the refresh a set of instants fell: their mean offset past the
  // refresh instant and their spread around it, taken against the window's
  // first one so that a phase near the instant does not wrap.
-@@ -2499,8 +2639,24 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+@@ -2514,8 +2654,24 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
      double next_pts;
      CMTimebaseRef timebase;
      int64_t next_present_host_ns;
@@ -226,7 +226,7 @@ index 40e93cd..30eb3d1 100644
      // Host mode: frames stamped inside their refresh ("avf vsync snap"). The
      // refresh clock is an MPVDisplayRefreshClock (iOS/tvOS), made on the
      // first frame that wants it.
-@@ -3322,9 +3478,12 @@ static int64_t current_media_time_ns(struct priv *p)
+@@ -3329,9 +3485,12 @@ static int64_t current_media_time_ns(struct priv *p)
  // host mode, container media PTS in media mode.
  static int64_t sample_presentation_pts_ns(struct priv *p)
  {
@@ -242,7 +242,7 @@ index 40e93cd..30eb3d1 100644
      if (p->next_media_stamp_valid)
          return p->next_media_stamp_ns;
      return current_media_time_ns(p);
-@@ -3372,16 +3531,20 @@ static bool avf_host_timebase_drifted(int64_t before_ns, int64_t timebase_ns,
+@@ -3379,16 +3538,20 @@ static bool avf_host_timebase_drifted(int64_t before_ns, int64_t timebase_ns,
  }
  // --- end avf host timebase drift ---
  
@@ -270,7 +270,7 @@ index 40e93cd..30eb3d1 100644
      double rate = CMTimebaseGetRate(p->timebase);
      int64_t after_ns = mp_time_ns();
      if (!avf_host_timebase_drifted(before_ns, timebase_ns, after_ns, rate,
-@@ -3389,8 +3552,120 @@ static void reseed_host_timebase_if_drifted(struct priv *p)
+@@ -3396,8 +3559,120 @@ static void reseed_host_timebase_if_drifted(struct priv *p)
          return;
  
      int64_t now = mp_time_ns();
@@ -392,7 +392,7 @@ index 40e93cd..30eb3d1 100644
  }
  
  // --- avf host present stamp (host-testable; keep freestanding) ---
-@@ -4094,7 +4369,8 @@ static int64_t vsync_snap_frame(struct vo *vo, int64_t target_ns)
+@@ -4106,7 +4381,8 @@ static int64_t vsync_snap_frame(struct vo *vo, int64_t target_ns)
          int64_t before = mp_time_ns();
          int64_t tb = cm_time_to_ns(CMTimebaseGetTime(p->timebase));
          int64_t after = mp_time_ns();
@@ -402,16 +402,16 @@ index 40e93cd..30eb3d1 100644
          p->vsync_tb_checked_ns = now;
      }
      avf_phase_add(&st->prep, vsync_mod(now - vsync, period), period);
-@@ -5286,7 +5562,7 @@ static void update_avfoundation_options(struct vo *vo)
+@@ -5298,7 +5574,7 @@ static void update_avfoundation_options(struct vo *vo)
          old_after != p->opts->osd_after_video || old_ahead != p->opts->osd_slots_ahead ||
-         old_queue_lead_ms != p->opts->queue_lead_ms || old_restart != p->opts->restart_frames)
+         old_queue_lead_ms != p->opts->queue_lead_ms || old_rejoin != p->opts->rejoin_frames)
          subref_switches(vo, "changed");
--    vo->pause_with_frame = p->opts->restart_frames;
-+    vo->pause_with_frame = p->opts->restart_frames || p->presentation_host;
+-    vo->hear_pause_first = p->opts->rejoin_frames;
++    vo->hear_pause_first = p->opts->rejoin_frames || p->presentation_host;
  
      if (old_queue_lead_ms != p->opts->queue_lead_ms)
          vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1, 2);
-@@ -5415,7 +5691,8 @@ static void wait_for_renderer_ready(struct priv *p, AVSampleBufferDisplayLayer *
+@@ -5427,7 +5703,8 @@ static void wait_for_renderer_ready(struct priv *p, AVSampleBufferDisplayLayer *
      dispatch_release(ready);
  }
  
@@ -421,7 +421,7 @@ index 40e93cd..30eb3d1 100644
  {
      struct priv *p = vo->priv;
      if (display_layer_needs_recovery(p->displayLayer))
-@@ -5433,9 +5710,7 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+@@ -5445,9 +5722,7 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
      // rates the renderer's queue fills long before frames are due. Pace to
      // the drain rate by waiting until shortly before the deadline (#1484).
      int64_t start = mp_time_ns();
@@ -432,16 +432,16 @@ index 40e93cd..30eb3d1 100644
  
      if (give_up <= start) {
          MP_VERBOSE(vo, "Display layer not ready %.2f ms before PTS; dropping frame\n",
-@@ -8602,7 +8877,7 @@ static void restart_stamp(struct vo *vo)
-     if (moved == old)
+@@ -8630,7 +8905,7 @@ static void rejoin_restamp(struct vo *vo)
          return;
-     p->next_present_host_ns = moved;
--    p->last_host_present_ns = moved;
-+    p->host_clock.last_stamp_ns = moved + p->host_clock.shift_ns;
+     int64_t shift = stamp - was;
+     p->next_present_host_ns = stamp;
+-    p->last_host_present_ns = stamp;
++    p->host_clock.last_stamp_ns = stamp + p->host_clock.shift_ns;
      if (p->vsync_frame_snapped)
-         p->vsync_frame_stamp_ns += moved - old;
-     p->restart_moved++;
-@@ -9197,6 +9472,7 @@ static int preinit(struct vo *vo)
+         p->vsync_frame_stamp_ns += shift;
+     st->shifted++;
+@@ -9224,6 +9499,7 @@ static int preinit(struct vo *vo)
  
      p->presentation_host = p->opts->presentation == AVF_PRESENTATION_HOST;
      reset_media_timing(p);
@@ -449,19 +449,19 @@ index 40e93cd..30eb3d1 100644
      if (p->presentation_host) {
          // mp_time_ns() and the CoreMedia host clock advance together on
          // Apple platforms, so a rate-1.0 timebase seeded with mp_time makes
-@@ -9286,7 +9562,10 @@ static int preinit(struct vo *vo)
+@@ -9313,7 +9589,10 @@ static int preinit(struct vo *vo)
      });
      vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1, 2);
      vo_set_queue_slack(vo, MP_TIME_MS_TO_NS(p->opts->queue_slack_ms));
--    vo->pause_with_frame = p->opts->restart_frames;
+-    vo->hear_pause_first = p->opts->rejoin_frames;
 +    // Host mode stops its clock with a pause: the first frame after a
 +    // resume must not be drawn as if still paused (shown at once, ahead of
 +    // the frames queued).
-+    vo->pause_with_frame = p->opts->restart_frames || p->presentation_host;
-     restart_window(vo, "start");
++    vo->hear_pause_first = p->opts->rejoin_frames || p->presentation_host;
+     rejoin_begin(vo, "start");
      p->ready_queue = dispatch_queue_create("avfoundation ready",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
-@@ -9703,6 +9982,10 @@ static bool enqueue_video_sample(struct vo *vo, CMSampleBufferRef buf)
+@@ -9730,6 +10009,10 @@ static bool enqueue_video_sample(struct vo *vo, CMSampleBufferRef buf)
  
      sample_buffer_renderer_enqueue(p->displayLayer, buf);
      p->last_video_enqueue_ns = mp_time_ns();
@@ -472,7 +472,7 @@ index 40e93cd..30eb3d1 100644
      subref_note_video(vo, buf);
      return true;
  }
-@@ -9877,7 +10160,8 @@ static void flip_page(struct vo *vo)
+@@ -9904,7 +10187,8 @@ static void flip_page(struct vo *vo)
          int64_t ready_start = mp_time_ns();
          bool snapped = p->vsync_frame_snapped, handed = false;
          int64_t ready_wait = 0, hand_ns = 0;
@@ -482,16 +482,16 @@ index 40e93cd..30eb3d1 100644
              ready_wait = mp_time_ns() - ready_start;
              if (!p->presentation_host)
                  update_media_timebase_for_frame(vo);
-@@ -9959,6 +10243,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -9986,6 +10270,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
      mp_image_unrefp(&p->next_image);
  
-     p->next_restart = false;
+     p->rejoin.this_frame = false;
 +    p->next_host_stamp_valid = false;
 +    p->next_untimed = false;
      if (!frame->current || (frame->repeat && !frame->redraw)) {
          p->next_pts = MP_NOPTS_VALUE;
          p->next_present_host_ns = mp_time_ns();
-@@ -9967,6 +10253,20 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -9994,6 +10280,20 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
          return true;
      }
  
@@ -512,7 +512,7 @@ index 40e93cd..30eb3d1 100644
      p->next_image = mp_image_new_ref(frame->current);
      if (!p->next_image)
          return false;
-@@ -10025,16 +10325,45 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -10050,16 +10350,45 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
              }
              p->next_present_host_ns = vsync_snap_frame(vo, p->next_present_host_ns);
          }
@@ -563,7 +563,7 @@ index 40e93cd..30eb3d1 100644
      p->next_media_pts_valid = media_pts_is_valid(pts);
      // A redraw shows the frame already up again, whose stamp it keeps.
      bool restamp = p->next_media_pts_valid && !p->presentation_host &&
-@@ -10123,6 +10452,7 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
+@@ -10148,6 +10477,7 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
      p->ahead_last_pts = MP_NOPTS_VALUE;
      osd_cadence_reset(&p->ahead_cadence);
      mp_image_unrefp(&p->ahead_shown_image);
@@ -571,7 +571,7 @@ index 40e93cd..30eb3d1 100644
      clear_subtitle_state(vo);
      sync_osd_layer_frame(vo);
  
-@@ -10145,6 +10475,7 @@ static void uninit(struct vo *vo)
+@@ -10170,6 +10500,7 @@ static void uninit(struct vo *vo)
  
      mp_image_unrefp(&p->next_image);
      mp_image_unrefp(&p->ahead_shown_image);
@@ -579,7 +579,7 @@ index 40e93cd..30eb3d1 100644
      // Drop what is queued but keep the displayed images; clear_osd_layer
      // explains why. The host hides the display layer before it leaves the
      // tree, and release_osd_layer below does the same for the OSD layer.
-@@ -10308,10 +10639,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -10333,10 +10664,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
          p->vsync_last_lead_ns = 0;
          p->rec_prev_shown = 0;
          p->rec_flip_return_ns = 0;
@@ -594,7 +594,7 @@ index 40e93cd..30eb3d1 100644
          } else if (p->timebase) {
              CMTimebaseSetTime(p->timebase, cm_time_from_ns(0));
              CMTimebaseSetRate(p->timebase, 0.0);
-@@ -10325,8 +10656,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -10350,8 +10681,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
      case VOCTRL_PAUSE:
          subref_end_stretch(vo, mp_time_ns(), " (paused)");
          p->vsync_paused = true;
@@ -607,7 +607,7 @@ index 40e93cd..30eb3d1 100644
          ahead_set_paused(p, true);
          return VO_TRUE;
      case VOCTRL_RESUME:
-@@ -10336,8 +10670,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -10361,8 +10695,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
          p->vsync_paused = false;
          avf_vsync_snap_unlock(&p->vsync_snap);
          p->vsync_stats.have_prev = false;

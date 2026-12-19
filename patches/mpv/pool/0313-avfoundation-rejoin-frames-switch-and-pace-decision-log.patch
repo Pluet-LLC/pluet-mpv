@@ -1,0 +1,484 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 12:00:00 +0000
+Subject: [PATCH] vo_avfoundation: rejoin frames behind a switch (default
+ off); log every auto pacing decision
+
+The problem: when playback rejoins after the start, a seek or a resume,
+mpv hands the first frames over back to back, faster than the render
+thread draws their subtitles, and with less lead than steady playback
+has. On Apple TV a frame or two after a seek went to the layers with the
+previous frame's subtitle, and at a resume the video layer could show the
+first frame a refresh after the subtitle layer showed its subtitle.
+
+--avfoundation-rejoin-frames (default no; with it off every path below is
+skipped and the VO and vo.c behave as before) treats the first
+AVF_REJOIN_FRAMES (8) timed frames in host mode after each of those events
+as rejoin frames (struct avf_rejoin):
+
+- a rejoin frame holds for its own subtitles for at least 25 ms, and while
+  the render thread is keeping up, until half the queue lead is left
+  (avf_rejoin_osd_until()). The first hold that ends without the subtitles
+  stops the holds for the rest of that run;
+- its stamp is pushed back by whole refreshes until the refresh it asks
+  for is at least 3.5 refreshes past its hand-over (avf_rejoin_stamp_ns()).
+  The hand-over is taken as one refresh from now, because 0307's pacing
+  holds a frame for its pacing point for up to that long; 0307's pacing
+  stamp moves with it. Later frames are stamped from it as usual
+  (avf_host_present_ns());
+- vo.c passes on a pause or a resume before choosing the frame to draw
+  (tell_driver_pause()), for a driver that sets vo->hear_pause_first,
+  which this switch does; otherwise vo.c is unchanged.
+
+Logged (verbose level): the switch in the "switches" line and run tag
+(f0/f1); a summary "rejoin-frames done|cut short (after
+start|seek|unpause): ..." with the stamps pushed back and the holds; and
+every auto pacing verdict, "vsync-snap pace moved|held|settled, point A to
+B: this window ...; <cause> <s>s ago", so a point moved on a window spoiled
+by a seek can be told apart.
+
+Host tests: test_avf_osd_ahead.sh (rejoin holds), test_avf_subref.sh
+(rejoin stamp).
+
+Not yet tried on a device.
+
+diff --git a/video/out/vo.c b/video/out/vo.c
+index 77cb28c..0ad7ea1 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -142,6 +142,7 @@ struct vo_internal {
+     bool want_redraw;               // redraw request from VO to player
+     bool send_reset;                // send VOCTRL_RESET
+     bool paused;
++    bool told_paused;               // the pause state the driver last heard of
+     bool visible;
+     bool wakeup_on_done;
+     int queued_events;              // event mask for the user
+@@ -932,6 +933,25 @@ static void wait_until(struct vo *vo, int64_t target)
+     mp_mutex_unlock(&in->lock);
+ }
+ 
++// Catch the driver up on pause and resume before the frame is chosen
++// (vo->hear_pause_first): with in->lock held, which is let go only around
++// the driver's own control call. A resume can queue its first frame before
++// the VO thread's loop has passed the news on, and that frame would then be
++// drawn by a driver that still thinks it is paused.
++static void tell_driver_pause(struct vo *vo)
++{
++    struct vo_internal *in = vo->in;
++    for (;;) {
++        bool paused = in->paused;
++        if (paused == in->told_paused)
++            return;
++        in->told_paused = paused;
++        mp_mutex_unlock(&in->lock);
++        vo->driver->control(vo, paused ? VOCTRL_PAUSE : VOCTRL_RESUME, NULL);
++        mp_mutex_lock(&in->lock);
++    }
++}
++
+ static bool render_frame(struct vo *vo)
+ {
+     struct vo_internal *in = vo->in;
+@@ -942,6 +962,9 @@ static bool render_frame(struct vo *vo)
+ 
+     mp_mutex_lock(&in->lock);
+ 
++    if (vo->hear_pause_first)
++        tell_driver_pause(vo);
++
+     if (in->frame_queued) {
+         talloc_free(in->current_frame);
+         in->current_frame = in->frame_queued;
+@@ -1136,7 +1159,6 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+ {
+     struct vo *vo = ptr;
+     struct vo_internal *in = vo->in;
+-    bool vo_paused = false;
+ 
+     mp_thread_set_name("vo");
+     mp_av_log_set_thread(vo->global);
+@@ -1192,8 +1214,9 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+         bool redraw = in->request_redraw;
+         bool send_reset = in->send_reset;
+         in->send_reset = false;
+-        bool send_pause = in->paused != vo_paused;
+-        vo_paused = in->paused;
++        bool vo_paused = in->paused;
++        bool send_pause = vo_paused != in->told_paused;
++        in->told_paused = vo_paused;
+         mp_mutex_unlock(&in->lock);
+ 
+         if (send_reset)
+diff --git a/video/out/vo.h b/video/out/vo.h
+index fe4904c..631f898 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -483,6 +483,10 @@ struct vo {
+ 
+     bool probing;
+ 
++    // A driver sets this (on the VO thread) to hear of every pause and
++    // resume ahead of choosing the next frame, not only once per VO loop.
++    bool hear_pause_first;
++
+     // --- The following fields are only changed with vo_reconfig(), and can
+     //     be accessed unsynchronized (read-only).
+ 
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index cff145f..e9b613d 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -264,6 +264,26 @@ static int64_t avf_osd_wait_until(int64_t now, int64_t present_ns,
+     return until > now ? until : 0;
+ }
+ 
++// --avfoundation-rejoin-frames (off by default): the first frames as
++// playback rejoins after the start, a seek or a resume (AVF_REJOIN_FRAMES of
++// them) hold for their own subtitles. Each holds at least
++// AVF_REJOIN_OSD_MIN_WAIT_NS; when the render thread is keeping up, it may
++// hold on until half the queue lead is left before its present time. After a
++// seek, mpv hands these frames over back to back, faster than subtitles are
++// rendered, and without the hold a picture went out with the previous
++// frame's subtitle (seen on Apple TV).
++#define AVF_REJOIN_OSD_MIN_WAIT_NS (INT64_C(25) * 1000000)
++
++static int64_t avf_rejoin_osd_until(int64_t now, int64_t present_ns,
++                                    int64_t queue_lead_ns, bool behind)
++{
++    int64_t floor_ns = now + AVF_REJOIN_OSD_MIN_WAIT_NS;
++    if (behind)
++        return floor_ns;
++    int64_t half_lead_ns = present_ns - queue_lead_ns / 2;
++    return half_lead_ns > floor_ns ? half_lead_ns : floor_ns;
++}
++
+ // --- end avf osd ahead policy
+ 
+ // --- avf shader target (host-testable; keep freestanding) ---
+@@ -373,6 +393,7 @@ static bool avf_shader_target(int frame_w, int frame_h, int p_w, int p_h,
+     bool expect_monotonic;
+     bool subref_look;
+     int subref_report;
++    bool rejoin_frames;
+ };
+ 
+ // --avfoundation-vsync-snap: stamps placed inside their refresh (yes), left
+@@ -2038,6 +2059,17 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     bool switches_told;
+ };
+ 
++// --avfoundation-rejoin-frames: the frames after the start, a seek or a
++// resume (see AVF_REJOIN_FRAMES), and what was done to them, for the log.
++struct avf_rejoin {
++    int left;               // rejoin frames still to come
++    bool this_frame;        // the frame being drawn is one
++    bool osd_holds;         // they still hold for their subtitles
++    int64_t began_ns;       // the last start, seek or resume (switch on or off)
++    const char *cause;      // "start", "seek" or "unpause"
++    int shifted, shifted_refreshes, held, held_in_vain;
++};
++
+ struct priv {
+     struct mp_hwdec_ctx hwctx;
+     struct m_config_cache *opts_cache;
+@@ -2119,6 +2151,8 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     // Media mode: the snapped stamp for the next frame, in media time.
+     int64_t next_media_stamp_ns;
+     bool next_media_stamp_valid;
++    // --avfoundation-rejoin-frames; see struct avf_rejoin.
++    struct avf_rejoin rejoin;
+     // Measurement only: subtitle and video on the same refresh? (see
+     // "subtitle refresh match: the VO's side")
+     struct avf_subref subref;
+@@ -2962,6 +2996,38 @@ static int64_t avf_media_stamp_offset(int64_t offset_ns, int64_t last_stamp_ns,
+ }
+ // --- end avf media stamp ---
+ 
++// --- avf rejoin stamp (host-testable; keep freestanding) ---
++// --avfoundation-rejoin-frames, host mode: a sample handed to the layers
++// with less than about three refreshes to go before the refresh it is
++// stamped for (the first vsync at or after the stamp) can reach the video
++// layer a refresh later than the subtitle layer. A rejoin frame's stamp
++// is therefore pushed back by whole refreshes until that refresh lies at
++// least 3.5 refreshes past the hand-over; the frames after it are stamped
++// from it (avf_host_present_ns()), so the delay is paid once. The hand-over
++// is the caller's estimate (0307's pacing holds a frame up to a refresh
++// after its stamp is made). Without a known period the stamp is kept.
++#define AVF_REJOIN_FRAMES 8
++
++static int64_t avf_rejoin_stamp_ns(int64_t stamp_ns, int64_t handover_ns,
++                                   int64_t vsync_ns, int64_t period_ns)
++{
++    if (period_ns <= 0)
++        return stamp_ns;
++    int64_t phase_ns = (stamp_ns - vsync_ns) % period_ns;
++    int64_t shown_ns = stamp_ns;
++    if (phase_ns > 0)
++        shown_ns += period_ns - phase_ns;
++    else if (phase_ns < 0)
++        shown_ns -= phase_ns;
++    int64_t need_ns = handover_ns + period_ns * 7 / 2;
++    if (shown_ns >= need_ns)
++        return stamp_ns;
++    int64_t short_ns = need_ns - shown_ns;
++    int64_t refreshes = short_ns / period_ns + (short_ns % period_ns != 0);
++    return stamp_ns + refreshes * period_ns;
++}
++// --- end avf rejoin stamp ---
++
+ // Slack over queue-lead-ms for avf_host_present_ns()'s window: how far ahead
+ // of a new frame's target an already queued frame can be stamped.
+ #define AVF_HOST_PRESENT_SLACK_NS MP_TIME_MS_TO_NS(50)
+@@ -3329,8 +3395,26 @@ static void vsync_snap_report(struct vo *vo, int64_t now)
+         for (int i = 0; i < st->osd_marks; i++)
+             w.osd_at_s[w.osd_marks++] = st->osd_at_s[i];
+         st->pace_irregular = w.steady && w.slot_irregular;
++        double before_phase = p->vsync_pace.phase;
++        bool before_held = p->vsync_pace.held;
++        int64_t stay_frames = p->vsync_pace.frames, stay_drops = p->vsync_pace.drops;
+         int r = avf_vsync_pace_judge(&p->vsync_pace, &w, &st->pace_excused);
+         moved_pace = r == 1;
++        // Log each auto-pacing verdict with the numbers behind it and the
++        // time since the last start, seek or resume: a verdict taken from a
++        // window spoiled by one of those can then be told apart.
++        if (r) {
++            const char *verdict = r == 1 ? "moved"
++                : p->vsync_pace.held && !before_held ? "held" : "settled";
++            double since_s = p->rejoin.began_ns ? (now - p->rejoin.began_ns) / 1e9 : -1;
++            MP_VERBOSE(vo, "vsync-snap pace %s, point %.3f to %.3f%s: this window %lld shown, "
++                       "%lld dropped, %d excused; before it %lld dropped in %lld; "
++                       "%s %.1fs ago\n",
++                       verdict, before_phase, p->vsync_pace.phase,
++                       p->vsync_pace.held ? " (held)" : "", (long long)lshown, (long long)ldropped,
++                       st->pace_excused, (long long)stay_drops, (long long)stay_frames,
++                       p->rejoin.cause ? p->rejoin.cause : "-", since_s);
++        }
+         if (r)
+             vsync_pace_save(vo);
+     }
+@@ -4636,6 +4720,7 @@ static void update_avfoundation_options(struct vo *vo)
+     int old_snap = p->opts->vsync_snap, old_pace = p->opts->vsync_snap_pace;
+     double old_lead = p->opts->vsync_snap_lead, old_phase = p->opts->vsync_snap_pace_phase;
+     bool old_after = p->opts->osd_after_video, old_ahead = p->opts->osd_slots_ahead;
++    bool old_rejoin = p->opts->rejoin_frames;
+ 
+     if (!m_config_cache_update(p->opts_cache))
+         return;
+@@ -4645,8 +4730,9 @@ static void update_avfoundation_options(struct vo *vo)
+     if (old_snap != p->opts->vsync_snap || old_pace != p->opts->vsync_snap_pace ||
+         old_lead != p->opts->vsync_snap_lead || old_phase != p->opts->vsync_snap_pace_phase ||
+         old_after != p->opts->osd_after_video || old_ahead != p->opts->osd_slots_ahead ||
+-        old_queue_lead_ms != p->opts->queue_lead_ms)
++        old_queue_lead_ms != p->opts->queue_lead_ms || old_rejoin != p->opts->rejoin_frames)
+         subref_switches(vo, "changed");
++    vo->hear_pause_first = p->opts->rejoin_frames;
+ 
+     if (old_queue_lead_ms != p->opts->queue_lead_ms)
+         vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1, 2);
+@@ -6960,12 +7046,13 @@ static void subref_tag(struct priv *p, char *buf, size_t size)
+               : o->vsync_snap_pace == AVF_VSYNC_PACE_YES ? 'Y' : 'N';
+     double point = o->vsync_snap_pace_phase >= 0 ? o->vsync_snap_pace_phase
+                  : p->vsync_pace_period ? p->vsync_pace.phase : -1;
+-    snprintf(buf, size, "[%ss%.0f q%d p%c%.2f%s o%c]",
++    snprintf(buf, size, "[%ss%.0f q%d p%c%.2f%s o%c f%d]",
+              o->vsync_snap == AVF_VSYNC_SNAP_YES ? "" :
+              o->vsync_snap == AVF_VSYNC_SNAP_NO ? "snap-off " : "snap-measure ",
+              (1.0 - o->vsync_snap_lead) * 100, o->queue_lead_ms, pace, point,
+              o->vsync_snap_pace_phase >= 0 ? "pin" : "",
+-             o->osd_slots_ahead ? 's' : o->osd_after_video ? 'a' : 'b');
++             o->osd_slots_ahead ? 's' : o->osd_after_video ? 'a' : 'b',
++             o->rejoin_frames ? 1 : 0);
+ }
+ 
+ // The switches, in words: at a VO's first frame and whenever one changes.
+@@ -6979,13 +7066,14 @@ static void subref_switches(struct vo *vo, const char *why)
+     static const char *const paces[] = {"no", "yes", "auto"};
+     char tag[64];
+     subref_tag(p, tag, sizeof(tag));
+-    MP_VERBOSE(vo, "switches (%s): vsync-snap %s, snap-lead %.2f (stamp %.0f%% into the "
+-               "refresh), queue-lead-ms %d, pace %s, pace-phase %.2f, osd %s%s %s\n",
++    MP_VERBOSE(vo, "switches (%s): snap %s, snap-lead %.2f (stamp %.0f%%), queue-lead-ms %d, "
++               "pace %s, pace-phase %.2f, osd %s%s, rejoin-frames %s %s\n",
+                why, snaps[o->vsync_snap % 3], o->vsync_snap_lead,
+                (1.0 - o->vsync_snap_lead) * 100, o->queue_lead_ms,
+                paces[o->vsync_snap_pace % 3], o->vsync_snap_pace_phase,
+                o->osd_after_video ? "after" : "before",
+-               o->osd_slots_ahead ? " (slot ahead)" : "", tag);
++               o->osd_slots_ahead ? " (slot ahead)" : "",
++               o->rejoin_frames ? "yes" : "no", tag);
+ }
+ 
+ static void subref_fmt_counts(const struct avf_subref_tally *t, char *buf, size_t size)
+@@ -7679,6 +7767,64 @@ static void ahead_file_frame(struct vo *vo, struct vo_frame *frame)
+ // Present what the render thread has for this frame, waiting only as long
+ // as avf_osd_wait_until allows. A result that arrives later is shown with a
+ // later frame; of several ready ones only the newest is drawn.
++// What --avfoundation-rejoin-frames did since the last start, seek or
++// resume, if it did anything.
++static void rejoin_log(struct vo *vo, const char *when)
++{
++    struct priv *p = vo->priv;
++    struct avf_rejoin *st = &p->rejoin;
++    if (!st->shifted && !st->held)
++        return;
++    MP_VERBOSE(vo, "rejoin-frames %s (after %s): %d stamps pushed back %d refreshes "
++               "in all; %d held for subtitles, %d of them in vain\n", when,
++               st->cause ? st->cause : "-", st->shifted, st->shifted_refreshes,
++               st->held, st->held_in_vain);
++}
++
++// A start, a seek or a resume: the rejoin frames begin again. That happens
++// with the switch off too, so turning it on mid-play takes effect at the
++// next one, and the pace log always knows the time and the cause.
++static void rejoin_begin(struct vo *vo, const char *cause)
++{
++    struct priv *p = vo->priv;
++    struct avf_rejoin *st = &p->rejoin;
++    if (p->opts->rejoin_frames && st->left)
++        rejoin_log(vo, "cut short");
++    *st = (struct avf_rejoin){
++        .left = AVF_REJOIN_FRAMES,
++        .this_frame = st->this_frame,
++        .osd_holds = true,
++        .began_ns = mp_time_ns(),
++        .cause = cause,
++    };
++}
++
++// Pushes a rejoin frame's stamp back (avf_rejoin_stamp_ns()): once per
++// frame, after its subtitles are drawn (so after any hold) and before its
++// samples are made. 0307's pacing then treats it like any other frame.
++static void rejoin_restamp(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct avf_rejoin *st = &p->rejoin;
++    if (!st->this_frame)
++        return;
++    st->this_frame = false;
++    int64_t now = mp_time_ns(), vsync, period, nominal;
++    if (!vsync_snap_grid(p, now, &vsync, &period, &nominal))
++        return;
++    int64_t was = p->next_present_host_ns;
++    int64_t stamp = avf_rejoin_stamp_ns(was, now + period, vsync, period);
++    if (stamp == was)
++        return;
++    int64_t shift = stamp - was;
++    p->next_present_host_ns = stamp;
++    p->last_host_present_ns = stamp;
++    if (p->vsync_frame_snapped)
++        p->vsync_frame_stamp_ns += shift;
++    st->shifted++;
++    st->shifted_refreshes += (int)((shift + period / 2) / period);
++}
++
+ static void ahead_present(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+@@ -7696,9 +7842,13 @@ static void ahead_present(struct vo *vo)
+         int64_t now = mp_time_ns();
+         bool behind = p->ahead_req.seq && s->served_epoch == p->ahead_req.epoch &&
+                       s->served_seq + 1 < p->ahead_req.seq;
+-        int64_t until = avf_osd_wait_until(now, p->next_present_host_ns,
+-            MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), p->ahead_req.timed,
+-            composite, behind);
++        int64_t lead_ns = MP_TIME_MS_TO_NS(p->opts->queue_lead_ms);
++        bool rejoin_hold = p->opts->rejoin_frames && p->rejoin.this_frame &&
++                           p->rejoin.osd_holds && p->ahead_req.timed && !composite;
++        int64_t until = rejoin_hold
++            ? avf_rejoin_osd_until(now, p->next_present_host_ns, lead_ns, behind)
++            : avf_osd_wait_until(now, p->next_present_host_ns, lead_ns,
++                                 p->ahead_req.timed, composite, behind);
+         if (behind)
+             p->ahead_perf.behind++;
+         if (until > now) {
+@@ -7710,6 +7860,16 @@ static void ahead_present(struct vo *vo)
+             p->ahead_perf.wait_max_ns = MPMAX(p->ahead_perf.wait_max_ns, waited);
+             if (!served)
+                 p->ahead_perf.gave_up++;
++            if (rejoin_hold) {
++                p->rejoin.held++;
++                // The subtitles did not come in time, so rendering is slower
++                // than the rejoin frames: the rest of them wait the usual
++                // way, and their stamps are still pushed back.
++                if (!served) {
++                    p->rejoin.held_in_vain++;
++                    p->rejoin.osd_holds = false;
++                }
++            }
+         }
+     }
+     int dropped;
+@@ -8282,6 +8442,8 @@ static int preinit(struct vo *vo)
+     });
+     vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1, 2);
+     vo_set_queue_slack(vo, MP_TIME_MS_TO_NS(p->opts->queue_slack_ms));
++    vo->hear_pause_first = p->opts->rejoin_frames;
++    rejoin_begin(vo, "start");
+     p->ready_queue = dispatch_queue_create("avfoundation ready",
+         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                 QOS_CLASS_USER_INTERACTIVE, 0));
+@@ -8821,6 +8983,7 @@ static void flip_page(struct vo *vo)
+         } else {
+             render_osd(vo, p->next_pts);
+         }
++        rejoin_restamp(vo);
+ 
+         // Made before the OSD's sample, which takes its colour
+         // (update_osd_color; upstream 0052); the order they are enqueued in
+@@ -8933,6 +9096,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+ 
+     mp_image_unrefp(&p->next_image);
+ 
++    p->rejoin.this_frame = false;
+     if (!frame->current || (frame->repeat && !frame->redraw)) {
+         p->next_pts = MP_NOPTS_VALUE;
+         p->next_present_host_ns = mp_time_ns();
+@@ -8950,6 +9114,19 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+         pts = frame->current->pts;
+ 
+     p->next_pts = pts;
++    // A rejoin frame (--avfoundation-rejoin-frames) is a timed, new frame
++    // in host mode while playing, with the refresh grid known.
++    struct avf_rejoin *rj = &p->rejoin;
++    int64_t grid_vsync, grid_period, grid_nominal;
++    if (p->opts->rejoin_frames && rj->left > 0 && frame->pts > 0 && !frame->redraw &&
++        !p->vsync_paused && p->presentation_host && p->refresh_clock &&
++        vsync_snap_grid(p, mp_time_ns(), &grid_vsync, &grid_period, &grid_nominal))
++    {
++        rj->this_frame = true;
++        rj->left--;
++        if (!rj->left)
++            rejoin_log(vo, "done");
++    }
+     p->next_present_host_ns = frame->pts > 0 ? frame->pts : mp_time_ns();
+     p->vsync_frame_snapped = false;
+     p->vsync_frame_unsent = false;
+@@ -9274,6 +9451,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         clear_osd_layer(vo);
+         subref_start_stretch(vo, p->subref.total.frames || p->subref.stretches
+                                  ? "seek" : "start");
++        rejoin_begin(vo, p->subref.total.frames || p->subref.stretches ? "seek" : "start");
+         return VO_TRUE;
+     case VOCTRL_PAUSE:
+         subref_end_stretch(vo, mp_time_ns(), " (paused)");
+@@ -9285,6 +9463,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     case VOCTRL_RESUME:
+         // Playback resumes on a new schedule: learn its phase again.
+         subref_start_stretch(vo, "unpause");
++        rejoin_begin(vo, "unpause");
+         p->vsync_paused = false;
+         avf_vsync_snap_unlock(&p->vsync_snap);
+         p->vsync_stats.have_prev = false;
+@@ -9362,6 +9541,12 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     // (subref lines). -report: any change logs the session's line now (the
+     // app sets it before closing the player).
+     {"subref-look", OPT_BOOL(subref_look)},
++    // Rejoin frames (default no): after the start, a seek or a resume, the
++    // first timed frames in host mode hold for their own subtitles and are
++    // stamped far enough past their hand-over that the video and subtitle
++    // layers show them on the same refresh; vo.c also passes on a pause or
++    // a resume before choosing the frame to draw.
++    {"rejoin-frames", OPT_BOOL(rejoin_frames)},
+     {"subref-report", OPT_INT(subref_report)},
+     // Promise the video renderer monotonically increasing stamps.
+     {"expect-monotonic", OPT_BOOL(expect_monotonic)},

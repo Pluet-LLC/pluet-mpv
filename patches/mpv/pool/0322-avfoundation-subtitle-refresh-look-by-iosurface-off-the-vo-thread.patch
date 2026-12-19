@@ -23,7 +23,7 @@ the renderer reports as displayed, not what the television showed. Whether
 the old reads were visible in the picture is not proved.
 ---
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
-index 4cc6709..3e5fb17 100644
+index e9b613d..5d4c08b 100644
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
 @@ -52,6 +52,11 @@
@@ -38,7 +38,7 @@ index 4cc6709..3e5fb17 100644
  
  #if TARGET_OS_IPHONE
  #import <UIKit/UIKit.h>
-@@ -1867,16 +1872,21 @@ static void avf_phase_get(const struct avf_phase_stat *s, double period,
+@@ -1871,16 +1876,21 @@ static void avf_phase_get(const struct avf_phase_stat *s, double period,
  // timebase and a subtitle change is stamped as its frame, so at any moment
  // the OSD layer should show the newest OSD sample stamped at or before the
  // stamp of the video sample the video layer shows. The VO keeps a ring of
@@ -64,7 +64,7 @@ index 4cc6709..3e5fb17 100644
      int64_t stamp_ns;   // its stamp on the layers' timebase, or AVF_SUBREF_AT_ONCE
      int64_t enq_ns;     // when it went to its layer (mp_time_ns())
      uint32_t id;        // hand-over order, never 0
-@@ -1898,7 +1908,7 @@ static void avf_phase_get(const struct avf_phase_stat *s, double period,
+@@ -1902,7 +1912,7 @@ static void avf_phase_get(const struct avf_phase_stat *s, double period,
  }
  
  static struct avf_subref_entry *avf_subref_push(struct avf_subref_ring *r,
@@ -73,7 +73,7 @@ index 4cc6709..3e5fb17 100644
                                                  int64_t enq_ns, bool empty)
  {
      if (stamp_ns == AVF_SUBREF_AT_ONCE) {
-@@ -1931,13 +1941,13 @@ static void avf_subref_flush_after(struct avf_subref_ring *r, int64_t t)
+@@ -1935,13 +1945,13 @@ static void avf_subref_flush_after(struct avf_subref_ring *r, int64_t t)
  // The hand-over buf came from: of several (one buffer handed over again),
  // the one stamped nearest to near_ns.
  static struct avf_subref_entry *avf_subref_find(struct avf_subref_ring *r,
@@ -89,7 +89,7 @@ index 4cc6709..3e5fb17 100644
              continue;
          int64_t d = e->stamp_ns == AVF_SUBREF_AT_ONCE ? INT64_MAX / 4
                    : e->stamp_ns > near_ns ? e->stamp_ns - near_ns : near_ns - e->stamp_ns;
-@@ -1951,13 +1961,14 @@ static void avf_subref_flush_after(struct avf_subref_ring *r, int64_t t)
+@@ -1955,13 +1965,14 @@ static void avf_subref_flush_after(struct avf_subref_ring *r, int64_t t)
  
  // What should be up while a frame stamped t is: the newest sample stamped at
  // or before t (the latest handed over of equal stamps), or the newest shown
@@ -107,7 +107,7 @@ index 4cc6709..3e5fb17 100644
              continue;
          if (!best || e->stamp_ns > best->stamp_ns ||
              (e->stamp_ns == best->stamp_ns && e->id > best->id))
-@@ -1975,7 +1986,8 @@ static void avf_subref_flush_after(struct avf_subref_ring *r, int64_t t)
+@@ -1979,7 +1990,8 @@ static void avf_subref_flush_after(struct avf_subref_ring *r, int64_t t)
  static int avf_subref_judge(int64_t video_ns, const struct avf_subref_entry *shown,
                              const struct avf_subref_entry *due, int64_t period_ns)
  {
@@ -117,7 +117,7 @@ index 4cc6709..3e5fb17 100644
          return 0;
      if (period_ns <= 0)
          return shown->stamp_ns > video_ns ? 1 : -1;
-@@ -2034,7 +2046,19 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+@@ -2038,7 +2050,19 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
      double vage_lo, vage_hi, vage_sum;
  };
  
@@ -137,7 +137,7 @@ index 4cc6709..3e5fb17 100644
      struct avf_subref_ring vid, osd;
      struct avf_subref_tally win, stretch, total;
      struct avf_subref_tally *tallies[3];
-@@ -6746,13 +6770,17 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
+@@ -6758,13 +6782,17 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
  }
  
  // --- subtitle refresh match: the VO's side (measurement only)
@@ -162,7 +162,7 @@ index 4cc6709..3e5fb17 100644
  #define AVF_SUBREF_WINDOW_NS MP_TIME_MS_TO_NS(5000)
  #define AVF_SUBREF_STRETCH_NS MP_TIME_MS_TO_NS(10000)
  #define AVF_SUBREF_LINGER_NS MP_TIME_MS_TO_NS(3000)
-@@ -6774,6 +6802,25 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
+@@ -6786,6 +6814,25 @@ static CMSampleBufferRef create_osd_sample_buffer(struct vo *vo,
      }                                                                 \
  } while (0)
  
@@ -188,7 +188,7 @@ index 4cc6709..3e5fb17 100644
  static bool subref_on(struct vo *vo)
  {
      struct priv *p = vo->priv;
-@@ -6798,6 +6845,14 @@ static int64_t subref_period(struct priv *p, int64_t now, int64_t *vsync)
+@@ -6810,6 +6857,14 @@ static int64_t subref_period(struct priv *p, int64_t now, int64_t *vsync)
      return p->subref.frame_ns;
  }
  
@@ -203,7 +203,7 @@ index 4cc6709..3e5fb17 100644
  static int64_t subref_stamp(CMSampleBufferRef buf)
  {
      CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(buf, false);
-@@ -6864,8 +6919,8 @@ static void subref_note_video(struct vo *vo, CMSampleBufferRef buf)
+@@ -6876,8 +6931,8 @@ static void subref_note_video(struct vo *vo, CMSampleBufferRef buf)
          sr->frame_ns = stamp - sr->last_video_stamp_ns;
      if (stamp != AVF_SUBREF_AT_ONCE)
          sr->last_video_stamp_ns = stamp;
@@ -214,7 +214,7 @@ index 4cc6709..3e5fb17 100644
      if (!sr->switches_told) {
          sr->switches_told = true;
          subref_switches(vo, "first frame");
-@@ -6905,7 +6960,7 @@ static void subref_note_osd(struct vo *vo, CMSampleBufferRef buf, bool enqueued,
+@@ -6917,7 +6972,7 @@ static void subref_note_osd(struct vo *vo, CMSampleBufferRef buf, bool enqueued,
      CVImageBufferRef img = CMSampleBufferGetImageBuffer(buf);
      bool empty = !img || img != p->cachedSubtitleBuffer || !p->has_subtitle;
      int64_t stamp = subref_stamp(buf);
@@ -223,7 +223,7 @@ index 4cc6709..3e5fb17 100644
      if (!empty)
          sr->sub_seen_ns = now;
      if (stamp == AVF_SUBREF_AT_ONCE)
-@@ -6919,107 +6974,139 @@ static void subref_note_osd(struct vo *vo, CMSampleBufferRef buf, bool enqueued,
+@@ -6931,107 +6986,139 @@ static void subref_note_osd(struct vo *vo, CMSampleBufferRef buf, bool enqueued,
      }
  }
  
@@ -452,7 +452,7 @@ index 4cc6709..3e5fb17 100644
      }
  }
  
-@@ -7189,6 +7276,7 @@ static void subref_flushed(struct vo *vo)
+@@ -7201,6 +7288,7 @@ static void subref_flushed(struct vo *vo)
      struct avf_subref *sr = &p->subref;
      if (!p->timebase)
          return;
@@ -460,7 +460,7 @@ index 4cc6709..3e5fb17 100644
      int64_t t = cm_time_to_ns(CMTimebaseGetTime(p->timebase));
      avf_subref_flush_after(&sr->vid, t);
      avf_subref_flush_after(&sr->osd, t);
-@@ -7290,8 +7378,8 @@ static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
+@@ -7302,8 +7390,8 @@ static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef buf)
          return false;
      }
  
@@ -470,7 +470,7 @@ index 4cc6709..3e5fb17 100644
      [osdLayer release];
      subref_note_osd(vo, buf, true, wants_flush);
  
-@@ -9001,7 +9089,6 @@ static void flip_page(struct vo *vo)
+@@ -9028,7 +9116,6 @@ static void flip_page(struct vo *vo)
          int64_t ready_start = mp_time_ns();
          if (video_buf && wait_until_ready_for_more_media_data(vo, p->next_present_host_ns)) {
              int64_t ready_wait = mp_time_ns() - ready_start;
@@ -478,7 +478,7 @@ index 4cc6709..3e5fb17 100644
              if (!p->presentation_host)
                  update_media_timebase_for_frame(vo);
  
-@@ -9030,6 +9117,7 @@ static void flip_page(struct vo *vo)
+@@ -9057,6 +9144,7 @@ static void flip_page(struct vo *vo)
              CFRelease(video_buf);
  
          p->perf.frames++;
@@ -486,7 +486,7 @@ index 4cc6709..3e5fb17 100644
          subref_tick(vo);
      }
  
-@@ -9244,6 +9332,8 @@ static void uninit(struct vo *vo)
+@@ -9269,6 +9357,8 @@ static void uninit(struct vo *vo)
      struct priv *p = vo->priv;
  
      subref_session(vo, "uninit");
@@ -495,7 +495,7 @@ index 4cc6709..3e5fb17 100644
      report_osd_perf(vo);
      report_ahead_perf(vo);
      if (p->ahead.started)
-@@ -9510,10 +9600,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -9535,10 +9625,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
      {"osd-after-video", OPT_BOOL(osd_after_video)},
      {"osd-slots-ahead", OPT_BOOL(osd_slots_ahead)},
      {"vsync-snap-record", OPT_BOOL(vsync_snap_record)},
@@ -509,8 +509,8 @@ index 4cc6709..3e5fb17 100644
 +    // different refreshes (subref lines). -report: any change logs the session's line now (the
      // app sets it before closing the player).
      {"subref-look", OPT_BOOL(subref_look)},
-     // Upstream 0056 ported onto 0307 (default no: as before): the first
-@@ -9575,7 +9665,6 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     // Rejoin frames (default no): after the start, a seek or a resume, the
+@@ -9601,7 +9691,6 @@ static int control(struct vo *vo, uint32_t request, void *data)
          .vsync_snap_sound_early_ms = 25,
          .vsync_snap_sample = true,
          .vsync_snap_record = true,

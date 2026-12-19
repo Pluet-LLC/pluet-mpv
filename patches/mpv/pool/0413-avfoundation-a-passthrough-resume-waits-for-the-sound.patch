@@ -436,7 +436,7 @@ index 748e62e..ddc8218 100644
          mp_notify(mpctx, MPV_EVENT_VIDEO_RECONFIG, NULL);
          vo_c->filter->reconfig_happened = false;
 diff --git a/video/out/vo.c b/video/out/vo.c
-index 67b57f1..b3bf233 100644
+index c812939..bf077cf 100644
 --- a/video/out/vo.c
 +++ b/video/out/vo.c
 @@ -181,6 +181,11 @@ struct vo_internal {
@@ -466,7 +466,7 @@ index 67b57f1..b3bf233 100644
      // The plan for the frame after the ones the VO has (one still queued here
      // is not counted by the driver yet).
      if (next_pts >= 0 && vo->config_ok && !in->frame_queued) {
-@@ -1231,12 +1244,17 @@ static MP_THREAD_VOID vo_thread(void *ptr)
+@@ -1241,12 +1254,17 @@ static MP_THREAD_VOID vo_thread(void *ptr)
          bool send_plan = in->send_plan && in->plan_wanted && !send_pause;
          int64_t plan_pts = in->plan_pts;
          in->send_plan = false;
@@ -484,7 +484,7 @@ index 67b57f1..b3bf233 100644
          if (send_plan)
              vo->driver->control(vo, VOCTRL_FRAME_PLAN, &plan_pts);
          if (wait_until > now && redraw) {
-@@ -1317,6 +1335,47 @@ int64_t vo_ask_frame_plan(struct vo *vo, bool wanted)
+@@ -1327,6 +1345,47 @@ int64_t vo_ask_frame_plan(struct vo *vo, bool wanted)
      return plan;
  }
  
@@ -533,7 +533,7 @@ index 67b57f1..b3bf233 100644
  {
      mp_mutex_lock(&vo->in->lock);
 diff --git a/video/out/vo.h b/video/out/vo.h
-index e137e58..d3351f7 100644
+index f0b4092..5d6ab8c 100644
 --- a/video/out/vo.h
 +++ b/video/out/vo.h
 @@ -66,6 +66,10 @@ enum mp_voctrl {
@@ -547,9 +547,9 @@ index e137e58..d3351f7 100644
      /* signal a redraw occurred */
      VOCTRL_REDRAW,
  
-@@ -491,6 +495,12 @@ struct vo {
-     // render_frame()), instead of after the frame drawn in that iteration.
-     bool pause_with_frame;
+@@ -490,6 +494,12 @@ struct vo {
+     // resume ahead of choosing the next frame, not only once per VO loop.
+     bool hear_pause_first;
  
 +    // Set by the driver with vo_set_waits_for_sound() (under in->lock, which
 +    // the player reads it with): after a resume its picture goes on when the
@@ -560,7 +560,7 @@ index e137e58..d3351f7 100644
      // --- The following fields are only changed with vo_reconfig(), and can
      //     be accessed unsynchronized (read-only).
  
-@@ -567,6 +577,9 @@ void vo_set_queue_params(struct vo *vo, int64_t offset_ns, int num_req_frames,
+@@ -566,6 +576,9 @@ void vo_set_queue_params(struct vo *vo, int64_t offset_ns, int num_req_frames,
  // the audio clock makes on most core wakeups. 0 disables.
  void vo_set_queue_slack(struct vo *vo, int64_t slack_ns);
  int64_t vo_ask_frame_plan(struct vo *vo, bool wanted);
@@ -571,10 +571,10 @@ index e137e58..d3351f7 100644
  double vo_get_audio_speed_hint(struct vo *vo);
  void vo_set_audio_speed_applied(struct vo *vo, bool applied);
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
-index 0ed07a6..a94acef 100644
+index cf8cc61..7b9492f 100644
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
-@@ -2469,6 +2469,57 @@ static void avf_host_clock_plan(struct avf_host_clock *c, int64_t start_host_ns)
+@@ -2473,6 +2473,57 @@ static void avf_host_clock_plan(struct avf_host_clock *c, int64_t start_host_ns)
      c->shift_ns = c->stopped_ns - start_host_ns;
  }
  
@@ -632,7 +632,7 @@ index 0ed07a6..a94acef 100644
  // A reset (now_ns: timebase time): the clock goes past the last stamp handed
  // over, if it is not there yet. Returns where it was moved to, 0: nowhere.
  static int64_t avf_host_clock_reset(struct avf_host_clock *c, int64_t now_ns)
-@@ -2516,6 +2567,17 @@ static int avf_host_ring_shown(const int64_t *stamps, int n, int64_t now_ns)
+@@ -2520,6 +2571,17 @@ static int avf_host_ring_shown(const int64_t *stamps, int n, int64_t now_ns)
      return at;
  }
  
@@ -650,7 +650,7 @@ index 0ed07a6..a94acef 100644
  // Which picture a draw uses. A frame a skip left out (left_out: the core
  // has it as its current frame, and asks for it again on a redraw or after a
  // pause) was never sent, and sending it then would undo the skip: the last
-@@ -2915,6 +2977,12 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+@@ -2930,6 +2992,12 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
      // (host_start_hold()) and gives it back after (host_start_arm()).
      int64_t host_resume_ns, host_start_ns;
      bool host_plan_asked;       // vo_ask_frame_plan()
@@ -663,7 +663,7 @@ index 0ed07a6..a94acef 100644
      dispatch_source_t host_start_timer;
      atomic_bool host_start_fired;
      // Host mode: frames stamped inside their refresh ("avf vsync snap"). The
-@@ -3805,6 +3873,14 @@ static void reset_media_timing(struct priv *p)
+@@ -3812,6 +3880,14 @@ static void reset_media_timing(struct priv *p)
  // How long a resume with frames queued waits for the first frame planned
  // after it before the clock starts without one (no video left to come).
  #define AVF_HOST_RESUME_WAIT_NS MP_TIME_MS_TO_NS(1000)
@@ -678,7 +678,7 @@ index 0ed07a6..a94acef 100644
  
  // --- avf host timebase drift (host-testable; keep freestanding) ---
  // Whether a host-mode timebase has left mp_time_ns(). before_ns and after_ns
-@@ -3884,6 +3960,15 @@ static int host_ring_shown(struct priv *p)
+@@ -3891,6 +3967,15 @@ static int host_ring_shown(struct priv *p)
      return avf_host_ring_shown(stamps, p->host_ring_n, host_clock_now(p));
  }
  
@@ -694,7 +694,7 @@ index 0ed07a6..a94acef 100644
  // A frame went to the layer: kept until another has replaced it on screen
  // (the layer holds its buffer that long anyway).
  static void host_ring_push(struct priv *p, struct mp_image *img, int64_t stamp_ns)
-@@ -4003,6 +4088,7 @@ static void host_start_drop(struct vo *vo)
+@@ -4010,6 +4095,7 @@ static void host_start_drop(struct vo *vo)
      host_start_hold(p);
      p->host_start_ns = 0;
      p->host_clock.resume_wait = false;
@@ -702,7 +702,7 @@ index 0ed07a6..a94acef 100644
      host_plan_ask(vo, false);
  }
  
-@@ -4034,6 +4120,15 @@ static void host_clock_resume_frame(struct vo *vo, int64_t host_ns)
+@@ -4041,6 +4127,15 @@ static void host_clock_resume_frame(struct vo *vo, int64_t host_ns)
          host_plan_ask(vo, false);
          return;
      }
@@ -718,7 +718,7 @@ index 0ed07a6..a94acef 100644
      int64_t now = mp_time_ns(), vsync, period = 0, nominal;
      if (!vsync_snap_grid(p, now, &vsync, &period, &nominal))
          period = 0;
-@@ -4041,9 +4136,19 @@ static void host_clock_resume_frame(struct vo *vo, int64_t host_ns)
+@@ -4048,9 +4143,19 @@ static void host_clock_resume_frame(struct vo *vo, int64_t host_ns)
                                                  p->host_resume_ns, now, period);
      if (!start)
          return;
@@ -740,7 +740,7 @@ index 0ed07a6..a94acef 100644
      avf_host_clock_plan(c, start);
      p->host_start_ns = start;
      host_plan_ask(vo, false);
-@@ -4061,18 +4166,27 @@ static void host_clock_resume(struct vo *vo)
+@@ -4068,18 +4173,27 @@ static void host_clock_resume(struct vo *vo)
      if (!c->stopped || !p->timebase)
          return;
      p->host_resume_end_ns = c->fresh ? 0 : p->host_queue_end_ns;
@@ -772,7 +772,7 @@ index 0ed07a6..a94acef 100644
      p->host_plan_asked = true;
      int64_t plan = vo_ask_frame_plan(vo, true);
      if (plan)
-@@ -4080,6 +4194,28 @@ static void host_clock_resume(struct vo *vo)
+@@ -4087,6 +4201,28 @@ static void host_clock_resume(struct vo *vo)
      host_start_arm(vo);
  }
  
@@ -801,23 +801,23 @@ index 0ed07a6..a94acef 100644
  static void host_clock_reset(struct vo *vo)
  {
      struct priv *p = vo->priv;
-@@ -6179,6 +6315,7 @@ static void update_avfoundation_options(struct vo *vo)
-         old_queue_lead_ms != p->opts->queue_lead_ms || old_restart != p->opts->restart_frames)
+@@ -6191,6 +6327,7 @@ static void update_avfoundation_options(struct vo *vo)
+         old_queue_lead_ms != p->opts->queue_lead_ms || old_rejoin != p->opts->rejoin_frames)
          subref_switches(vo, "changed");
-     vo->pause_with_frame = p->opts->restart_frames || p->presentation_host;
+     vo->hear_pause_first = p->opts->rejoin_frames || p->presentation_host;
 +    vo_set_waits_for_sound(vo, p->presentation_host);
  
      if (old_queue_lead_ms != p->opts->queue_lead_ms)
          vo_set_queue_params(vo, MP_TIME_MS_TO_NS(p->opts->queue_lead_ms), 1, 2);
-@@ -10158,6 +10295,7 @@ static int preinit(struct vo *vo)
+@@ -10185,6 +10322,7 @@ static int preinit(struct vo *vo)
      // resume must not be drawn as if still paused (shown at once, ahead of
      // the frames queued).
-     vo->pause_with_frame = p->opts->restart_frames || p->presentation_host;
+     vo->hear_pause_first = p->opts->rejoin_frames || p->presentation_host;
 +    vo_set_waits_for_sound(vo, p->presentation_host);
-     restart_window(vo, "start");
+     rejoin_begin(vo, "start");
      p->rate_queue = dispatch_queue_create("avfoundation rate",
          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
-@@ -11335,6 +11473,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
+@@ -11360,6 +11498,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
              host_start_arm(vo);
          }
          return VO_TRUE;
