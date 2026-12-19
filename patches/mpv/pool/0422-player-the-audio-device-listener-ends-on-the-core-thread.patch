@@ -1,0 +1,149 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 +0000
+Subject: [PATCH] player: the audio device listener ends on the core thread
+
+The listener for audio device changes (ao_hotplug) is started on the core
+thread by the first read of audio-device-list or audio-device, asked and
+polled there (handle_command_updates()), and its backend's callbacks wake
+the core. It was stopped only by command_uninit(), which mp_destroy() runs
+for libmpv on the thread of the client that destroys the last handle, after
+the core thread has ended. Its backend was then torn down on a thread that
+never used it, and after the thread it served was gone:
+
+- WASAPI made its IMMDeviceEnumerator in the core thread's COM apartment.
+  mpv 0.42 holds the multithreaded apartment for it (CoIncrementMTAUsage,
+  upstream 4dfee616d0), but the objects are still released from whatever
+  thread the app destroys the player on, which may be one of its own
+  single-threaded apartments.
+- Every backend's teardown raced the end of the core it wakes.
+
+The core thread now ends the listener itself, as the last thing it does
+(command_core_thread_exit()), once mp_shutdown_clients() has returned: no
+client is left to read a property then. The listener is marked closed, so
+nothing can start it again; a read after that finds no device list
+(audio-device-list unavailable, audio-device printed as its value).
+command_uninit() finds nothing left to stop, except in the command line
+player, whose main thread is its core and ends it there as before.
+---
+diff --git a/player/client.c b/player/client.c
+index c642391..a74cb9e 100644
+--- a/player/client.c
++++ b/player/client.c
+@@ -610,6 +610,9 @@ static MP_THREAD_VOID core_thread(void *p)
+     // the last mpv_handle.
+     mp_shutdown_clients(mpctx);
+ 
++    // What only the core thread may end, ended before it does.
++    command_core_thread_exit(mpctx);
++
+     MP_THREAD_RETURN();
+ }
+ 
+diff --git a/player/command.c b/player/command.c
+index 3a8ee77..13428f4 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -120,6 +120,8 @@ struct command_ctx {
+     int64_t hook_seq; // for hook_handler.seq
+ 
+     struct ao_hotplug *hotplug;
++    // Set once the core thread stopped the listener for good.
++    bool hotplug_closed;
+ 
+     struct mp_cmd_ctx *cache_dump_cmd; // in progress cache dumping
+ 
+@@ -1913,29 +1915,31 @@ static int get_device_entry(int item, int action, void *arg, void *ctx)
+     return m_property_read_sub(props, action, arg);
+ }
+ 
+-static void create_hotplug(struct MPContext *mpctx)
++// The device-change listener, started by the first read that needs it. It is
++// made and asked on the core thread only (property reads run there), and
++// command_core_thread_exit() stops it there; after that there is none.
++static struct ao_hotplug *get_hotplug(struct MPContext *mpctx)
+ {
+     struct command_ctx *cmd = mpctx->command_ctx;
+ 
+-    if (!cmd->hotplug) {
++    if (!cmd->hotplug && !cmd->hotplug_closed) {
+         cmd->hotplug = ao_hotplug_create(mpctx->global, mp_wakeup_core_cb,
+                                          mpctx);
+     }
++    return cmd->hotplug;
+ }
+ 
+ static int mp_property_audio_device(void *ctx, struct m_property *prop,
+                                     int action, void *arg)
+ {
+     struct MPContext *mpctx = ctx;
+-    struct command_ctx *cmd = mpctx->command_ctx;
+-    if (action == M_PROPERTY_PRINT) {
+-        create_hotplug(mpctx);
+-
++    struct ao_hotplug *hotplug;
++    if (action == M_PROPERTY_PRINT && (hotplug = get_hotplug(mpctx))) {
+         char *name = NULL;
+         if (mp_property_generic_option(mpctx, prop, M_PROPERTY_GET, &name) < 1)
+             name = NULL;
+ 
+-        struct ao_device_list *list = ao_hotplug_get_device_list(cmd->hotplug, mpctx->ao);
++        struct ao_device_list *list = ao_hotplug_get_device_list(hotplug, mpctx->ao);
+         for (int n = 0; n < list->num_devices; n++) {
+             struct ao_device_desc *dev = &list->devices[n];
+             if (dev->name && name && strcmp(dev->name, name) == 0) {
+@@ -1954,14 +1958,15 @@ static int mp_property_audio_devices(void *ctx, struct m_property *prop,
+                                      int action, void *arg)
+ {
+     struct MPContext *mpctx = ctx;
+-    struct command_ctx *cmd = mpctx->command_ctx;
+-    create_hotplug(mpctx);
++    struct ao_hotplug *hotplug = get_hotplug(mpctx);
++    if (!hotplug)
++        return M_PROPERTY_UNAVAILABLE;
+ 
+     int valid = m_property_read_sub_validate(ctx, prop, action, arg);
+     if (valid != M_PROPERTY_VALID)
+         return valid;
+ 
+-    struct ao_device_list *list = ao_hotplug_get_device_list(cmd->hotplug, mpctx->ao);
++    struct ao_device_list *list = ao_hotplug_get_device_list(hotplug, mpctx->ao);
+     return m_property_read_list(action, arg, list->num_devices,
+                                 get_device_entry, list);
+ }
+@@ -8299,6 +8304,24 @@ const struct mp_cmd_def mp_cmds[] = {
+ #undef OPT_BASE_STRUCT
+ #undef ARG
+ 
++// Run by the core thread as the last thing it does, once no client is left to
++// read a property (mp_shutdown_clients() returned). The device-change listener
++// is stopped here rather than in command_uninit(), which a libmpv client's
++// thread runs after the core thread has ended: its backend may hold what
++// belongs to the thread that started it (WASAPI's COM objects, made in the
++// core thread's apartment), and its callbacks wake the core, so it should end
++// while the thread it served still runs.
++void command_core_thread_exit(struct MPContext *mpctx)
++{
++    struct command_ctx *cmd = mpctx->command_ctx;
++
++    if (!cmd)
++        return;
++    ao_hotplug_destroy(cmd->hotplug);
++    cmd->hotplug = NULL;
++    cmd->hotplug_closed = true;
++}
++
+ void command_uninit(struct MPContext *mpctx)
+ {
+     struct command_ctx *ctx = mpctx->command_ctx;
+diff --git a/player/command.h b/player/command.h
+index 33153b0..c5e223c 100644
+--- a/player/command.h
++++ b/player/command.h
+@@ -31,6 +31,7 @@ struct m_config_option;
+ 
+ void command_init(struct MPContext *mpctx);
+ void command_uninit(struct MPContext *mpctx);
++void command_core_thread_exit(struct MPContext *mpctx);
+ 
+ // Runtime context for a single command.
+ struct mp_cmd_ctx {

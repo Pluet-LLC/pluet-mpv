@@ -18,3 +18,7 @@
 # so a fill at any speed onto any storage never holds up a decoder
 # (test_demux_cache_writer.sh).
 0420-demux-the-cache-file-is-written-and-read-outside-the-demuxer-lock.patch
+# The audio device listener ends on the core thread it was started and
+# polled on, before that thread ends, instead of on the thread of the client
+# that destroys the player afterwards.
+0422-player-the-audio-device-listener-ends-on-the-core-thread.patch

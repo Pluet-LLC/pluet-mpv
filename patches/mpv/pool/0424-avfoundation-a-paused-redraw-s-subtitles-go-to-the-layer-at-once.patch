@@ -1,0 +1,156 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 +0000
+Subject: [PATCH] vo_avfoundation: a paused redraw's subtitles go to the layer
+ at once
+
+In media mode (iOS, and macOS without host presentation) a redraw keeps its
+frame's stamp, and update_media_timebase_for_frame() anchors the paused
+clock at that very time. The OSD layer's sample was stamped there too and
+handed over as a timed one, after the video layer had taken the frame. A
+layer whose clock stands at a time shows a sample stamped at it when the
+clock is set onto it, not when a second one comes: the second redraw of a
+paused frame (a subtitle moved, restyled, delayed or switched while paused)
+left the first one's subtitles on screen until playback went on. When the
+video layer refused the redraw (it can, right after a pause, past the
+100 ms an untimed frame waits for it), the subtitles were lost with it.
+
+A redraw while the media clock stands now hands its subtitles to the OSD
+layer at once (flip_paused_osd()): what the layer holds is dropped (a flush
+keeps the image it shows) and the sample goes marked to display
+immediately, through the same hand-over a seek's clear uses
+(osd_layer_take_at_once(), shared with clear_osd_layer()), before and
+whatever the video layer does with the frame, which only shows the picture
+on screen again. Nothing is flushed when the subtitles did not change. Host
+mode (tvOS) stamps a paused redraw on its own clock and is unchanged, as
+are frames that play.
+
+Test: test_avf_paused_osd.sh (the hand-over, compiled from the series with
+the layer replaced by a queue). The layer's own behaviour was not
+reproduced here: the macOS layer of a command line probe showed no image
+at all. Problem as found by Plezy's engine (edde746/mpv-build 2e83c4e) in
+iOS simulator screenshots.
+---
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index a94acef..00b36c2 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -2962,6 +2962,9 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     int64_t next_host_stamp_ns;
+     // The frame flip_page has is shown at once (no time to be ready by).
+     bool next_untimed;
++    // It is a redraw while the media clock stands: its subtitles go to the
++    // OSD layer at once (flip_paused_osd()).
++    bool next_osd_at_once;
+     // The last frame drawn was a frame step's: a pause shows it.
+     bool host_step_pending;
+     // The frame a skip left out last (vo_frame.frame_id; 0: none).
+@@ -9240,6 +9243,23 @@ static void prime_osd_layer(struct vo *vo)
+ // hands the layer's video receiver an empty configuration on every seek,
+ // and on macOS 27 tearing receivers down on a visible layer can wedge the
+ // display (AVF_LAYER_RETIRE_DELAY_NS). A transparent sample looks the same.
++// Hand the OSD layer pixbuf to show at once, whatever its clock says. After a
++// flush the layer refuses samples for a moment (under a millisecond on macOS
++// 27): that is waited out rather than the sample dropped.
++static bool osd_layer_take_at_once(struct vo *vo, CVPixelBufferRef pixbuf)
++{
++    struct priv *p = vo->priv;
++
++    CMSampleBufferRef buf = create_image_sample_buffer(vo, pixbuf, layer_time_ns(p), true);
++    if (!buf)
++        return false;
++    if (!sample_buffer_renderer_is_ready(p->osdLayer))
++        wait_for_renderer_ready(p, p->osdLayer, mp_time_ns() + MP_TIME_MS_TO_NS(4));
++    bool taken = enqueue_osd_sample(vo, buf);
++    CFRelease(buf);
++    return taken;
++}
++
+ static void clear_osd_layer(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+@@ -9257,16 +9277,42 @@ static void clear_osd_layer(struct vo *vo)
+     CVPixelBufferRef pixbuf = create_empty_osd_pixel_buffer(vo);
+     if (!pixbuf)
+         return;
+-    CMSampleBufferRef buf = create_image_sample_buffer(vo, pixbuf, layer_time_ns(p), true);
++    osd_layer_take_at_once(vo, pixbuf);
+     CVPixelBufferRelease(pixbuf);
+-    if (!buf)
+-        return;
+-    // A flush leaves the layer refusing samples for a moment (under a
+-    // millisecond on macOS 27); wait that out rather than drop the clear.
+-    if (!sample_buffer_renderer_is_ready(p->osdLayer))
+-        wait_for_renderer_ready(p, p->osdLayer, mp_time_ns() + MP_TIME_MS_TO_NS(4));
+-    enqueue_osd_sample(vo, buf);
+-    CFRelease(buf);
++}
++
++// A redraw while the media clock stands (media mode: iOS, and macOS without
++// host presentation) keeps its frame's stamp, and the clock stands at that
++// very time (update_media_timebase_for_frame() anchors it there). The OSD
++// layer shows a sample stamped where its stopped clock already is only when
++// the clock is set onto that time; the second redraw of a paused frame (a
++// subtitle moved, restyled or switched while paused) never got that, and its
++// subtitles stayed as the first had left them until playback went on. Its
++// subtitles go to the OSD layer at once instead, after what the layer still
++// holds is dropped (it keeps the image it shows), and whether or not the video
++// layer takes the frame, which only shows the picture on screen again.
++// *needed: something was due; returns whether the layer took it.
++static bool flip_paused_osd(struct vo *vo, bool *needed)
++{
++    struct priv *p = vo->priv;
++
++    *needed = should_use_inline_osd_layer(p) && p->osd_needs_enqueue;
++    if (!*needed || !p->osdLayer)
++        return false;
++    bool has_subtitle = p->has_subtitle && p->cachedSubtitleBuffer;
++    CVPixelBufferRef pixbuf = has_subtitle ? CVPixelBufferRetain(p->cachedSubtitleBuffer)
++                                           : create_empty_osd_pixel_buffer(vo);
++    if (!pixbuf)
++        return false;
++    sample_buffer_renderer_flush(p->osdLayer);
++    bool taken = osd_layer_take_at_once(vo, pixbuf);
++    CVPixelBufferRelease(pixbuf);
++    if (taken) {
++        p->osd_needs_enqueue = false;
++        if (has_subtitle)
++            p->osd_layer_dirty = true;
++    }
++    return taken;
+ }
+ 
+ // Callback for osd_draw - renders subtitle bitmaps
+@@ -10869,10 +10915,15 @@ static void flip_page(struct vo *vo)
+             p->rec_cur->make_us = (int32_t)((mp_time_ns() - t) / 1000);
+ 
+         int64_t osd_pts_ns = sample_presentation_pts_ns(p);
+-        osd_buf = create_osd_sample_buffer(vo, osd_pts_ns, &osd_needed);
++        bool osd_taken_at_once = false;
++        if (p->next_osd_at_once) {
++            osd_taken_at_once = flip_paused_osd(vo, &osd_needed);
++        } else {
++            osd_buf = create_osd_sample_buffer(vo, osd_pts_ns, &osd_needed);
++        }
+         bool osd_buf_has_subtitle = osd_buf && p->has_subtitle && p->cachedSubtitleBuffer;
+ 
+-        bool osd_enqueued = !osd_needed;
++        bool osd_enqueued = !osd_needed || osd_taken_at_once;
+ 
+         // A snapped frame waits for its point of the refresh, with its OSD
+         // and video samples made, so that what goes to the layer goes there
+@@ -10984,6 +11035,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     p->next_restart = false;
+     p->next_host_stamp_valid = false;
+     p->next_untimed = false;
++    p->next_osd_at_once = false;
+     if (!frame->current || (frame->repeat && !frame->redraw)) {
+         p->next_pts = MP_NOPTS_VALUE;
+         p->next_present_host_ns = mp_time_ns();
+@@ -11131,6 +11183,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     }
+     p->next_untimed = !(frame->pts > 0) || frame->redraw || frame->still ||
+                       p->next_host_stamp_valid || p->vsync_paused;
++    p->next_osd_at_once = frame->redraw && !p->presentation_host && p->playback_paused;
+     p->next_media_pts_valid = media_pts_is_valid(pts);
+     // A redraw shows the frame already up again, whose stamp it keeps.
+     bool restamp = p->next_media_pts_valid && !p->presentation_host &&

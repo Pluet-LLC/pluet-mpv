@@ -1,0 +1,296 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 +0000
+Subject: [PATCH] avformat/http: a Content-Range without a usable last byte
+ ends with its body
+
+RFC 9110 14.4 gives a 206's Content-Range as "bytes first-last/complete"
+(or "/*"). Servers send other forms too, and 0080's parser read the last
+byte with strtoull() whatever stood there and added one:
+
+  bytes 1048576-/734003200        last byte left out: read as 0
+  bytes 1048576-*/734003200       '*' in its place: read as 0
+  bytes 0-18446744073709551615/*  one past what 64 bits hold after the +1
+
+The first two made every reply that does not start at byte 0 "end before
+start", so no seek worked; the third refused the first reply, so the file
+did not open. A last byte at or past the complete length (an off-by-one
+server) was taken as given. And the offset of a 416's "bytes */N" was read
+as 0, so the 416 that marks the end of a resource of unknown size was not
+recognised as that end.
+
+HTTP/1.1 frames a body by its Content-Length or its chunks (RFC 9112 6.3),
+not by Content-Range, so the body now decides where a 206's bytes end:
+
+- the parser reads positions as RFC 9110 digits only, with overflow
+  checked, and the unit without regard to case. A last byte that is
+  missing, not digits, too large or at or past the complete length leaves
+  the range open; only one before the first is still an error. The
+  unsatisfied form "*/N" takes the complete length and leaves the offset
+  alone;
+- with a Content-Length the range ends at first + length, also where a
+  Content-Range named another end (which would leave bytes on a kept
+  connection, or wait for ones that never come; logged as a warning);
+- a chunked body ends it at its last chunk, likewise, so a bounded request
+  (initial_request_size) is continued past it on the connection even when
+  the Content-Range gave no end or another one;
+- a body that runs to the connection's close needs no end, as before;
+- a 206 with no bytes (Content-Length 0, or a last chunk at once) is
+  refused: the request that continues it would bring the same empty reply
+  again and again.
+
+Ranges given right, which is nearly every server, end where they did.
+
+Test: test_http_content_range.sh (every form, with a Content-Length and
+chunked, in the three request profiles mpv uses: every byte read, a bounded
+range continued once on one connection, empty replies refused after a few
+requests).
+---
+diff --git a/libavformat/http.c b/libavformat/http.c
+index ee0db77..b7ac0e9 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -167,6 +167,11 @@ typedef struct HTTPContext {
+     int end_of_resource; /* The end of an unknown-size resource was reached */
+     /* Reply is a partial response with unknown total ("bytes A-B/" + '*'). */
+     int content_range_unknown_size;
++    /* The body length this reply's header gave, UINT64_MAX without one. */
++    uint64_t reply_body_length;
++    /* Where the body of a chunked 206 starts, its range then ending at its
++     * last chunk (http_buf_read()); UINT64_MAX for any other reply. */
++    uint64_t chunked_range_from;
+ } HTTPContext;
+ 
+ #define OFFSET(x) offsetof(HTTPContext, x)
+@@ -995,30 +1000,98 @@ static int parse_location(HTTPContext *s, const char *p)
+ }
+ 
+ /* "bytes $from-$to/$document_size" */
++/* One RFC 9110 1*DIGIT position at *p; 0 and *p past it when it holds one that
++ * fits in 64 bits, -1 otherwise (nothing, a sign or a space, too many digits). */
++static int read_range_pos(const char **p, uint64_t *v)
++{
++    const char *q = *p;
++    uint64_t n = 0;
++
++    if (!av_isdigit(*q))
++        return -1;
++    for (; av_isdigit(*q); q++) {
++        unsigned d = *q - '0';
++        if (n > (UINT64_MAX - d) / 10)
++            return -1;
++        n = n * 10 + d;
++    }
++    *p = q;
++    *v = n;
++    return 0;
++}
++
++/*
++ * Content-Range (RFC 9110 14.4):
++ *
++ *   "bytes" SP first-pos "-" last-pos "/" ( complete-length / "*" )
++ *   "bytes" SP "*" "/" complete-length          (only on a 416)
++ *
++ * Servers send more than that grammar allows. The last position is left out
++ * ("bytes 100-/1000"), given as '*' ("bytes 100-*" "/1000"), or given as one
++ * that cannot be ("bytes 100-18446744073709551615/" "*", or one at or past the
++ * complete length). The first position and the complete length are still good
++ * then: the range's end is left open (range_end 0) and http_read_header()
++ * closes it where the body ends, which is all a reader has to go by anyway.
++ * Only a last position before the first, which no body can satisfy, is an
++ * error. The unsatisfied form leaves the offset alone, for the 416 handling
++ * that asks where the resource ends.
++ */
+ static int parse_content_range(URLContext *h, const char *p)
+ {
+     HTTPContext *s = h->priv_data;
+-    const char *slash, *end;
+-
+-    if (!strncmp(p, "bytes ", 6)) {
+-        p     += 6;
+-        s->off = strtoull(p, NULL, 10);
+-        s->range_end = 0;
+-        if ((end = strchr(p, '-')) && strlen(end) > 0) {
+-            s->range_end = strtoull(end + 1, NULL, 10) + 1;
+-            if (s->range_end <= s->off) {
+-                av_log(h, AV_LOG_ERROR, "Invalid Content-Range: end %"PRIu64" before start %"PRIu64"\n",
+-                       s->range_end - 1, s->off);
+-                return AVERROR_INVALIDDATA;
+-            }
+-        }
+-        if ((slash = strchr(p, '/')) && strlen(slash) > 0) {
+-            if (av_isdigit(slash[1]))
+-                s->filesize_from_content_range = strtoull(slash + 1, NULL, 10);
+-            else
++    uint64_t first, last, complete = UINT64_MAX;
++    int has_last;
++    const char *slash;
++
++    if (av_strncasecmp(p, "bytes", 5) || !av_isspace(p[5]))
++        goto done; /* a unit other than bytes says nothing about offsets */
++    p += 5;
++    while (av_isspace(*p))
++        p++;
++
++    if ((slash = strchr(p, '/'))) {
++        const char *q = slash + 1;
++        while (av_isspace(*q))
++            q++;
++        if (read_range_pos(&q, &complete) < 0) {
++            complete = UINT64_MAX;
++            if (*q == '*')
+                 s->content_range_unknown_size = 1; /* unknown total size */
++        } else {
++            s->filesize_from_content_range = complete;
+         }
+     }
++
++    if (*p == '*' || read_range_pos(&p, &first) < 0)
++        goto done; /* "*" "/N", or no first position to go by */
++
++    s->off = first;
++    s->range_end = 0;
++    while (av_isspace(*p))
++        p++;
++    if (*p != '-')
++        goto done;
++    p++;
++    while (av_isspace(*p))
++        p++;
++    has_last = read_range_pos(&p, &last) == 0;
++    while (has_last && av_isspace(*p))
++        p++;
++    if (has_last && *p && *p != '/')
++        has_last = 0; /* "100-200x/1000": nothing to trust after the first */
++
++    if (has_last && last < first) {
++        av_log(h, AV_LOG_ERROR, "Invalid Content-Range: end %"PRIu64" before start %"PRIu64"\n",
++               last, first);
++        return AVERROR_INVALIDDATA;
++    }
++    if (has_last && last < complete && last < UINT64_MAX - 1)
++        s->range_end = last + 1;
++    else
++        av_log(h, AV_LOG_DEBUG, "Content-Range at %"PRIu64" without a usable last byte; "
++               "the body's length ends it\n", first);
++
++done:
+     if (s->seekable == -1 && (!s->is_akamai || s->filesize != 2147483647))
+         h->is_streamed = 0; /* we _can_ in fact seek */
+     return 0;
+@@ -1362,9 +1435,14 @@ static int process_line(URLContext *h, char *line, int line_count, int *parsed_h
+         if (!av_strcasecmp(tag, "Location")) {
+             if ((ret = parse_location(s, p)) < 0)
+                 return ret;
+-        } else if (!av_strcasecmp(tag, "Content-Length") &&
+-                   s->filesize == UINT64_MAX) {
+-            s->filesize = strtoull(p, NULL, 10);
++        } else if (!av_strcasecmp(tag, "Content-Length")) {
++            const char *q = p;
++            uint64_t len;
++            if (read_range_pos(&q, &len) < 0)
++                len = UINT64_MAX; /* none we can count on */
++            s->reply_body_length = len;
++            if (s->filesize == UINT64_MAX)
++                s->filesize = len;
+         } else if (!av_strcasecmp(tag, "Content-Range")) {
+             if ((ret = parse_content_range(h, p)) < 0)
+                 return ret;
+@@ -1526,6 +1604,42 @@ static inline int has_header(const char *str, const char *header)
+     return av_stristart(str, header + 2, NULL) || av_stristr(str, header);
+ }
+ 
++/*
++ * Where the bytes of a 206 end. HTTP/1.1 frames a body by its Content-Length
++ * or its chunks (RFC 9112 6.3), not by Content-Range, so the body decides:
++ *  - a Content-Length ends the range at first + length, also when the
++ *    Content-Range named another last byte (which would leave bytes on the
++ *    connection, or wait for ones that never come);
++ *  - a chunked body ends it at its last chunk, likewise;
++ *  - a body that runs to the connection's close needs no end.
++ * A range that would end where it starts is refused: the request that
++ * continues it would bring the same empty reply, again and again.
++ */
++static int settle_reply_range(URLContext *h)
++{
++    HTTPContext *s = h->priv_data;
++
++    if (s->http_code != 206)
++        return 0;
++    if (s->chunksize != UINT64_MAX) {
++        s->chunked_range_from = s->off;
++        return 0;
++    }
++    if (s->reply_body_length == UINT64_MAX)
++        return 0;
++    if (!s->reply_body_length) {
++        av_log(h, AV_LOG_ERROR, "Invalid partial reply: no bytes at %"PRIu64"\n", s->off);
++        return AVERROR_INVALIDDATA;
++    }
++    if (s->reply_body_length > UINT64_MAX - s->off)
++        return 0;
++    if (s->range_end && s->range_end != s->off + s->reply_body_length)
++        av_log(h, AV_LOG_WARNING, "Content-Range ends at %"PRIu64" but the body at %"PRIu64"; "
++               "reading to the body's end\n", s->range_end, s->off + s->reply_body_length);
++    s->range_end = s->off + s->reply_body_length;
++    return 0;
++}
++
+ static int http_read_header(URLContext *h)
+ {
+     HTTPContext *s = h->priv_data;
+@@ -1537,6 +1651,8 @@ static int http_read_header(URLContext *h)
+     s->chunksize = UINT64_MAX;
+     s->filesize_from_content_range = UINT64_MAX;
+     s->content_range_unknown_size = 0;
++    s->reply_body_length = UINT64_MAX;
++    s->chunked_range_from = UINT64_MAX;
+ 
+     for (;;) {
+         int parsed_http_code = 0;
+@@ -1568,6 +1684,9 @@ static int http_read_header(URLContext *h)
+     if (http_err)
+         return http_err;
+ 
++    if ((err = settle_reply_range(h)) < 0)
++        return err;
++
+     // filesize from Content-Range can always be used, even if using chunked Transfer-Encoding
+     if (s->filesize_from_content_range != UINT64_MAX)
+         s->filesize = s->filesize_from_content_range;
+@@ -1864,6 +1983,19 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
+                     s->chunksize);
+ 
+             if (!s->chunksize) {
++                /* the range of a chunked 206 ends with its last chunk */
++                if (s->chunked_range_from != UINT64_MAX) {
++                    if (s->off == s->chunked_range_from) {
++                        av_log(h, AV_LOG_ERROR, "Invalid partial reply: no bytes at %"PRIu64"\n",
++                               s->off);
++                        return AVERROR_INVALIDDATA;
++                    }
++                    if (s->range_end && s->range_end != s->off)
++                        av_log(h, AV_LOG_WARNING, "Content-Range ends at %"PRIu64" but the body "
++                               "at %"PRIu64"; reading on from there\n", s->range_end, s->off);
++                    s->range_end = s->off;
++                    s->chunked_range_from = UINT64_MAX;
++                }
+                 /* a partial reply that ends at its range end is continued */
+                 int more = s->range_end && s->off == s->range_end &&
+                            s->range_end < requested_end(s);
+@@ -2312,6 +2444,7 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+     URLContext *old_hd = NULL;
+     uint64_t old_off = s->off;
+     uint64_t old_range_end = s->range_end;
++    uint64_t old_chunked_range_from = s->chunked_range_from;
+     uint64_t old_chunksize = s->chunksize;
+     int old_chunkend = s->chunkend;
+     int old_willclose = s->willclose;
+@@ -2416,6 +2549,7 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+             s->buf_end = s->buffer + old_buf_size;
+             s->hd      = old_hd;
+             s->range_end = old_range_end;
++            s->chunked_range_from = old_chunked_range_from;
+             s->chunksize = old_chunksize;
+             s->chunkend  = old_chunkend;
+             s->willclose = old_willclose;

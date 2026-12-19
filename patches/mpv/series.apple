@@ -321,3 +321,13 @@
 # so a fill at any speed onto any storage never holds up a decoder
 # (test_demux_cache_writer.sh).
 0420-demux-the-cache-file-is-written-and-read-outside-the-demuxer-lock.patch
+# The audio device listener ends on the core thread it was started and
+# polled on, before that thread ends, instead of on the thread of the client
+# that destroys the player afterwards.
+0422-player-the-audio-device-listener-ends-on-the-core-thread.patch
+# macOS: ao_coreaudio's device listener runs on a queue of its own that is
+# waited out before the ao is freed or its audio unit disposed of.
+0423-ao-coreaudio-the-device-listener-is-waited-out-before-the-ao-goes.patch
+# Media mode: a paused redraw's subtitles go to the OSD layer at once, so a
+# second one shows (test_avf_paused_osd.sh).
+0424-avfoundation-a-paused-redraw-s-subtitles-go-to-the-layer-at-once.patch

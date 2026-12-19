@@ -130,6 +130,9 @@ jobs:
       - name: Test AVFoundation subtitle wait policy
         run: ./scripts/test_avf_osd_ahead.sh
 
+      - name: Test AVFoundation paused redraw subtitles
+        run: ./scripts/test_avf_paused_osd.sh
+
       - name: Test AVFoundation OSD canvas damage
         run: ./scripts/test_avf_osd_damage.sh
 
@@ -183,6 +186,9 @@ jobs:
 
       - name: Test HTTP connection reuse across seeks
         run: bash ./scripts/test_http_persistent.sh
+
+      - name: Test HTTP Content-Range without a usable last byte
+        run: bash ./scripts/test_http_content_range.sh
 
       # The one harness that builds a dependency: the libass series' layout
       # cache is only observable through ass_render_frame itself.

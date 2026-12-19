@@ -280,6 +280,8 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_spdif_truehd_branch.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_tcp_family_lookup.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_http_persistent.sh', str(dest)], check=True)
+                # 0327: a Content-Range without a usable last byte (series.common).
+                subprocess.run(['bash', 'scripts/test_http_content_range.sh', str(dest)], check=True)
 
           if checked == 0:
             raise SystemExit('no (component, group) series resolved; expected at least mpv/apple')

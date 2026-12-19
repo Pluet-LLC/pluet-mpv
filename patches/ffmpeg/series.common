@@ -114,3 +114,9 @@
 # A full TrueHD MAT queue (0039) gives up its oldest frame instead of failing
 # every packet after it.
 0324-spdifenc-a-full-truehd-mat-queue-gives-up-its-oldest-frame.patch
+# A 206 whose Content-Range has no usable last byte ("bytes N-/T", "N-*/T",
+# one too large or past the end) ends where its body does (Content-Length or
+# last chunk), so seeks and bounded requests work against such servers; a
+# 416's "*/T" keeps the offset (test test_http_content_range.sh). After
+# 0080/0081, whose parser it mends.
+0327-http-a-content-range-without-a-usable-last-byte-ends-with-its-body.patch

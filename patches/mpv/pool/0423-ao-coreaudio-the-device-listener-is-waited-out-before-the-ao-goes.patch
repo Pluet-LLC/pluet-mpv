@@ -1,0 +1,155 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:00:00 +0000
+Subject: [PATCH] ao_coreaudio: the device listener is waited out before the ao
+ goes
+
+ao_coreaudio listens for device changes with AudioObjectAddPropertyListener()
+and the ao itself as the callback's context. CoreAudio runs those callbacks on
+a queue of its own, and AudioObjectRemovePropertyListener() does not wait for
+one it has already handed to that queue: a call could run after hotplug
+uninit or uninit had freed the ao (the device list's listener, ended with the
+player, 0422), or, for a playing ao, after uninit() had disposed of the audio
+unit the callback asks for its latency, since the listener was removed last.
+macOS only; the other Apple systems do not build this output.
+
+The listener is now a block CoreAudio runs on a serial queue of the ao's own
+(AudioObjectAddPropertyListenerBlock). Removing it is followed by an empty
+block sent through that queue with dispatch_sync(), which returns only once
+every call queued before it has run, and uninit() does this first, while the
+audio unit is still there. The callback only reads device properties and
+sets atomic event flags, so waiting for it cannot deadlock. A registration
+that fails part way removes what it added (the device list's probe freed the
+ao without hotplug uninit then), and uninit() after an init() that failed
+before registering no longer counts the registrations below zero.
+---
+diff --git a/audio/out/ao_coreaudio.c b/audio/out/ao_coreaudio.c
+index b46ed4a..a7a197c 100644
+--- a/audio/out/ao_coreaudio.c
++++ b/audio/out/ao_coreaudio.c
+@@ -15,6 +15,7 @@
+  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <Block.h>
+ #include <CoreAudio/HostTime.h>
+ #include <libavutil/mathematics.h>
+ 
+@@ -53,6 +54,11 @@ struct priv {
+     dispatch_queue_t queue;
+ 
+     int hotplug_cb_registration_times;
++    // CoreAudio runs the device listener here, a queue of our own, so that
++    // its calls can be waited out before the ao goes (see
++    // unregister_hotplug_cb()).
++    dispatch_queue_t hotplug_queue;
++    AudioObjectPropertyListenerBlock hotplug_block;
+ };
+ 
+ static int64_t ca_get_hardware_latency(struct ao *ao) {
+@@ -489,6 +495,9 @@ static void uninit(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+ 
++    // First, while the audio unit is still there for a call in progress.
++    unregister_hotplug_cb(ao);
++
+     if (p->queue) {
+         dispatch_sync(p->queue, ^{
+             cancel_and_release_idle_work(p);
+@@ -508,15 +517,10 @@ static void uninit(struct ao *ao)
+                               &p->original_asbd);
+         CHECK_CA_WARN("could not restore physical stream format");
+     }
+-
+-    unregister_hotplug_cb(ao);
+ }
+ 
+-static OSStatus hotplug_cb(AudioObjectID id, UInt32 naddr,
+-                           const AudioObjectPropertyAddress addr[],
+-                           void *ctx)
++static void hotplug_cb(struct ao *ao)
+ {
+-    struct ao *ao = ctx;
+     struct priv *p = ao->priv;
+     MP_VERBOSE(ao, "Handling potential hotplug event...\n");
+     AudioDeviceID old_device = p->device;
+@@ -528,7 +532,6 @@ static OSStatus hotplug_cb(AudioObjectID id, UInt32 naddr,
+             reinit_latency(ao);
+     }
+     ao_hotplug_event(ao);
+-    return noErr;
+ }
+ 
+ static uint32_t hotplug_properties[] = {
+@@ -559,6 +562,12 @@ static bool register_hotplug_cb(struct ao *ao)
+     if (p->hotplug_cb_registration_times++)
+         return true;
+ 
++    p->hotplug_queue = dispatch_queue_create("io.mpv.coreaudio_hotplug",
++                                             DISPATCH_QUEUE_SERIAL);
++    p->hotplug_block = Block_copy(^(UInt32 naddr, const AudioObjectPropertyAddress *addr) {
++        hotplug_cb(ao);
++    });
++
+     OSStatus err = noErr;
+     for (int i = 0; i < MP_ARRAY_SIZE(hotplug_properties); i++) {
+         AudioObjectPropertyAddress addr = {
+@@ -566,8 +575,8 @@ static bool register_hotplug_cb(struct ao *ao)
+             kAudioObjectPropertyScopeGlobal,
+             kAudioObjectPropertyElementMain
+         };
+-        err = AudioObjectAddPropertyListener(
+-            kAudioObjectSystemObject, &addr, hotplug_cb, (void *)ao);
++        err = AudioObjectAddPropertyListenerBlock(
++            kAudioObjectSystemObject, &addr, p->hotplug_queue, p->hotplug_block);
+         if (err != noErr) {
+             char *c1 = mp_tag_str(hotplug_properties[i]);
+             char *c2 = mp_tag_str(err);
+@@ -579,14 +588,23 @@ static bool register_hotplug_cb(struct ao *ao)
+     return true;
+ 
+ coreaudio_error:
++    // leave nothing registered behind a failure
++    unregister_hotplug_cb(ao);
+     return false;
+ }
+ 
++// AudioObjectRemovePropertyListener() does not wait for a call CoreAudio has
++// already handed to its own queue: such a call could run after the ao was
++// freed, or while uninit() disposes of the audio unit it asks for its latency.
++// The listener runs on hotplug_queue instead, and once it is removed an empty
++// block sent through that serial queue returns only after every call queued
++// before it has finished.
+ static void unregister_hotplug_cb(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+ 
+-    if (--p->hotplug_cb_registration_times)
++    // uninit() after an init() that failed before registering
++    if (p->hotplug_cb_registration_times <= 0 || --p->hotplug_cb_registration_times)
+         return;
+ 
+     OSStatus err = noErr;
+@@ -596,14 +614,20 @@ static void unregister_hotplug_cb(struct ao *ao)
+             kAudioObjectPropertyScopeGlobal,
+             kAudioObjectPropertyElementMain
+         };
+-        err = AudioObjectRemovePropertyListener(
+-            kAudioObjectSystemObject, &addr, hotplug_cb, (void *)ao);
++        err = AudioObjectRemovePropertyListenerBlock(
++            kAudioObjectSystemObject, &addr, p->hotplug_queue, p->hotplug_block);
+         if (err != noErr) {
+             char *c1 = mp_tag_str(hotplug_properties[i]);
+             char *c2 = mp_tag_str(err);
+             MP_ERR(ao, "failed to set device listener %s (%s)", c1, c2);
+         }
+     }
++
++    dispatch_sync(p->hotplug_queue, ^{});
++    dispatch_release(p->hotplug_queue);
++    p->hotplug_queue = NULL;
++    Block_release(p->hotplug_block);
++    p->hotplug_block = NULL;
+ }
+ 
+ #define OPT_BASE_STRUCT struct priv
