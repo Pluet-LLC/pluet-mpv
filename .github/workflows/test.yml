@@ -69,6 +69,20 @@ jobs:
           python -m pip install meson==1.4.2
           brew install ninja
           brew install rename
+          brew install rustup
+
+      # As publish.yml does: the Rust toolchain toolchain/apple.txt pins, with
+      # rust-std for the slices that build spatial audio (iOS here). The
+      # runner image's own Rust, if any, has no Apple mobile targets.
+      - name: Install the pinned Rust toolchain
+        run: |
+          rust_version="$(sed -n 's/^rust=//p' toolchain/apple.txt)"
+          test -n "$rust_version"
+          rustup toolchain install "$rust_version" --profile minimal --no-self-update \
+            --component rustc,cargo,rust-std \
+            --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-tvos,aarch64-apple-tvos-sim
+          rustup which --toolchain "$rust_version" rustc
+          rustup which --toolchain "$rust_version" cargo
 
       - name: Build GPL version
         run: |
