@@ -321,3 +321,8 @@
 # so a fill at any speed onto any storage never holds up a decoder
 # (test_demux_cache_writer.sh).
 0420-demux-the-cache-file-is-written-and-read-outside-the-demuxer-lock.patch
+# The layouts the system may spatialize on a route that does (AirPods, an
+# iPhone's speakers): --ao-avfoundation-spatialize, multichannel (as
+# before), all (stereo as the person chose for it, AVPlayer's video rule) or
+# none (test_ao_avfoundation_spatialize.sh).
+0421-avfoundation-the-layouts-the-system-may-spatialize.patch

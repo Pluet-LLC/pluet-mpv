@@ -1,0 +1,144 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:45:00 +0000
+Subject: [PATCH] avfoundation: the layouts the system may spatialize
+
+AVSampleBufferAudioRenderer spatializes multichannel sound only, unless it
+is told otherwise (allowedAudioSpatializationFormats defaults to
+Multichannel), so stereo played through ao_avfoundation was never
+spatialized on AirPods or an iPhone's speakers, whatever the person chose
+for stereo in Control Center (Spatialize Stereo). AVPlayer allows mono,
+stereo and multichannel for a video's sound.
+
+--ao-avfoundation-spatialize=<multichannel|all|none> sets the layouts the
+renderer, and the AVPlayer item that Dolby Digital (Plus) passes through,
+may spatialize. multichannel, the default, is what was there before; all
+is AVPlayer's video rule; none spatializes nothing. A route that does not
+spatialize (HDMI, a receiver, a USB DAC) is unaffected by any of them: the
+system spatializes only where Spatial Audio is on, so passthrough and
+multichannel PCM to a receiver stay exactly as they were.
+---
+ DOCS/man/ao.rst             | 10 +++++++
+ audio/out/ao_avfoundation.m | 53 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 63 insertions(+)
+
+diff --git a/DOCS/man/ao.rst b/DOCS/man/ao.rst
+index 7eb7c97..4198d86 100644
+--- a/DOCS/man/ao.rst
++++ b/DOCS/man/ao.rst
+@@ -159,6 +159,16 @@ Available audio output drivers are:
+         if mpv is not started out of the bundle,
+         though playback with spatial audio off always works.
+ 
++    ``--ao-avfoundation-spatialize=<multichannel|all|none>``
++        The source layouts the system may spatialize on a route that does it
++        (AirPods and Beats, an iPhone's or iPad's speakers, with Spatial
++        Audio on; never HDMI, a receiver or a USB DAC). ``multichannel``
++        (default): 5.1, 7.1 and up, the renderer's own default. ``all``: mono
++        and stereo too, as AVPlayer does for a video's sound, so stereo is
++        spatialized as the user chose for it (Spatialize Stereo).
++        ``none``: nothing. Also applies to Dolby Digital (Plus) handed to
++        the system (iOS and tvOS).
++
+ ``audiounit`` (iOS only)
+     Native iOS audio output driver using ``AudioUnits`` and AudioToolbox.
+ 
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 408ba5e..f2a1ff5 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -480,6 +480,8 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     // AVPlayer. Disable to let the next configured audio output handle the
+     // bitstream instead.
+     bool opt_accept_compressed;
++    // AVF_SPATIALIZE_*: the layouts the system may spatialize.
++    int opt_spatialize;
+     // How far ahead of the observed playhead the elementary stream is fed,
+     // in seconds. The system's audio decode pipeline reads unboundedly far
+     // ahead of the playhead (the loader's read offset sits pinned at the
+@@ -595,6 +597,21 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     AVP_START_JOIN,
+ };
+ 
++// Which source layouts the system may spatialize (--ao-avfoundation-
++// spatialize): on a route that spatializes (AirPods and Beats, an iPhone's
++// or iPad's own speakers, with Spatial Audio on), never anywhere else (HDMI,
++// a receiver, a USB DAC are left as they are).
++// MULTICHANNEL: 5.1, 7.1 and up only; the renderer's own default (as before).
++// ALL: mono and stereo too, the way AVPlayer treats a video's sound: stereo
++//   is then spatialized as the person chose for it (Control Center's
++//   Spatialize Stereo), multichannel always.
++// NONE: nothing is spatialized.
++enum {
++    AVF_SPATIALIZE_MULTICHANNEL,
++    AVF_SPATIALIZE_ALL,
++    AVF_SPATIALIZE_NONE,
++};
++
+ // PCM sink: the buffers one call of feed() gives the renderer at most (of a
+ // tenth of a second each; it holds about 2 s), and how long after the core
+ // had nothing to give it is asked again.
+@@ -1468,6 +1485,23 @@ static void feed_avp(struct ao *ao)
+         avp_sound_wait_over(ao);
+ }
+ 
++#if HAVE_MACOS_12_FEATURES
++// The layouts the system may spatialize, as --ao-avfoundation-spatialize
++// says (AVF_SPATIALIZE_*).
++API_AVAILABLE(macos(12.0), ios(15.0), tvos(15.0))
++static AVAudioSpatializationFormats avf_spatialization_formats(int choice)
++{
++    switch (choice) {
++    case AVF_SPATIALIZE_ALL:
++        return AVAudioSpatializationFormatMonoStereoAndMultichannel;
++    case AVF_SPATIALIZE_NONE:
++        return AVAudioSpatializationFormatNone;
++    default:
++        return AVAudioSpatializationFormatMultichannel;
++    }
++}
++#endif
++
+ // An asset/item pair for the player, which reads the window from offset 0 and
+ // starts at time 0, and the transport's state for it.
+ static void avp_new_item(struct ao *ao)
+@@ -1481,6 +1515,12 @@ static void avp_new_item(struct ao *ao)
+     [p->asset.resourceLoader setDelegate:p->loader queue:p->queue];
+     p->item = [[AVPlayerItem alloc] initWithAsset:p->asset];
+     p->item.canUseNetworkResourcesForLiveStreamingWhilePaused = YES;
++#if HAVE_MACOS_12_FEATURES
++    // Dolby Digital (Plus), Atmos included, decoded by the system: spatialized
++    // on a route that does it, as --ao-avfoundation-spatialize says.
++    if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *))
++        p->item.allowedAudioSpatializationFormats = avf_spatialization_formats(p->opt_spatialize);
++#endif
+     [p->player replaceCurrentItemWithPlayerItem:p->item];
+ 
+     p->avp_ended = false;
+@@ -3074,6 +3114,15 @@ static int init(struct ao *ao)
+         MP_VERBOSE(ao, "AVSampleBufferAudioRenderer failed to initialize\n");
+         goto error;
+     }
++#if HAVE_MACOS_12_FEATURES
++    if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
++        p->renderer.allowedAudioSpatializationFormats =
++            avf_spatialization_formats(p->opt_spatialize);
++        MP_VERBOSE(ao, "spatialization: %s\n",
++                   p->opt_spatialize == AVF_SPATIALIZE_ALL ? "mono, stereo and multichannel" :
++                   p->opt_spatialize == AVF_SPATIALIZE_NONE ? "none" : "multichannel");
++    }
++#endif
+     if ((p->synchronizer = [[AVSampleBufferRenderSynchronizer alloc] init]) == nil) {
+         MP_FATAL(ao, "failed to create rendering synchronizer\n");
+         MP_VERBOSE(ao, "AVSampleBufferRenderSynchronizer failed to initialize\n");
+@@ -3514,6 +3563,10 @@ static bool pooled_set_pause(struct ao *ao, bool paused)
+         {"max-lookahead", OPT_DOUBLE(opt_max_lookahead), M_RANGE(0, 10)},
+ #endif
+         {"accept-compressed", OPT_BOOL(opt_accept_compressed)},
++        {"spatialize", OPT_CHOICE(opt_spatialize,
++            {"multichannel", AVF_SPATIALIZE_MULTICHANNEL},
++            {"all", AVF_SPATIALIZE_ALL},
++            {"none", AVF_SPATIALIZE_NONE})},
+         {"compressed-lead", OPT_DOUBLE(opt_compressed_lead), M_RANGE(1, 30)},
+         // ("join", which starts the picture before the sound and never plays
+         // the first part of the sound after a seek, was there to compare on
+-- 

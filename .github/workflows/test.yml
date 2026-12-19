@@ -50,6 +50,9 @@ jobs:
       - name: Test AO compressed-audio option
         run: ./scripts/test_ao_compressed_audio_option.sh
 
+      - name: Test AO spatialize option
+        run: ./scripts/test_ao_avfoundation_spatialize.sh
+
       - name: Test AVFoundation timebase servo
         run: ./scripts/test_avf_timebase_servo.sh
 
