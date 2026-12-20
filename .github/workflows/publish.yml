@@ -464,7 +464,15 @@ jobs:
     name: Publish apple
     # The release job opened the run's release (on main), so it must have
     # succeeded; elsewhere it opened nothing and succeeds all the same.
-    needs: [plan, build-apple, release]
+    # Every platform's build must be through before anything is uploaded: a
+    # group published while another group's build failed would leave assets
+    # no manifest names, and the next run's rebuild of the same key would then
+    # be refused. Skipped builds (nothing stale) don't block.
+    needs: [plan, release, build-apple, build-linux, build-windows]
+    if: >-
+      always() && !cancelled() && needs.build-apple.result == 'success'
+      && needs.release.result == 'success'
+      && !contains(needs.*.result, 'failure')
     permissions:
       contents: write
     runs-on: macos-26
@@ -711,7 +719,7 @@ jobs:
     # the group name and its artifact glob, both of which come from the group's
     # own group.json (via `keys.py groups`/`variants`) rather than being
     # restated here.
-    needs: [plan, release, build-linux, build-windows]
+    needs: [plan, release, build-apple, build-linux, build-windows]
     # always(): a group with nothing stale has a *skipped* build job, and a
     # skipped need would otherwise skip this job -- silently publishing nothing
     # and leaving the commit unpinnable. The per-row gate below decides which
@@ -720,6 +728,7 @@ jobs:
     if: >-
       always() && !cancelled() && needs.plan.outputs.stale_groups != ''
       && needs.release.result == 'success'
+      && !contains(needs.*.result, 'failure')
     permissions:
       contents: write
     runs-on: ubuntu-26.04
