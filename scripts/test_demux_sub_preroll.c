@@ -16,6 +16,7 @@
 #define MP_NOPTS_VALUE (-0x1p+63)
 #define MP_PTS_OR_DEF(a, def) ((a) == MP_NOPTS_VALUE ? (def) : (a))
 #define MP_VERBOSE(ctx, ...) ((void)(ctx))
+#define MPMAX(a, b) ((a) > (b) ? (a) : (b))
 #define MP_TARRAY_APPEND(ctx, p, idx, ...) do {                     \
         (p) = realloc((p), sizeof(*(p)) * ((idx) + 1));             \
         assert(p);                                                  \
@@ -48,11 +49,23 @@ typedef struct demuxer_desc {
 } demuxer_desc_t;
 struct demux_opts { double sub_preroll_secs; };
 struct demux_internal;
+// A disc's stream: its navigation state (stream/stream.h).
+enum { STREAM_CTRL_GET_NAV_STATE = 1 };
+struct stream_nav_state { bool nav_active, menu_active, still_active, drain_pending; };
+struct stream { bool answers; struct stream_nav_state nav; };
+static int stream_control(struct stream *s, int cmd, void *arg)
+{
+    if (cmd != STREAM_CTRL_GET_NAV_STATE || !s->answers)
+        return 0;
+    *(struct stream_nav_state *)arg = s->nav;
+    return 1;
+}
 struct demuxer {
     const demuxer_desc_t *desc;
     const char *filetype;
     struct demux_internal *in;
     struct demux_opts *opts;
+    struct stream *stream;
 };
 struct demux_packet_pool;
 
@@ -180,6 +193,7 @@ static struct mp_codec_params codecs[NUM_STREAMS] = {
     {"h264"}, {"ac3"}, {"hdmv_pgs_subtitle"}, {"ac3"},
 };
 static struct sh_stream shs[NUM_STREAMS], *sh_list[NUM_STREAMS];
+static struct stream disc;
 static struct demux_opts opts = {.sub_preroll_secs = 7};
 static struct demuxer d_thread, d_user;
 static struct demux_internal in;
@@ -197,7 +211,8 @@ static void rig(const demuxer_desc_t *desc, const char *filetype)
     free(in.sub_preroll.out);
     in = (struct demux_internal){.d_thread = &d_thread, .d_user = &d_user,
         .streams = sh_list, .num_streams = NUM_STREAMS, .max_bytes = 150 << 20};
-    d_thread = (struct demuxer){.desc = desc, .filetype = filetype, .in = &in};
+    d_thread = (struct demuxer){.desc = desc, .filetype = filetype, .in = &in, .stream = &disc};
+    disc = (struct stream){0};
     d_user = (struct demuxer){.desc = desc, .in = &in, .opts = &opts};
     opts.sub_preroll_secs = 7;
     num_seeks = 0;
@@ -430,6 +445,49 @@ int main(void)
         if (failures != before)
             printf("(left alone, case %d)\n", i);
     }
+    // A disc: its titles are read back as any file; a menu (whose seeks are
+    // program skips), a still, a jump the disc made itself, or a stream that
+    // gives no state are left to it.
+    for (int i = 0; i < 5; i++) {
+        rig(&demuxer_desc_lavf, "mpeg");
+        make_file(1.0, subs, 4);
+        in.nav_active = true;
+        disc = (struct stream){.answers = i != 4, .nav = {.nav_active = true,
+            .menu_active = i == 1, .still_active = i == 2, .drain_pending = i == 3}};
+        int before = failures;
+        seek(7.5, SEEK_HR, true);
+        if (i == 0) {
+            CHECK(in.sub_preroll.active && fabs(seek_pts[0] - 0.5) < 1e-9 && seek_flags[0] == 0);
+            drain(100000);
+            CHECK(count_sub(2.0) == 1 && got[V].key[0] && fabs(got[V].dts[0] - 7.0) < 1e-9);
+            CHECK(handed + freed == reads);
+        } else {
+            CHECK(!in.sub_preroll.active && num_seeks == 1 && fabs(seek_pts[0] - 7.5) < 1e-9 &&
+                  seek_flags[0] == SEEK_HR);
+            drain(100000);
+            CHECK(handed == reads && freed == 0);
+        }
+        if (failures != before)
+            printf("(disc, case %d)\n", i);
+    }
+
+    // Not before the start: a target less than the preroll from 0 reads from
+    // 0 (a disc takes no time before its title); a negative one goes on back.
+    rig(&demuxer_desc_lavf, "mpegts");
+    make_file(1.0, subs, 4);
+    seek(3.5, SEEK_HR, true);
+    CHECK(in.sub_preroll.active && num_seeks == 1 && seek_pts[0] == 0);
+    drain(100000);
+    CHECK(count_sub(2.0) == 1 && got[V].key[0] && fabs(got[V].dts[0] - 3.0) < 1e-9);
+    CHECK(handed + freed == reads);
+    rig(&demuxer_desc_lavf, "mpegts");
+    make_file(1.0, subs, 4);
+    int nf = SEEK_HR;
+    in.sub_preroll_seek = true;
+    in.sub_preroll_seek_pts = -1.0;
+    CHECK(fabs(sub_preroll_start(&in, -1.0, &nf) - -8.0) < 1e-9 && nf == 0);
+    sub_preroll_reset(&in);
+
     // A demuxer's own seek at the very time of a player's that is pending in
     // name only: once execute_seek() has taken it, it's gone.
     rig(&demuxer_desc_lavf, "mpegts");

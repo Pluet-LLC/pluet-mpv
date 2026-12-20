@@ -27,14 +27,16 @@ than the forward buffer); nothing is decoded twice; what is read in
 addition is the stretch before that keyframe. Without a keyframe in the
 stretch, the held packets are dropped and it is the ordinary exact seek to
 the target again. A seek queued meanwhile stops it and frees what is held.
-Backward playback, disc menus and keyframe seeks are left as they were, as
-are Matroska, MP4 and the timeline (whose pieces are demuxers of their
-own).
+A disc's titles are read back as any file (not before the title's start);
+its menus (whose seeks are program skips), stills and the seeks that follow
+a jump the disc made itself are left to it. Backward playback and keyframe
+seeks are left as they were, as are Matroska, MP4 and the timeline (whose
+pieces are demuxers of their own).
 
 Tests: test_demux_sub_preroll.sh (the functions, compiled from the series,
 over a model of a transport stream: what is handed on, nothing twice and
-nothing lost, the fallback, the cap, a seek queued meanwhile, the cases
-left alone).
+nothing lost, the fallback, the cap, a seek queued meanwhile, a disc's
+titles and menus, the start, the cases left alone).
 ---
 diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
 index bc42fa0..457c7a1 100644
@@ -58,7 +60,7 @@ index bc42fa0..457c7a1 100644
  ----------------
  
 diff --git a/demux/demux.c b/demux/demux.c
-index c937c73..ca93adf 100644
+index c937c73..3182b57 100644
 --- a/demux/demux.c
 +++ b/demux/demux.c
 @@ -130,6 +130,8 @@ const struct m_sub_options demux_conf = {
@@ -127,7 +129,7 @@ index c937c73..ca93adf 100644
      if (demuxer->desc->close)
          demuxer->desc->close(in->d_thread);
      demuxer->priv = NULL;
-@@ -2363,6 +2387,221 @@ static bool lazy_stream_needs_wait(struct demux_stream *ds)
+@@ -2363,6 +2387,238 @@ static bool lazy_stream_needs_wait(struct demux_stream *ds)
              in->demux_ts <= ds->force_read_until);
  }
  
@@ -166,6 +168,20 @@ index c937c73..ca93adf 100644
 +           (demux->filetype && !strncmp(demux->filetype, "mov,", 4));
 +}
 +
++// A disc's own navigation: a menu (whose seeks are program skips), a still or
++// a jump the disc made itself is left to it; its titles are played as any
++// file. (Called by the demuxer thread, whose stream it is.)
++static bool sub_preroll_disc_busy(struct demux_internal *in)
++{
++    if (!in->nav_active)
++        return false;
++    struct stream_nav_state nav = {0};
++    if (!in->d_thread->stream ||
++        stream_control(in->d_thread->stream, STREAM_CTRL_GET_NAV_STATE, &nav) < 1)
++        return true;
++    return nav.menu_active || nav.still_active || nav.drain_pending;
++}
++
 +// Called locked, from execute_seek(). Returns where the demuxer is to seek to,
 +// and with what flags.
 +static double sub_preroll_start(struct demux_internal *in, double pts,
@@ -179,7 +195,8 @@ index c937c73..ca93adf 100644
 +    double secs = in->d_user->opts->sub_preroll_secs;
 +    if (!player_seek || !(*flags & SEEK_HR) || pts == MP_NOPTS_VALUE ||
 +        (*flags & (SEEK_FACTOR | SEEK_FORWARD)) || in->back_demuxing ||
-+        in->nav_active || !(secs > 0) || sub_preroll_own(in->d_thread))
++        !(secs > 0) || sub_preroll_own(in->d_thread) ||
++        sub_preroll_disc_busy(in))
 +        return pts;
 +
 +    struct sh_stream *video = NULL;
@@ -205,8 +222,10 @@ index c937c73..ca93adf 100644
 +    sp->video = video;
 +    sp->key_dts = MP_NOPTS_VALUE;
 +    *flags &= ~(unsigned)SEEK_HR;
-+    MP_VERBOSE(in, "reading the subtitles from %f on\n", pts - secs);
-+    return pts - secs;
++    // (Not before a title's start: a disc takes no time before it.)
++    double low = pts >= 0 ? MPMAX(pts - secs, 0) : pts - secs;
++    MP_VERBOSE(in, "reading the subtitles from %f on\n", low);
++    return low;
 +}
 +
 +static void sub_preroll_hold(struct demux_internal *in, struct demux_packet *dp)
@@ -349,7 +368,7 @@ index c937c73..ca93adf 100644
  // Returns true if there was "progress" (lock was released temporarily).
  static bool read_packet(struct demux_internal *in)
  {
-@@ -2477,7 +2716,7 @@ static bool read_packet(struct demux_internal *in)
+@@ -2477,7 +2733,7 @@ static bool read_packet(struct demux_internal *in)
  
      bool eof = true;
      if (demux->desc->read_packet && !demux_read_interrupted(demux))
@@ -358,7 +377,7 @@ index c937c73..ca93adf 100644
  
      // Pluet: into the cache file here, still outside the lock, so the
      // storage never holds up a reader. Only this thread creates, writes and
-@@ -2678,12 +2917,14 @@ static void execute_seek(struct demux_internal *in)
+@@ -2678,12 +2934,14 @@ static void execute_seek(struct demux_internal *in)
      if (in->recorder)
          mp_recorder_mark_discontinuity(in->recorder);
  
@@ -375,7 +394,7 @@ index c937c73..ca93adf 100644
  
      MP_VERBOSE(in, "seek done\n");
  
-@@ -4254,6 +4495,8 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
+@@ -4254,6 +4512,8 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
          in->seeking = true;
          in->seek_flags = flags;
          in->seek_pts = seek_pts;
