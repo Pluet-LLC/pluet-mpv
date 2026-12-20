@@ -171,6 +171,9 @@ jobs:
                 # 0420 (series.apple, .linux, .windows): the cache file
                 # written and read outside the demuxer lock.
                 subprocess.run(['bash', 'scripts/test_demux_cache_writer.sh', str(dest)], check=True)
+                # 0425 (series.apple, .linux, .windows): an exact seek reads
+                # back for the subtitle shown at its target.
+                subprocess.run(['bash', 'scripts/test_demux_sub_preroll.sh', str(dest)], check=True)
               if component == 'mpv' and group in ('linux', 'windows'):
                 # 0025/0306/0373: the hwdec error recovery and the decoder
                 # that takes over, as these series have them.

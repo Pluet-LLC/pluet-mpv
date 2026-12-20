@@ -22,3 +22,8 @@
 # polled on, before that thread ends, instead of on the thread of the client
 # that destroys the player afterwards.
 0422-player-the-audio-device-listener-ends-on-the-core-thread.patch
+# An exact seek or a start with a subtitle on reads back for the subtitle
+# shown at the target (a DVD's, a Blu-ray's PGS, DVB, teletext), where the
+# demuxer doesn't itself (Matroska, MP4): the stretch before the keyframe,
+# only its subtitles kept (test_demux_sub_preroll.sh).
+0425-demux-an-exact-seek-reads-back-for-the-subtitle-shown-at-its-target.patch

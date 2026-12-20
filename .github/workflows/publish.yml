@@ -133,6 +133,9 @@ jobs:
       - name: Test AVFoundation paused redraw subtitles
         run: ./scripts/test_avf_paused_osd.sh
 
+      - name: Test the subtitle shown at an exact seek's target
+        run: ./scripts/test_demux_sub_preroll.sh
+
       - name: Test AVFoundation OSD canvas damage
         run: ./scripts/test_avf_osd_damage.sh
 

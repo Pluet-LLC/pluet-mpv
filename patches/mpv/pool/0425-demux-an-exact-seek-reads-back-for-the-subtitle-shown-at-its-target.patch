@@ -1,0 +1,398 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 21:00:00 +0000
+Subject: [PATCH] demux: an exact seek reads back for the subtitle shown at its
+ target
+
+A picture subtitle (a DVD's VobSub, a Blu-ray's PGS, DVB subtitles and
+teletext pages) is one packet at its start and stays on screen until the
+next one clears or replaces it. An exact seek or a start (--start, a
+resume) read on from the keyframe before the target, so a subtitle that had
+started before it was never read: nothing showed until the next one, also
+in the middle of a line. Matroska reads back for it (its subtitle preroll),
+and MP4 starts each track at its own last sample before the target; DVD
+and Blu-ray discs, VOB, M2TS and TS files had nothing.
+
+execute_seek() now does it for every demuxer that doesn't: a seek the
+player asked for (queue_seek(), not the cache's or a refresh's own), exact,
+with a subtitle track on (not the decoder's captions) and a picture, goes
+--demuxer-subtitle-preroll-secs (default 7) before the target, without the
+exact flag, and read_lower_packet() holds what comes there. A video
+keyframe at or before the target drops what is held of the picture and of
+the other tracks before it; the subtitles stay. Once the picture is past
+the target (its next keyframe after it, or a packet decoded after it), the
+held packets go on, the subtitles first: the picture and the sound start
+where the exact seek would have started them, and the subtitle shown at the
+target is in the decoder with them. At most a GOP is held (and never more
+than the forward buffer); nothing is decoded twice; what is read in
+addition is the stretch before that keyframe. Without a keyframe in the
+stretch, the held packets are dropped and it is the ordinary exact seek to
+the target again. A seek queued meanwhile stops it and frees what is held.
+Backward playback, disc menus and keyframe seeks are left as they were, as
+are Matroska, MP4 and the timeline (whose pieces are demuxers of their
+own).
+
+Tests: test_demux_sub_preroll.sh (the functions, compiled from the series,
+over a model of a transport stream: what is handed on, nothing twice and
+nothing lost, the fallback, the cap, a seek queued meanwhile, the cases
+left alone).
+---
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index bc42fa0..457c7a1 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -792,6 +792,16 @@ Playback Control
+ 
+     Setting this to a high value may lead to quadratic runtime behavior.
+ 
++``--demuxer-subtitle-preroll-secs=<seconds>``
++    How far before the target an exact seek reads, when a subtitle track is
++    on, for a subtitle that started before the target and is still shown there
++    (default: 7). Picture subtitles (DVD, Blu-ray PGS, DVB, teletext) are one
++    packet at their start; without this, a seek into the middle of one shows
++    nothing until the next. Only the packets are read: what comes before the
++    last video keyframe at or before the target is dropped, the subtitles are
++    kept. 0 turns it off. Matroska has its own (see
++    ``--demuxer-mkv-subtitle-preroll``), and MP4 needs none.
++
+ Program Behavior
+ ----------------
+ 
+diff --git a/demux/demux.c b/demux/demux.c
+index c937c73..ca93adf 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -130,6 +130,8 @@ const struct m_sub_options demux_conf = {
+             M_RANGE(0, 1024)},
+         {"demuxer-backward-playback-step", OPT_DOUBLE(back_seek_size),
+             M_RANGE(0, DBL_MAX)},
++        {"demuxer-subtitle-preroll-secs", OPT_DOUBLE(sub_preroll_secs),
++            M_RANGE(0, DBL_MAX)},
+         {"metadata-codepage", OPT_STRING(meta_cp)},
+         {"directory-filter-types", OPT_STRINGLIST(directory_filter)},
+         {"autocreate-playlist", OPT_CHOICE(autocreate_playlist,
+@@ -151,6 +153,7 @@ const struct m_sub_options demux_conf = {
+         .video_back_preroll = -1,
+         .audio_back_preroll = -1,
+         .back_seek_size = 60,
++        .sub_preroll_secs = 7,
+         .back_batch = {
+             [STREAM_VIDEO] = 1,
+             [STREAM_AUDIO] = 10,
+@@ -163,6 +166,20 @@ const struct m_sub_options demux_conf = {
+     .get_sub_options = get_demux_sub_opts,
+ };
+ 
++// Pluet: an exact seek's subtitles, see sub_preroll_start().
++struct sub_preroll {
++    bool active;
++    double target;              // the seek's target
++    int flags;                  // and its flags
++    struct sh_stream *video;    // the stream whose keyframe the seek needs
++    double key_dts;             // that keyframe's, NOPTS before one is held
++    struct demux_packet **held; // read since the seek, in order
++    int num_held;
++    size_t held_bytes;
++    struct demux_packet **out;  // to be returned, in order
++    int num_out;
++};
++
+ struct demux_internal {
+     struct mp_log *log;
+     struct mpv_global *global;
+@@ -254,6 +271,10 @@ struct demux_internal {
+                                 // by demux_read_interrupted()
+     int seek_flags;             // flags for next seek (if seeking==true)
+     double seek_pts;
++    // Pluet: the seek queued is the player's (queue_seek()), at this time.
++    bool sub_preroll_seek;
++    double sub_preroll_seek_pts;
++    struct sub_preroll sub_preroll; // touched by the demuxer thread only
+ 
+     // (fields for debugging)
+     double seeking_in_progress; // low level seek state
+@@ -494,6 +515,7 @@ static void find_backward_restart_pos(struct demux_stream *ds);
+ static struct demux_packet *find_seek_target(struct demux_queue *queue,
+                                              double pts, int flags);
+ static void prune_old_packets(struct demux_internal *in);
++static void sub_preroll_reset(struct demux_internal *in);
+ static void dumper_close(struct demux_internal *in);
+ static void demux_convert_tags_charset(struct demuxer *demuxer);
+ 
+@@ -1138,6 +1160,8 @@ static void demux_shutdown(struct demux_internal *in)
+ 
+     dumper_close(in);
+ 
++    sub_preroll_reset(in);
++
+     if (demuxer->desc->close)
+         demuxer->desc->close(in->d_thread);
+     demuxer->priv = NULL;
+@@ -2363,6 +2387,221 @@ static bool lazy_stream_needs_wait(struct demux_stream *ds)
+             in->demux_ts <= ds->force_read_until);
+ }
+ 
++// Pluet: an exact seek's subtitles. A picture subtitle (a DVD's, a Blu-ray's
++// PGS, DVB and teletext pages) is one packet at its start and stays on
++// screen until the next; a seek into the middle of one reads on from the
++// keyframe before the target and never sees it, and nothing showed until
++// the next one. Matroska reads back for it itself (its subtitle preroll),
++// and MP4 starts every track at its own last sample before the target.
++// Elsewhere, an exact seek with a subtitle on goes to the preroll's length
++// before the target and holds what is read there: what came before the last
++// keyframe at or before the target is dropped (the picture and sound start
++// as the seek would have them start), the subtitles are kept. Once the
++// video is past the target, the held packets go on, the subtitles first in
++// their order. Nothing is decoded twice; only the stretch before the
++// keyframe is read in addition. Without a keyframe in that stretch, it is
++// an ordinary exact seek to the target again.
++static void sub_preroll_reset(struct demux_internal *in)
++{
++    struct sub_preroll *sp = &in->sub_preroll;
++    for (int n = 0; n < sp->num_held; n++)
++        demux_packet_pool_push(in->packet_pool, sp->held[n]);
++    for (int n = 0; n < sp->num_out; n++)
++        demux_packet_pool_push(in->packet_pool, sp->out[n]);
++    sp->num_held = sp->num_out = 0;
++    sp->held_bytes = 0;
++    sp->active = false;
++}
++
++// Demuxers that see to it themselves (see above). The timeline's own pieces
++// are demuxers of their own, which do it where needed.
++static bool sub_preroll_own(struct demuxer *demux)
++{
++    return demux->desc == &demuxer_desc_matroska ||
++           demux->desc == &demuxer_desc_timeline ||
++           (demux->filetype && !strncmp(demux->filetype, "mov,", 4));
++}
++
++// Called locked, from execute_seek(). Returns where the demuxer is to seek to,
++// and with what flags.
++static double sub_preroll_start(struct demux_internal *in, double pts,
++                                int *flags)
++{
++    struct sub_preroll *sp = &in->sub_preroll;
++    sub_preroll_reset(in);
++
++    bool player_seek = in->sub_preroll_seek && in->sub_preroll_seek_pts == pts;
++    in->sub_preroll_seek = false;
++    double secs = in->d_user->opts->sub_preroll_secs;
++    if (!player_seek || !(*flags & SEEK_HR) || pts == MP_NOPTS_VALUE ||
++        (*flags & (SEEK_FACTOR | SEEK_FORWARD)) || in->back_demuxing ||
++        in->nav_active || !(secs > 0) || sub_preroll_own(in->d_thread))
++        return pts;
++
++    struct sh_stream *video = NULL;
++    bool sub = false;
++    for (int n = 0; n < in->num_streams; n++) {
++        struct sh_stream *sh = in->streams[n];
++        if (!sh->ds->selected)
++            continue;
++        // (Captions come from the video decoder, not from the file.)
++        if (sh->type == STREAM_SUB && !(sh->codec->codec &&
++                                         !strcmp(sh->codec->codec, "eia_608")))
++            sub = true;
++        if (sh->type == STREAM_VIDEO && !video && !sh->image &&
++            !sh->attached_picture && !sh->dependent_track)
++            video = sh;
++    }
++    if (!sub || !video)
++        return pts;
++
++    sp->active = true;
++    sp->target = pts;
++    sp->flags = *flags;
++    sp->video = video;
++    sp->key_dts = MP_NOPTS_VALUE;
++    *flags &= ~(unsigned)SEEK_HR;
++    MP_VERBOSE(in, "reading the subtitles from %f on\n", pts - secs);
++    return pts - secs;
++}
++
++static void sub_preroll_hold(struct demux_internal *in, struct demux_packet *dp)
++{
++    struct sub_preroll *sp = &in->sub_preroll;
++    MP_TARRAY_APPEND(in, sp->held, sp->num_held, dp);
++    sp->held_bytes += demux_packet_estimate_total_size(dp);
++}
++
++// A keyframe at or before the target: what came before it isn't needed,
++// but the subtitles.
++static void sub_preroll_drop_before(struct demux_internal *in, double dts)
++{
++    struct sub_preroll *sp = &in->sub_preroll;
++    int num = 0;
++    sp->held_bytes = 0;
++    for (int n = 0; n < sp->num_held; n++) {
++        struct demux_packet *dp = sp->held[n];
++        struct sh_stream *sh = in->streams[dp->stream];
++        double ts = MP_PTS_OR_DEF(dp->dts, dp->pts);
++        if (sh->type != STREAM_SUB &&
++            (sh == sp->video || (ts != MP_NOPTS_VALUE && ts < dts)))
++        {
++            demux_packet_pool_push(in->packet_pool, dp);
++            continue;
++        }
++        sp->held[num++] = dp;
++        sp->held_bytes += demux_packet_estimate_total_size(dp);
++    }
++    sp->num_held = num;
++}
++
++// The video is past the target, or the file ended: go on with what's held.
++static void sub_preroll_finish(struct demux_internal *in)
++{
++    struct sub_preroll *sp = &in->sub_preroll;
++    sp->active = false;
++    if (sp->key_dts == MP_NOPTS_VALUE) {
++        for (int n = 0; n < sp->num_held; n++)
++            demux_packet_pool_push(in->packet_pool, sp->held[n]);
++        sp->num_held = 0;
++        sp->held_bytes = 0;
++        MP_VERBOSE(in, "no keyframe before %f in the subtitles' stretch, "
++                   "seeking there\n", sp->target);
++        if (in->d_thread->desc->seek)
++            in->d_thread->desc->seek(in->d_thread, sp->target, sp->flags);
++        return;
++    }
++    for (int sub = 1; sub >= 0; sub--) {
++        for (int n = 0; n < sp->num_held; n++) {
++            struct demux_packet *dp = sp->held[n];
++            if ((in->streams[dp->stream]->type == STREAM_SUB) == sub)
++                MP_TARRAY_APPEND(in, sp->out, sp->num_out, dp);
++        }
++    }
++    sp->num_held = 0;
++    sp->held_bytes = 0;
++}
++
++static void sub_preroll_packet(struct demux_internal *in, struct demux_packet *dp)
++{
++    struct sub_preroll *sp = &in->sub_preroll;
++    struct sh_stream *sh = demux_get_stream(in->d_thread, dp->stream);
++
++    if (!demux_stream_is_selected(sh)) {
++        if (sh == sp->video) {
++            // (The picture was switched off: nothing to wait for.)
++            sp->key_dts = MP_PTS_OR_DEF(sp->key_dts, sp->target);
++            sub_preroll_finish(in);
++        }
++        demux_packet_pool_push(in->packet_pool, dp);
++        return;
++    }
++
++    double dts = MP_PTS_OR_DEF(dp->dts, dp->pts);
++    bool known = dts != MP_NOPTS_VALUE;
++
++    if (sh == sp->video) {
++        // (Some program streams have no pts where it isn't the dts. It's
++        // later.)
++        double pts = dp->pts == MP_NOPTS_VALUE && known ? dts + 0.25 : dp->pts;
++        if (known && (dp->keyframe ? pts : dts) > sp->target) {
++            sub_preroll_hold(in, dp);
++            sub_preroll_finish(in);
++            return;
++        }
++        if (dp->keyframe && known) {
++            sp->key_dts = dts;
++            sub_preroll_drop_before(in, dts);
++        } else if (sp->key_dts == MP_NOPTS_VALUE) {
++            // Useless without the keyframe before it.
++            demux_packet_pool_push(in->packet_pool, dp);
++            return;
++        }
++    } else if (sh->type != STREAM_SUB && known && sp->key_dts != MP_NOPTS_VALUE &&
++               dts < sp->key_dts)
++    {
++        demux_packet_pool_push(in->packet_pool, dp);
++        return;
++    }
++
++    sub_preroll_hold(in, dp);
++
++    // (A keyframe this far apart is no GOP: go on with it.)
++    if (in->max_bytes && sp->held_bytes > in->max_bytes)
++        sub_preroll_finish(in);
++}
++
++// The next packet of the demuxer, through the subtitle preroll while it's on.
++// Called unlocked, by the demuxer thread.
++static bool read_lower_packet(struct demux_internal *in,
++                              struct demux_packet **pkt)
++{
++    struct demuxer *demux = in->d_thread;
++    struct sub_preroll *sp = &in->sub_preroll;
++
++    if (sp->active) {
++        struct demux_packet *dp = NULL;
++        if (!demux->desc->read_packet(demux, &dp)) {
++            if (demux_read_interrupted(demux))
++                return false;
++            sub_preroll_finish(in);
++        } else if (dp) {
++            sub_preroll_packet(in, dp);
++        }
++    }
++
++    if (sp->num_out) {
++        *pkt = sp->out[0];
++        MP_TARRAY_REMOVE_AT(sp->out, sp->num_out, 0);
++        return true;
++    }
++
++    if (sp->active)
++        return true;
++
++    return demux->desc->read_packet(demux, pkt);
++}
++
+ // Returns true if there was "progress" (lock was released temporarily).
+ static bool read_packet(struct demux_internal *in)
+ {
+@@ -2477,7 +2716,7 @@ static bool read_packet(struct demux_internal *in)
+ 
+     bool eof = true;
+     if (demux->desc->read_packet && !demux_read_interrupted(demux))
+-        eof = !demux->desc->read_packet(demux, &pkt);
++        eof = !read_lower_packet(in, &pkt);
+ 
+     // Pluet: into the cache file here, still outside the lock, so the
+     // storage never holds up a reader. Only this thread creates, writes and
+@@ -2678,12 +2917,14 @@ static void execute_seek(struct demux_internal *in)
+     if (in->recorder)
+         mp_recorder_mark_discontinuity(in->recorder);
+ 
++    double low_pts = sub_preroll_start(in, pts, &flags);
++
+     mp_mutex_unlock(&in->lock);
+ 
+-    MP_VERBOSE(in, "execute seek (to %f flags %d)\n", pts, flags);
++    MP_VERBOSE(in, "execute seek (to %f flags %d)\n", low_pts, flags);
+ 
+     if (in->d_thread->desc->seek)
+-        in->d_thread->desc->seek(in->d_thread, pts, flags);
++        in->d_thread->desc->seek(in->d_thread, low_pts, flags);
+ 
+     MP_VERBOSE(in, "seek done\n");
+ 
+@@ -4254,6 +4495,8 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
+         in->seeking = true;
+         in->seek_flags = flags;
+         in->seek_pts = seek_pts;
++        in->sub_preroll_seek = true;
++        in->sub_preroll_seek_pts = seek_pts;
+     }
+ 
+     for (int n = 0; n < in->num_streams; n++) {
+diff --git a/demux/demux.h b/demux/demux.h
+index 214fa08..eeeb338 100644
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -90,6 +90,7 @@ struct demux_opts {
+     bool force_retry_eof;
+     char **directory_filter;
+     int autocreate_playlist;
++    double sub_preroll_secs;
+ };
+ 
+ #define SEEK_FACTOR   (1 << 1)      // argument is in range [0,1]

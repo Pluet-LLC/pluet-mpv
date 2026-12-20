@@ -331,3 +331,8 @@
 # Media mode: a paused redraw's subtitles go to the OSD layer at once, so a
 # second one shows (test_avf_paused_osd.sh).
 0424-avfoundation-a-paused-redraw-s-subtitles-go-to-the-layer-at-once.patch
+# An exact seek or a start with a subtitle on reads back for the subtitle
+# shown at the target (a DVD's, a Blu-ray's PGS, DVB, teletext), where the
+# demuxer doesn't itself (Matroska, MP4): the stretch before the keyframe,
+# only its subtitles kept (test_demux_sub_preroll.sh).
+0425-demux-an-exact-seek-reads-back-for-the-subtitle-shown-at-its-target.patch
