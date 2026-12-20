@@ -27,6 +27,14 @@ than the forward buffer); nothing is decoded twice; what is read in
 addition is the stretch before that keyframe. Without a keyframe in the
 stretch, the held packets are dropped and it is the ordinary exact seek to
 the target again. A seek queued meanwhile stops it and frees what is held.
+A seek inside the demuxer's cache (a server's stream, mostly) reads
+nothing: it starts the subtitle stream at its last packet before the
+target, and a PGS subtitle in a transport stream comes one packet per
+segment, so the decoder got only its end segment and showed nothing.
+execute_cache_seek() now starts the subtitle stream the preroll's length
+before the target too (sub_preroll_cache_target()), where the cache has
+it; a subtitle that started before that keeps the old start.
+
 A disc's titles are read back as any file (not before the title's start);
 its menus (whose seeks are program skips), stills and the seeks that follow
 a jump the disc made itself are left to it. Backward playback and keyframe
@@ -36,7 +44,8 @@ pieces are demuxers of their own).
 Tests: test_demux_sub_preroll.sh (the functions, compiled from the series,
 over a model of a transport stream: what is handed on, nothing twice and
 nothing lost, the fallback, the cap, a seek queued meanwhile, a disc's
-titles and menus, the start, the cases left alone).
+titles and menus, the start, the cases left alone; the cache's part by
+the app's engine smoke tests).
 ---
 diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
 index bc42fa0..457c7a1 100644
@@ -60,7 +69,7 @@ index bc42fa0..457c7a1 100644
  ----------------
  
 diff --git a/demux/demux.c b/demux/demux.c
-index c937c73..3182b57 100644
+index c937c73..9ece042 100644
 --- a/demux/demux.c
 +++ b/demux/demux.c
 @@ -130,6 +130,8 @@ const struct m_sub_options demux_conf = {
@@ -394,7 +403,49 @@ index c937c73..3182b57 100644
  
      MP_VERBOSE(in, "seek done\n");
  
-@@ -4254,6 +4512,8 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
+@@ -4115,6 +4373,33 @@ static void adjust_cache_seek_target(struct demux_internal *in,
+     }
+ }
+ 
++// Pluet: an exact seek's subtitles in the cache (see sub_preroll_start()).
++// The cache holds what came before the target, so the subtitle stream starts
++// the preroll's length before it, as a seek that reads does, rather than at
++// its last packet before the target: a subtitle sent in pieces (PGS in a
++// transport stream comes one packet per segment) would get only its end.
++static struct demux_packet *sub_preroll_cache_target(struct demux_internal *in,
++                                                     struct demux_queue *queue,
++                                                     double pts, int flags,
++                                                     struct demux_packet *target)
++{
++    double secs = in->d_user->opts->sub_preroll_secs;
++    if (!target || queue->ds->type != STREAM_SUB || !(flags & SEEK_HR) ||
++        (flags & (SEEK_FACTOR | SEEK_FORWARD)) || in->back_demuxing ||
++        in->nav_active || !(secs > 0) || sub_preroll_own(in->d_thread))
++        return target;
++    double low = pts >= 0 ? MPMAX(pts - secs, 0) : pts - secs;
++    struct demux_packet *dp = search_index(queue, low);
++    if (!dp)
++        dp = queue->head;
++    for (; dp && dp != target; dp = dp->next) {
++        double ts = MP_PTS_OR_DEF(dp->pts, dp->dts);
++        if (dp->keyframe && ts != MP_NOPTS_VALUE && ts >= low && ts <= pts)
++            return dp;
++    }
++    return target;
++}
++
+ // must be called locked
+ // range must be non-NULL and from find_cache_seek_range() using the same pts
+ // and flags, before any other changes to the cached state
+@@ -4129,6 +4414,7 @@ static void execute_cache_seek(struct demux_internal *in,
+         struct demux_queue *queue = range->streams[n];
+ 
+         struct demux_packet *target = find_seek_target(queue, pts, flags);
++        target = sub_preroll_cache_target(in, queue, pts, flags, target);
+         ds->reader_gen++;
+         ds->reader_head = target;
+         ds->skip_to_keyframe = !target;
+@@ -4254,6 +4540,8 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
          in->seeking = true;
          in->seek_flags = flags;
          in->seek_pts = seek_pts;
