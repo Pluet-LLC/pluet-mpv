@@ -443,7 +443,7 @@
     },
     "libshaderc": {
       "kind": "prebuilt",
-      "version": "2025.5.0",
+      "version": "2026.1.0",
       "url": "https://github.com/mpvkit/libshaderc-build/releases/download/2025.5.0/libshaderc-all.zip",
       "sha256": "1079da73a292e5b2cea6a02fa2208c4935ead79a98043f81708424510e0ab53f",
       "provenance": "Hashed 2026-11-10: the archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 122917658 bytes), equals the sha256 GitHub publishes for that release asset (gh api .../releases/tags/<tag>, assets[].digest). Nothing was unzipped or run. The apple driver now refuses an archive that does not match.",
