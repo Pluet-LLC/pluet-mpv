@@ -218,7 +218,7 @@
     },
     "libunibreak": {
       "kind": "prebuilt",
-      "version": "0.17.4",
+      "version": "0.17.5",
       "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.4/libunibreak-all.zip",
       "sha256": "06f7e68102bb9f9f963b2517455dc543f438f7beccd002edcd63dcd1cbccd9a5",
       "provenance": "Hashed 2026-11-10: the archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 754574 bytes), equals the sha256 GitHub publishes for that release asset (gh api .../releases/tags/<tag>, assets[].digest). Nothing was unzipped or run. The apple driver now refuses an archive that does not match.",
@@ -256,7 +256,7 @@
     },
     "libfribidi": {
       "kind": "prebuilt",
-      "version": "0.17.4",
+      "version": "0.17.5",
       "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.4/libfribidi-all.zip",
       "sha256": "e20ccc160ea2995f2ef2c5ee0ec50f307cbc10c371fb299b5df62546de07d59d",
       "provenance": "Hashed 2026-11-10: the archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 391452 bytes), equals the sha256 GitHub publishes for that release asset (gh api .../releases/tags/<tag>, assets[].digest). Nothing was unzipped or run. The apple driver now refuses an archive that does not match.",
@@ -273,7 +273,7 @@
     },
     "libharfbuzz": {
       "kind": "prebuilt",
-      "version": "0.17.4",
+      "version": "0.17.5",
       "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.4/libharfbuzz-all.zip",
       "sha256": "c1f56b4f47b64b15e0be16a93703a6db484079878de16b6d598d22055d86f24c",
       "provenance": "Hashed 2026-11-10: the archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 19617295 bytes), equals the sha256 GitHub publishes for that release asset (gh api .../releases/tags/<tag>, assets[].digest). Nothing was unzipped or run. The apple driver now refuses an archive that does not match.",
