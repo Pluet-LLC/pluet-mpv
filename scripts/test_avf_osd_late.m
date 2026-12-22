@@ -93,13 +93,21 @@ static void new_layer(void)
 }
 
 // A frame's OSD sample, due in lead seconds (the VO's create_osd_sample_buffer()).
+// Right after a flush the layer may take none for a moment; the VO then hands
+// the same subtitle over with its next frame.
+static int refused;
 static void hand_over(uint8_t value, double lead)
 {
     CVPixelBufferRef b = picture(value);
     CMSampleBufferRef buf = create_image_sample_buffer(&vo, b, layer_time_ns(&p) + (int64_t)(lead * 1e9), false);
     CVPixelBufferRelease(b);
-    flip_enqueue_osd(&vo, buf, value != 0);
+    bool taken = flip_enqueue_osd(&vo, buf, value != 0);
     CFRelease(buf);
+    if (!taken) {
+        refused++;
+        wait_s(1 / 24.);
+        hand_over(value, lead);
+    }
 }
 
 static void check(int want, const char *what)
@@ -166,6 +174,19 @@ int main(void)
             snprintf(what, sizeof(what), "the first line after a skip, %.0f ms late", -late[n] * 1000);
             check(150, what);
         }
+        // The clear and a late line one right after the other, many times.
+        int lost = 0, before = refused;
+        for (int n = 0; n < 40; n++) {
+            clear_osd_layer(&vo);
+            hand_over(101 + n, -0.05);
+            wait_s(0.2);
+            lost += shown() != 101 + n;
+        }
+        checks++;
+        failures += lost > 0;
+        printf("%s: 40 skips onto a late line, %d lost, %d refused at first\n",
+               lost ? "FAIL" : "ok", lost, refused - before);
+
         clear_osd_layer(&vo);
         wait_s(0.3);
         check(0, "a skip clears the line at once");
