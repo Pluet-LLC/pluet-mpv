@@ -347,7 +347,11 @@ int main(void)
 
         // An underrun, then a pause and a resume: the core does not resume
         // the driver, it starts it, with no stop before. What the renderer
-        // holds stays, and the new sound follows it.
+        // holds stays, and the new sound follows it. (That is `later`, not
+        // `paused`: the resume between the two may have read one buffer more,
+        // and forgotten one that had been played, when little was held.)
+        CHECK(later.contiguous && later.p.end_time_av >= paused.p.end_time_av,
+              "nothing of the sound held was lost over the two pauses");
         int reads_then = reads, anchors_then = anchors;
         core_paused = false;
         t = mp_time_ns();
@@ -355,9 +359,9 @@ int main(void)
         s = look(ao);
         CHECK(s.p.pcm_running && AHEAD_OF(s.p.pcm_sched_at, t, ahead) && s.time == paused.time,
               "a start without a stop starts the clock ahead where it stood");
-        CHECK(s.p.end_time_av >= paused.p.end_time_av && s.count >= paused.count && s.first == paused.first,
-              "keeps what the renderer holds (%d of %d buffers)", s.count, paused.count);
-        CHECK(anchors == anchors_then + 1 && NEAR(anchor_ns, s.p.pcm_sched_at + paused.p.end_time_av - paused.time),
+        CHECK(s.p.end_time_av >= later.p.end_time_av && s.count >= later.count && s.first == later.first,
+              "keeps what the renderer holds (%d of %d buffers)", s.count, later.count);
+        CHECK(anchors == anchors_then + 1 && NEAR(anchor_ns, s.p.pcm_sched_at + later.p.end_time_av - later.time),
               "tells the core when that ends");
         // The renderer is asked for more once what it holds is under the
         // lookahead (macOS: max-lookahead 0.5 s, the feed timer set for half
