@@ -5,8 +5,8 @@
 # Always: where each call is made in the patched demux/demux.c and
 # demux/cache.c -- the cache file is written in read_packet() with the lock
 # let go and never in add_packet_locked(), read in dequeue_packet() with the
-# lock let go, through positional I/O only, with the file's end published
-# atomically and a failed write stopping the file once.
+# lock let go and the packet held there (0426), through positional I/O only,
+# with no file written or read under the cache's own lock.
 #
 # With a libmpv build (MPV_CFLAGS and MPV_LIBS, as pkg-config gives them for
 # one, and ffmpeg on the PATH for the test clip): the behaviour, frame by
@@ -64,13 +64,23 @@ if "reader_gen != gen" not in dq:
 if "ds->reader_gen++" not in body(demux, "static void ds_clear_reader_queue_state("):
     failures.append("a cleared reader does not move reader_gen")
 
-# Positional I/O only; the end published atomically; one failure stops it.
+h = dq.find("demux_cache_hold(")
+if not (0 <= h < u):
+    failures.append("dequeue_packet() reads a packet nothing keeps in the file")
+
+# Positional I/O only, and never under the cache's own lock.
 for call in ("lseek(", " read(", " write(", "\tread(", "\twrite("):
     if call in cache:
         failures.append(f"cache.c still uses {call.strip()} (a shared file position)")
-for need in ("pwrite(", "pread(", "atomic_store(&cache->file_size", "cache->failed = true", "if (cache->failed)"):
+for need in ("pwrite(", "pread("):
     if need not in cache:
         failures.append(f"cache.c lacks {need}")
+for name in ("static bool file_io(", "static bool pos_io(", "int64_t demux_cache_write("):
+    locked = False
+    for line in body(cache, name).split("\n"):
+        locked = "mp_mutex_lock(" in line or locked and "mp_mutex_unlock(" not in line
+        if locked and re.search(r"(pread|pwrite|ReadFile|WriteFile|file_io|pos_io)\(", line):
+            failures.append(f"{name} works on the file under the cache's lock")
 
 for f in failures:
     print("FAIL:", f)
