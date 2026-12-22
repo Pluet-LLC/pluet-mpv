@@ -148,8 +148,13 @@ int main(void)
     // later item (a seek's) is slow to start; the first of a stream is.
     r = (struct avp_retry){0};
     CHECK(!avp_retry_keeps(&r), "a stream that never played may turn to PCM");
+    // (0436) but not for its first item: three more are made for it.
+    CHECK(avp_retry_first(&r) && avp_retry_first(&r) && avp_retry_first(&r) && r.items == 3,
+          "a first start that is slow gets three new items");
+    CHECK(!avp_retry_first(&r) && r.items == 3 && !avp_retry_keeps(&r), "and then PCM");
     avp_retry_moved(&r);
     CHECK(avp_retry_keeps(&r), "a stream that played is tried again");
+    CHECK(!avp_retry_first(&r) && !r.items, "by the rule for those (avp_retry_next)");
     avp_retry_next(&r);
     CHECK(avp_retry_keeps(&r), "however many items it takes");
     r = (struct avp_retry){ .reopens = 1 };

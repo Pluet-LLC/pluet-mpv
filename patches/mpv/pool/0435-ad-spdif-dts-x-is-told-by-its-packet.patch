@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:00:00 +0000
+Subject: [PATCH] ad_spdif: DTS:X is told from DTS-HD Master Audio by its
+ packet
+
+0336 tells the player when a stream has no audio objects, so that the output
+that renders them isn't opened for nothing. For DTS it went by the profile the
+probe gives, which is the parser's when that knows one; the parser reads
+headers only and calls every DTS-HD stream with a lossless layer DTS-HD Master
+Audio, one with DTS:X in it too. Every DTS:X stream was said to have no objects
+and played as its 7.1 channels.
+
+When the parser says DTS-HD Master Audio, the packet is decoded and the
+decoder's word is taken. One that can't be decoded is "not known", as the rule
+always meant. A DTS:X stream is also named as one.
+
+Test: scripts/test_ad_spdif_dtsx.sh (FFmpeg's two samples), test_ad_spdif_objects.sh.
+---
+ audio/decode/ad_spdif.c | 34 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/audio/decode/ad_spdif.c b/audio/decode/ad_spdif.c
+index 0d632fd..72eb4fe 100644
+--- a/audio/decode/ad_spdif.c
++++ b/audio/decode/ad_spdif.c
+@@ -130,6 +130,26 @@ static int truehd_substreams(const uint8_t *data, int size)
+     return data[20] >> 4;
+ }
+ 
++// The profile of a DTS packet by what is in its lossless layer. The parser
++// reads headers only: every DTS-HD Master Audio stream is that and no more to
++// it, one with DTS:X in it too. The decoder tells them apart; unknown if it
++// can't decode the packet. (Any other profile is taken as it is.)
++static int dts_decoded_profile(const AVPacket *pkt, int profile)
++{
++    if (profile != AV_PROFILE_DTS_HD_MA)
++        return profile;
++    profile = AV_PROFILE_UNKNOWN;
++    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_DTS);
++    AVCodecContext *ctx = codec ? avcodec_alloc_context3(codec) : NULL;
++    AVFrame *frame = av_frame_alloc();
++    if (ctx && frame && avcodec_open2(ctx, codec, NULL) >= 0 &&
++        avcodec_send_packet(ctx, pkt) >= 0 && avcodec_receive_frame(ctx, frame) >= 0)
++        profile = ctx->profile;
++    av_frame_free(&frame);
++    avcodec_free_context(&ctx);
++    return profile;
++}
++
+ // Whether the stream has no audio objects for sure, by its first packet: a
+ // TrueHD stream with less than four substreams, a DTS-HD frame whose lossless
+ // layer (or high resolution extension) was decoded and has no DTS:X in it.
+@@ -252,8 +272,20 @@ static int init_filter(struct mp_filter *da)
+         determine_codec_params(da, pkt, &spdif_ctx->codec_profile,
+                                &spdif_ctx->codec_rate);
+         spdif_ctx->codec_params_probed = true;
++        int objects_profile = spdif_ctx->codec_profile;
++        if (spdif_ctx->codec_id == AV_CODEC_ID_DTS) {
++            objects_profile = dts_decoded_profile(pkt, objects_profile);
++            // DTS:X goes out as DTS-HD MA does, and is called what it is.
++            if (objects_profile == AV_PROFILE_DTS_HD_MA_X ||
++                objects_profile == AV_PROFILE_DTS_HD_MA_X_IMAX)
++            {
++                spdif_ctx->codec_profile = objects_profile;
++                spdif_ctx->codec->codec_profile =
++                    avcodec_profile_name(spdif_ctx->codec_id, objects_profile);
++            }
++        }
+         spdif_ctx->codec->no_audio_objects =
+-            no_audio_objects(spdif_ctx->codec_id, spdif_ctx->codec_profile,
++            no_audio_objects(spdif_ctx->codec_id, objects_profile,
+                              pkt->data, pkt->size);
+         MP_VERBOSE(da, "In: profile=%d samplerate=%d\n",
+                    spdif_ctx->codec_profile, spdif_ctx->codec_rate);
+-- 
+2.54.0
+

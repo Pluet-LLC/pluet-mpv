@@ -253,6 +253,28 @@ static bool retry_step(struct ao *ao, int64_t *t, int64_t grace)
     return ok && logged(MSGL_WARN, "the new item did not start") == warned + 1;
 }
 
+// A stream's first item has just been given up: the new items made for it
+// (avp_retry_first()), none of which starts either. Returns whether each was
+// made without PCM being asked for, up to the last one's second deadline.
+static bool first_steps(struct ao *ao, int64_t *t, int64_t grace)
+{
+    int fallbacks_then = fallbacks, reloads_then = reloads;
+    bool ok = true;
+    for (int n = 1; n <= AVP_RETRY_ITEMS; n++) {
+        struct priv s = tick(ao);
+        ok &= s.avp_retry.items == n && s.avp_rebuilds == n && !s.avp_rebuilt && s.avp_rate_applied &&
+              s.avp_start_deadline == *t + grace;
+        set_clock(*t += grace);
+        s = tick(ao);
+        ok &= s.avp_start_seeked && s.avp_start_deadline == *t + grace;
+        ok &= fallbacks == fallbacks_then && reloads == reloads_then;
+        set_clock(*t += grace);
+        if (n < AVP_RETRY_ITEMS)
+            tick(ao);
+    }
+    return ok;
+}
+
 static void *run(void *unused)
 {
     @autoreleasepool {
@@ -304,9 +326,14 @@ static void *run(void *unused)
         set_clock(t0 + 2 * GRACE - 1);
         tick(ao);
         CHECK(fallbacks == 0 && logged(MSGL_ERR, NULL) == 0, "nothing fails before the second deadline");
-        set_clock(t0 + 2 * GRACE);
+        int64_t tg = t0 + 2 * GRACE;
+        set_clock(tg);
+        tick(ao);
+        CHECK(fallbacks == 0 && reloads == 0 && logged(MSGL_WARN, "the stream did not start") == 1,
+              "the second deadline makes a new item, not PCM");
+        CHECK(first_steps(ao, &tg, GRACE), "three new items, each with the time to start and none for PCM");
         s = tick(ao);
-        CHECK(logged(MSGL_ERR, "did not start; falling back to PCM") == 1, "the second deadline gives up");
+        CHECK(logged(MSGL_ERR, "did not start; falling back to PCM") == 1, "the last one's second deadline gives up");
         CHECK(logged(MSGL_ERR, UNASKED) == 1, "saying again that AVPlayer made no resource requests");
         CHECK(fallbacks == 1 && reloads == 0,
               "and requests one PCM fallback (%d), not an output reload (%d)", fallbacks, reloads);
@@ -316,17 +343,17 @@ static void *run(void *unused)
         // resume, a seek (reset, then start).
         int reads_then = reads, anchors_then = anchors;
         for (int n = 1; n <= 3; n++) {
-            set_clock(t0 + (2 + n) * GRACE);
+            set_clock(tg + n * GRACE);
             tick(ao);
         }
         audio_out_avfoundation.set_pause(ao, true);
         audio_out_avfoundation.set_pause(ao, false);
-        set_clock(t0 + 6 * GRACE);
+        set_clock(tg + 4 * GRACE);
         tick(ao);
         audio_out_avfoundation.reset(ao);
         audio_out_avfoundation.start(ao);
         for (int n = 7; n <= 9; n++) {
-            set_clock(t0 + n * GRACE);
+            set_clock(tg + (n - 2) * GRACE);
             tick(ao);
         }
         CHECK(fallbacks == 1 && reloads == 0,
@@ -353,7 +380,7 @@ static void *run(void *unused)
 
         // The fallback belonged to that track: a fresh output for the same
         // format opens, streams and gets its own startup supervision.
-        int64_t t1 = t0 + 10 * GRACE;
+        int64_t t1 = t0 + 20 * GRACE;
         set_clock(t1);
         struct ao *again = open_ao(AF_FORMAT_S_EAC3);
         CHECK(again, "a fresh E-AC-3 output opens after the fallback");
@@ -370,13 +397,16 @@ static void *run(void *unused)
             });
             int unasked = logged(MSGL_WARN, UNASKED) + logged(MSGL_ERR, UNASKED);
             set_clock(t1 + GRACE);
-            tick(again);
-            set_clock(t1 + 2 * GRACE);
             s = tick(again);
-            CHECK(s.avp_loader_asked && fallbacks == 2 && reloads == 0,
-                  "its own failure requests its own fallback (%d)", fallbacks);
+            CHECK(s.avp_loader_asked, "the loader was asked");
+            set_clock(t1 += 2 * GRACE);
+            tick(again);
             CHECK(logged(MSGL_WARN, UNASKED) + logged(MSGL_ERR, UNASKED) == unasked,
-                  "without the no-resource-requests line once the loader was asked");
+                  "no no-resource-requests line once the loader was asked");
+            CHECK(first_steps(again, &t1, GRACE), "its own new items");
+            tick(again);
+            CHECK(fallbacks == 2 && reloads == 0,
+                  "its own failure requests its own fallback (%d)", fallbacks);
             audio_out_avfoundation.uninit(again);
             free_ao(again);
         }
@@ -688,6 +718,9 @@ static void *run(void *unused)
             set_clock(tl += GRACE);
             tick(later);
             set_clock(tl += GRACE);
+            tick(later);
+            CHECK(fallbacks == fallbacks_then, "(not at once)");
+            CHECK(first_steps(later, &tl, GRACE), "(new items first)");
             tick(later);
             CHECK(fallbacks == fallbacks_then + 1 && reloads == reloads_then,
                   "a stream that never started is still given up for PCM");

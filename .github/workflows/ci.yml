@@ -201,6 +201,12 @@ jobs:
                 # decoder that takes over (series.common).
                 subprocess.run(['bash', 'scripts/test_hwdec_recovery.sh', str(dest)], check=True)
               if component == 'mpv' and group == 'apple':
+                # 0336, 0435: what is said to have no Dolby Atmos or DTS:X, by
+                # the rule and on real packets.
+                subprocess.run(['bash', 'scripts/test_ad_spdif_objects.sh', str(dest), str(work / 'ffmpeg-apple')],
+                               check=True)
+                subprocess.run(['bash', 'scripts/test_ad_spdif_dtsx.sh', str(dest), str(work / 'ffmpeg-apple')],
+                               check=True)
                 # The player's half of the passthrough fallback: plain C, no
                 # Apple frameworks.
                 subprocess.run(['bash', 'scripts/test_audio_passthrough_fallback.sh', str(dest)], check=True)

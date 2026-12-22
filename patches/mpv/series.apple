@@ -251,3 +251,16 @@
 0433-avfoundation-the-frames-a-flush-took-are-handed-over-again.patch
 # A video filmed upright plays upright with VideoToolbox (test_vt_rotate.sh).
 0434-filters-videotoolbox-frames-are-turned-as-their-file-says.patch
+# DTS:X is told from DTS-HD Master Audio by its packet, not by the parser,
+# which calls both the latter (test_ad_spdif_dtsx.sh). After 0336.
+0435-ad-spdif-dts-x-is-told-by-its-packet.patch
+# A compressed stream's first start that is slow gets three more items before
+# PCM (test_ao_avfoundation_stall.sh, test_ao_avfoundation_fallback.sh).
+0436-avfoundation-a-first-start-that-is-slow-is-tried-again-too.patch
+# The layouts the system may spatialize on a route that does (AirPods, an
+# iPhone's speakers): --ao-avfoundation-spatialize; unless it is set nothing is
+# asked of the system (test_ao_avfoundation_spatialize.sh).
+0421-avfoundation-the-layouts-the-system-may-spatialize.patch
+# The track says that it has no audio objects (0336, 0435), so an app can tell
+# an output that turned it down on purpose from one that failed.
+0437-command-no-audio-objects-of-a-track.patch

@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:00:00 +0000
+Subject: [PATCH] ao_avfoundation: a compressed stream that is slow to start the
+ first time is tried again too
+
+0431 keeps a stream that has played when a later item is slow to start. The
+first of a stream still had 4 s, then the codec was decoded to PCM until the
+route changed: a receiver just waking up, or a television slow over a new
+display mode, cost a film its Dolby Atmos.
+
+A start that doesn't come is no word on the codec, which the player refuses
+with an error. The first item gets three more after it, each with the same
+time, 16 s in all, before PCM; an error still means PCM at once.
+
+Test: scripts/test_ao_avfoundation_stall.sh, test_ao_avfoundation_fallback.sh.
+---
+ audio/out/ao_avfoundation.m | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index c719dfd..d2c5550 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -206,6 +206,21 @@ static bool avp_retry_keeps(const struct avp_retry *r)
+     return r->played || r->reopens > 0;
+ }
+ 
++// The first item of a stream that has not played did not start: whether
++// another is made for it (true, and counted) before the stream is given up for
++// PCM. Not starting is no word on the codec, which the player or its item
++// refuses with an error (feed_avp()): a receiver that is still waking up, or a
++// television taking its time over a new mode, holds up a first start just as
++// it does a seek's. AVP_RETRY_ITEMS more items are four times as long; only a
++// route that plays nothing by then gets PCM.
++static bool avp_retry_first(struct avp_retry *r)
++{
++    if (avp_retry_keeps(r) || r->items >= AVP_RETRY_ITEMS)
++        return false;
++    r->items++;
++    return true;
++}
++
+ // How long an item is given at each step of its start.
+ static int64_t avp_retry_grace_ns(const struct avp_retry *r, int64_t base_ns)
+ {
+@@ -713,6 +728,10 @@ static AudioChannelLayoutTag avf_pick_layout(struct mp_chmap *map)
+ 
+ static void feed_avp(struct ao *ao);
+ static void avp_recover(struct ao *ao);
++static bool avp_rebuild_item(struct ao *ao);
++#if TARGET_OS_IPHONE
++static void avp_activate_session(struct ao *ao, const char *why);
++#endif
+ static void sink_notes_due(struct ao *ao);
+ 
+ static int64_t CMTimeGetNanoseconds(CMTime time)
+@@ -1300,6 +1319,21 @@ static void avp_update_transport(struct ao *ao)
+         avp_recover(ao);
+         return;
+     }
++    if (avp_retry_first(&p->avp_retry)) {
++        MP_WARN(ao, "the stream did not start in %.0f s; a new item for it "
++                "(%d of %d)\n", 2 * AVP_GRACE_NS(p) / 1e9, p->avp_retry.items,
++                AVP_RETRY_ITEMS);
++        avp_report_unasked_loader(ao, MSGL_WARN);
++#if TARGET_OS_IPHONE
++        avp_activate_session(ao, "new item");
++#endif
++        if (avp_rebuild_item(ao)) {
++            // Not one the stream is known to play from.
++            p->avp_rebuilt = false;
++            return;
++        }
++        MP_WARN(ao, "the stream from its start on is no longer held\n");
++    }
+     MP_ERR(ao, "native compressed playback did not start; falling back to PCM\n");
+     avp_report_unasked_loader(ao, MSGL_ERR);
+     spdif_reload(ao);
+-- 
+2.54.0
+

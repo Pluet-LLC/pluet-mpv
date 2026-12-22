@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:00:00 +0000
+Subject: [PATCH] command: track-list/N/no-audio-objects
+
+0336 and 0435 know from a TrueHD or DTS track's first packet that it has no
+audio objects, and the output that renders those then turns it down on
+purpose. A host that watches passthrough can't tell that from one that failed,
+and opened the sound a second time at the start of every plain TrueHD and
+DTS-HD film. The track now says so.
+---
+ DOCS/man/input.rst | 5 +++++
+ player/command.c   | 2 ++
+ 2 files changed, 7 insertions(+)
+
+diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
+index 04d849c..57f9905 100644
+--- a/DOCS/man/input.rst
++++ b/DOCS/man/input.rst
+@@ -3665,6 +3665,11 @@ Property list
+         The codec profile used by this track. Available only if the track has
+         been already decoded.
+ 
++    ``track-list/N/no-audio-objects``
++        ``yes``/true if a TrueHD or DTS track that was passed through is known
++        to have no audio objects (Dolby Atmos, DTS:X) by its first packet;
++        unavailable otherwise.
++
+     ``track-list/N/external``
+         ``yes``/true if the track is an external file, ``no``/false or
+         unavailable otherwise. This is set for separate subtitle files.
+diff --git a/player/command.c b/player/command.c
+index 13428f4..6a1ad46 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -2233,6 +2233,8 @@ static int get_track_entry(int item, int action, void *arg, void *ctx)
+                         .unavailable = !p.codec_desc},
+         {"codec-profile", SUB_PROP_STR(p.codec_profile),
+                         .unavailable = !p.codec_profile},
++        {"no-audio-objects", SUB_PROP_BOOL(true),
++                        .unavailable = !p.no_audio_objects},
+         {"demux-w",     SUB_PROP_INT(p.disp_w), .unavailable = !p.disp_w},
+         {"demux-h",     SUB_PROP_INT(p.disp_h), .unavailable = !p.disp_h},
+         {"demux-crop-x",SUB_PROP_INT(p.crop.x0), .unavailable = !has_crop},
+-- 
+2.54.0
+
