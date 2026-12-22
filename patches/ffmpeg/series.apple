@@ -18,9 +18,6 @@
 0031-videotoolbox-cache-the-derived-colour-space.patch
 0033-videotoolbox-skip-the-wait-after-a-synchronous-decode.patch
 0034-videotoolbox-leave-matching-attachments-alone.patch
-# The NAL unescape scan, VideoToolbox's largest FFmpeg leaf at high bitrates;
-# builds without NEON or fast 64-bit loads keep the original scan.
-0041-h2645-find-escapes-and-start-codes-a-zero-pair-at-a-time.patch
 # Pluet (corruptmods) patches, 03xx, on top of everything above.
 # The profile 7 mode is the HEVC decoder's dv_conversion_mode AVOption, the
 # environment read once at init when it is unset (test
@@ -73,7 +70,3 @@
 # refuses one libdovi cannot read to its end; a matching CRC32 alone does
 # not say it can (tests test_dovi_rpu_check.sh, test_dovi_rpu_shape.sh).
 0326-dovi-convert-hand-libdovi-only-rpus-it-reads-to-their-end.patch
-# A busy reply's Retry-After is handed back ("retry_after"), and a keep-alive
-# seek answered 429 or 503 is not made again on a new connection, for mpv
-# 0418 (test_http_parallel.sh, test 19).
-0417-http-hand-back-a-busy-reply-s-retry-after.patch

@@ -20,10 +20,10 @@ several references), none after (test_exact_seek.sh).
  1 file changed, 48 insertions(+)
 
 diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
-index 0f8e6086d..f69e29f9d 100644
+index 6349cf0..ffcac4a 100644
 --- a/video/decode/vd_lavc.c
 +++ b/video/decode/vd_lavc.c
-@@ -241,6 +241,8 @@ typedef struct lavc_ctx {
+@@ -249,6 +249,8 @@ typedef struct lavc_ctx {
      bool force_eof;
      bool eof_sent; // the decoder was sent the end of the stream (since reset)
      int wait_for_keyframe; // max number of frames to wait for keyframe after reset
@@ -32,7 +32,7 @@ index 0f8e6086d..f69e29f9d 100644
  
      bool intra_only;
      int framedrop_flags;
-@@ -718,6 +720,45 @@ static void force_fallback(struct mp_filter *vd)
+@@ -744,6 +746,45 @@ static void force_fallback(struct mp_filter *vd)
      init_avctx(vd);
  }
  
@@ -78,7 +78,7 @@ index 0f8e6086d..f69e29f9d 100644
  static void reinit(struct mp_filter *vd)
  {
      vd_ffmpeg_ctx *ctx = vd->priv;
-@@ -748,6 +789,7 @@ static void reinit(struct mp_filter *vd)
+@@ -774,6 +815,7 @@ static void reinit(struct mp_filter *vd)
      // valid and to avoid decoding errors that could cause hwdec to fail and
      // fall back immediately after a reinit.
      ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
@@ -86,15 +86,15 @@ index 0f8e6086d..f69e29f9d 100644
  }
  
  static void init_avctx(struct mp_filter *vd)
-@@ -949,6 +991,7 @@ static void reset_avctx(struct mp_filter *vd)
+@@ -967,6 +1009,7 @@ static void reset_avctx(struct mp_filter *vd)
      // Wait for the first keyframe after reset to ensure the decoder state is
      // valid. Seeking should already jump to a keyframe, so this is safe.
      ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
 +    start_skip_leading(ctx);
  }
  
- static void flush_all(struct mp_filter *vd)
-@@ -1305,6 +1348,11 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+ // The packets since the last keyframe that a hardware decoder was sent, kept
+@@ -1473,6 +1516,11 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
          ctx->wait_for_keyframe = 0;
      }
  
@@ -106,3 +106,6 @@ index 0f8e6086d..f69e29f9d 100644
      if (avctx->skip_frame == AVDISCARD_ALL)
          return 0;
  
+-- 
+2.54.0
+

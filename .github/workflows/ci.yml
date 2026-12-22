@@ -83,6 +83,14 @@ jobs:
           export MPV_LIBS="-L$RUNNER_TEMP/libmpv-build -lmpv -Wl,-rpath,$RUNNER_TEMP/libmpv-build -Wl,-rpath,$RUNNER_TEMP/deps/lib"
           bash scripts/test_demux_cache_writer.sh "$RUNNER_TEMP/libmpv-src"
 
+      # 0426: a channel's rewind on the storage goes round within its limit,
+      # on a full storage too; then an hour of a channel, and what it took.
+      - name: Test a channel's rewind with that libmpv
+        run: |
+          export MPV_CFLAGS="-I$RUNNER_TEMP/libmpv-src/include"
+          export MPV_LIBS="-L$RUNNER_TEMP/libmpv-build -lmpv -Wl,-rpath,$RUNNER_TEMP/libmpv-build -Wl,-rpath,$RUNNER_TEMP/deps/lib"
+          bash scripts/test_demux_rewind.sh soak
+
       # Every nonempty (component, group) series must still apply cleanly to
       # the exact source tree versions.json pins for it, otherwise the next
       # publish run breaks. `apply --check` lands the whole stack and unwinds
@@ -168,15 +176,15 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_demux_hysteresis.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_stream_failed.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_player_stream_failed.sh', str(dest)], check=True)
-                # 0420 (series.apple, .linux, .windows): the cache file
+                # 0420 (series.common): the cache file
                 # written and read outside the demuxer lock.
                 subprocess.run(['bash', 'scripts/test_demux_cache_writer.sh', str(dest)], check=True)
-                # 0425 (series.apple, .linux, .windows): an exact seek reads
+                # 0425 (series.common): an exact seek reads
                 # back for the subtitle shown at its target.
                 subprocess.run(['bash', 'scripts/test_demux_sub_preroll.sh', str(dest)], check=True)
               if component == 'mpv' and group in ('linux', 'windows'):
-                # 0025/0306/0373: the hwdec error recovery and the decoder
-                # that takes over, as these series have them.
+                # 0025/0306/0373/0411: the hwdec error recovery and the
+                # decoder that takes over (series.common).
                 subprocess.run(['bash', 'scripts/test_hwdec_recovery.sh', str(dest)], check=True)
               if component == 'mpv' and group == 'apple':
                 # The player's half of the passthrough fallback: plain C, no

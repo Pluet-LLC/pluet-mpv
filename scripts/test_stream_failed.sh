@@ -22,7 +22,7 @@ if [[ -z "$source_dir" ]]; then
     (cd "$root" && python3 scripts/patches.py fetch-pinned mpv linux "$source_dir")
 fi
 : > "$workdir/stream_failed.inc"
-# 0415 (series.apple, where 0318's reader is): a read that failed is asked
+# 0415 (series.common, where 0318's reader is): a read that failed is asked
 # again while playback has packets ahead.
 again=""
 if grep -q '^static int stream_read_again' "$source_dir/stream/stream.c"; then

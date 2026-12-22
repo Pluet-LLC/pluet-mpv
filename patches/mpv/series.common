@@ -156,3 +156,104 @@
 # demuxer can do without (Matroska's Cues) does not end the file
 # (test_stream_failed.sh, test_demux_mkv_defer_tags.sh).
 0410-stream-a-seek-back-ends-a-failed-seek.patch
+# Every group but android: a MediaCodec that starts failing mid-stream rarely
+# recovers, and waiting out its error burst only delays the software fallback.
+0025-vd-lavc-recover-hwdec-after-decode-error-burst.patch
+# 0025's recovery as --hwdec-recover-keyframes/--hwdec-recover-max-frames,
+# defaults unchanged (test test_hwdec_recovery.sh).
+0306-vd-lavc-options-for-the-hwdec-error-recovery.patch
+# Dolby Vision profile 7: whether the RPU's enhancement layer is minimal or
+# full (video-params/dolby-vision-el), for the player's question about a FEL
+# title (test test_dovi_rpu_layers.sh).
+0316-video-dolby-vision-enhancement-layer-kind.patch
+# Large http(s) files read through several connections, chunks ahead of a
+# reader that reads on (--stream-http-connections=4,
+# --stream-http-chunk-size=2MiB; test test_http_parallel.sh).
+0318-stream-lavf-read-large-http-files-through-several-connections.patch
+# --demuxer-max-total-bytes: the forward and the back buffer as one limit
+# (the forward buffer reads into the back buffer's unused part after a start
+# or a seek; together never over the limit; off by default; test
+# test_demux_cache_budget.sh).
+0320-demux-one-limit-for-the-forward-and-the-back-buffer.patch
+# Blu-ray (PGS) and DVD subtitles drawn as text the app reads from the
+# pictures (--sub-picture-text-callback, the sub-picture-text command), in
+# the text subtitle style; pictures stay pictures without it (Pluet's
+# PictureSubtitleText, checked by its tool/subtitle_ocr/engine_check.sh).
+0321-sd-lavc-picture-subtitles-shown-as-text.patch
+# A server that is away for a while (refusing, or answering 5xx): no flood of
+# requests, no lasting loss of connections, and the read goes on when it is
+# back (test_http_parallel.sh).
+0333-stream-lavf-ride-out-a-server-that-is-away.patch
+# --demuxer-max-back-bytes as large as 0320's limit leaves room to read ahead.
+0344-demux-leave-room-to-read-ahead-under-one-limit.patch
+# The decoder that takes over from a hardware decoder failing mid-stream is
+# sent the packets since the last keyframe; one keyframe of patience, and
+# --hwdec-recover-max-time (test_hwdec_recovery.sh).
+0373-vd-lavc-the-decoder-that-takes-over-starts-at-the-last-keyframe.patch
+# http_parallel's connections wait while the stream is cancelled
+# (test_http_parallel.sh).
+0374-http-parallel-cancelled-connections-wait.patch
+# FFmpeg's log lines for http_parallel's connections reach the player whose
+# stream they are (test_av_log_routing.sh, test_http_parallel.sh).
+0384-http-parallel-name-the-player-on-every-thread.patch
+# What the other threads read of a connection changes under the lock
+# (test_http_parallel.sh, its ThreadSanitizer run).
+0385-http-parallel-connections-change-under-the-lock.patch
+# A reader that cannot be made leaves the open connection to read the file
+# through alone (test_http_parallel.sh).
+0386-http-parallel-read-through-the-one-connection.patch
+# 0321's text of picture subtitles: off the playloop, from the options, no
+# hashing of whole pictures (test_sd_lavc_picture_text.sh).
+0387-sd-lavc-picture-subtitle-text-off-the-playloop.patch
+# One cache limit (0320): a stream with nothing queued reads on into the back
+# buffer's room before the queues count as overflowing
+# (test_demux_cache_budget.sh).
+0389-demux-one-limit-a-starved-stream-reads-into-the-back-buffer.patch
+# --stream-http-read-timeout: a request that is sent nothing is given up,
+# asked again on a new connection, and fails the read if silent again
+# (test_http_parallel.sh).
+0390-stream-lavf-http-read-timeout.patch
+# 0316's enhancement layer kind is carried on for every frame.
+0400-video-dolby-vision-el-kind-follows-the-frames.patch
+# Apple keeps 0025's two keyframes and no limit of time for a failing hwdec;
+# 64 MiB of packets kept for the decoder that takes over
+# (test_hwdec_recovery.sh).
+0411-vd-lavc-apple-hwdec-recovery-defaults-and-64-mib-kept.patch
+# A network read that failed is asked again while playback has packets ahead
+# (--stream-network-retry), instead of 0383 ending the file once the
+# read-ahead has played out.
+0415-stream-a-network-read-that-failed-is-asked-again.patch
+# One connection for a server's file; more (in long ranged replies, which a
+# late request cannot stall) only while one falls behind the video
+# (--stream-http-connections-adaptive).
+0416-stream-lavf-one-connection-more-only-when-it-falls-behind.patch
+# A reply the reader runs up to is never given up for a new connection: the
+# reader's chunk is open-ended only with nothing another connection's ahead
+# of it, a request being made holds its lane, and a reply reads through what
+# is had (test_http_parallel.sh, test 18).
+0417-http-parallel-no-reply-the-reader-runs-up-to-is-given-up.patch
+# A server that throttles (429, or a 5xx with a Retry-After, which FFmpeg
+# 0417 hands back) is asked nothing new until it said, and on no new
+# connection; what it sends is read on (test_http_parallel.sh, test 19).
+0418-http-parallel-stream-lavf-a-server-that-throttles-is-waited-for.patch
+# A resource too large for the reader's chunk numbers (a size near the
+# largest offset, or chunks over 1 GiB) is read through the one connection
+# (test_http_parallel.sh, test 20).
+0419-http-parallel-a-resource-too-large-for-chunk-numbers-is-read-through-one-connection.patch
+# The demuxer's cache file is written and read outside the demuxer lock,
+# so a fill at any speed onto any storage never holds up a decoder
+# (test_demux_cache_writer.sh).
+0420-demux-the-cache-file-is-written-and-read-outside-the-demuxer-lock.patch
+# The audio device listener ends on the core thread it was started and
+# polled on, before that thread ends, instead of on the thread of the client
+# that destroys the player afterwards.
+0422-player-the-audio-device-listener-ends-on-the-core-thread.patch
+# An exact seek or a start with a subtitle on reads back for the subtitle
+# shown at the target (a DVD's, a Blu-ray's PGS, DVB, teletext), where the
+# demuxer doesn't itself (Matroska, MP4): the stretch before the keyframe,
+# only its subtitles kept (test_demux_sub_preroll.sh).
+0425-demux-an-exact-seek-reads-back-for-the-subtitle-shown-at-its-target.patch
+# The cache file's space is used again, within --cache-on-disk-max-bytes, also
+# on a full storage; a stream only its cache makes seekable is never asked for
+# more than that holds (test_demux_rewind.sh).
+0426-demux-the-cache-file-s-space-is-used-again-within-a-limit.patch

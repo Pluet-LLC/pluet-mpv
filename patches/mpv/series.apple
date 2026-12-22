@@ -13,9 +13,6 @@
 0021-avfoundation-configurable-compressed-lead.patch
 0022-avfoundation-slow-source-preroll-patience.patch
 0023-avfoundation-refuse-reads-past-the-write-head.patch
-# Every group but android: a MediaCodec that starts failing mid-stream rarely
-# recovers, and waiting out its error burst only delays the software fallback.
-0025-vd-lavc-recover-hwdec-after-decode-error-burst.patch
 # Dropped on mpv 0.42: 0028-ao-coreaudio-uninit-on-init-failure.patch, upstream in mpv 0.42 (c5d391ad, ao_coreaudio cleanup on init failure)
 0037-ao-coreaudio-typed-channel-map.patch
 0033-avfoundation-compressed-software-volume.patch
@@ -46,9 +43,6 @@
 # player until the audio route changes (--audio-spdif-backoff; test
 # test_audio_passthrough_fallback.sh).
 0303-player-back-off-passthrough-for-a-codec-that-failed-on-this-route.patch
-# 0025's recovery as --hwdec-recover-keyframes/--hwdec-recover-max-frames,
-# defaults unchanged (test test_hwdec_recovery.sh).
-0306-vd-lavc-options-for-the-hwdec-error-recovery.patch
 # Host-mode frames stamped a quarter refresh before the refresh they are
 # shown on, chosen with hysteresis, and enqueued at a fixed point of the
 # refresh, so the audio clock's drift never puts the enqueues where an Apple
@@ -81,33 +75,15 @@
 # their subtitles and get more lead) behind --avfoundation-rejoin-frames,
 # default off; every auto pacing decision logged.
 0313-avfoundation-rejoin-frames-switch-and-pace-decision-log.patch
-# Dolby Vision profile 7: whether the RPU's enhancement layer is minimal or
-# full (video-params/dolby-vision-el), for the player's question about a FEL
-# title (test test_dovi_rpu_layers.sh).
-0316-video-dolby-vision-enhancement-layer-kind.patch
 # TrueHD Atmos and DTS:X rendered to 7.1.4 go out as lossless linear PCM over
 # HDMI (--ao-spatial-output, APAC elsewhere and as the fallback), and Force
 # Dolby MAT sends decoded multichannel PCM the same way
 # (--ao-spatial-force-mat); spatial-audio-output says which. With
 # SpatialAudioBridge 0001 (tests test_ao_spatial.sh, test_spatial_lossless.sh).
 0317-ao-spatial-lossless-linear-pcm-and-force-dolby-mat.patch
-# Large http(s) files read through several connections, chunks ahead of a
-# reader that reads on (--stream-http-connections=4,
-# --stream-http-chunk-size=2MiB; test test_http_parallel.sh).
-0318-stream-lavf-read-large-http-files-through-several-connections.patch
 # Decoded PCM at its own rate where the route takes it (96/192 kHz), and the
 # route's rate and channels in the log.
 0319-ao-audiounit-ask-the-route-for-the-stream-sample-rate.patch
-# --demuxer-max-total-bytes: the forward and the back buffer as one limit
-# (the forward buffer reads into the back buffer's unused part after a start
-# or a seek; together never over the limit; off by default; test
-# test_demux_cache_budget.sh).
-0320-demux-one-limit-for-the-forward-and-the-back-buffer.patch
-# Blu-ray (PGS) and DVD subtitles drawn as text the app reads from the
-# pictures (--sub-picture-text-callback, the sub-picture-text command), in
-# the text subtitle style; pictures stay pictures without it (Pluet's
-# PictureSubtitleText, checked by its tool/subtitle_ocr/engine_check.sh).
-0321-sd-lavc-picture-subtitles-shown-as-text.patch
 # 0312's measurement by IOSurface ID, on a background queue after the
 # hand-overs, off unless asked for (test_avf_subref.sh).
 0322-avfoundation-subtitle-refresh-look-by-iosurface-off-the-vo-thread.patch
@@ -127,10 +103,6 @@
 0328-avfoundation-static-hdr10-metadata-on-software-frames.patch
 # Subtitles in Picture in Picture frames (test_avf_pip_composite.sh).
 0329-avfoundation-pip-subtitles-leave-dolby-vision-and-hdr-alone.patch
-# A server that is away for a while (refusing, or answering 5xx): no flood of
-# requests, no lasting loss of connections, and the read goes on when it is
-# back (test_http_parallel.sh).
-0333-stream-lavf-ride-out-a-server-that-is-away.patch
 # The end of a stream is when it was heard: pausing in the last seconds,
 # looping and tracks without a video with passthrough.
 0334-avfoundation-the-end-of-a-stream-is-when-it-was-heard.patch
@@ -145,8 +117,6 @@
 # H.264 open GOPs after a seek and after decode errors, on VideoToolbox
 # (test_exact_seek.sh).
 0343-vd-lavc-no-leading-pictures-for-videotoolbox.patch
-# --demuxer-max-back-bytes as large as 0320's limit leaves room to read ahead.
-0344-demux-leave-room-to-read-ahead-under-one-limit.patch
 # Software-decoded frames: a Dolby Vision frame without its RPU has its base
 # layer's colours, and 4:2:0 frames say where their chroma is
 # (test_avf_chroma_place.sh).
@@ -210,36 +180,9 @@
 # the playhead on, not PCM; --ao-avfoundation-compressed-start=join is gone
 # (test_ao_avfoundation_rebuild.sh, test_ao_avfoundation_fallback.sh).
 0372-avfoundation-a-stalled-passthrough-stream-gets-a-new-item.patch
-# The decoder that takes over from a hardware decoder failing mid-stream is
-# sent the packets since the last keyframe; one keyframe of patience, and
-# --hwdec-recover-max-time (test_hwdec_recovery.sh).
-0373-vd-lavc-the-decoder-that-takes-over-starts-at-the-last-keyframe.patch
-# http_parallel's connections wait while the stream is cancelled
-# (test_http_parallel.sh).
-0374-http-parallel-cancelled-connections-wait.patch
-# FFmpeg's log lines for http_parallel's connections reach the player whose
-# stream they are (test_av_log_routing.sh, test_http_parallel.sh).
-0384-http-parallel-name-the-player-on-every-thread.patch
-# What the other threads read of a connection changes under the lock
-# (test_http_parallel.sh, its ThreadSanitizer run).
-0385-http-parallel-connections-change-under-the-lock.patch
-# A reader that cannot be made leaves the open connection to read the file
-# through alone (test_http_parallel.sh).
-0386-http-parallel-read-through-the-one-connection.patch
-# 0321's text of picture subtitles: off the playloop, from the options, no
-# hashing of whole pictures (test_sd_lavc_picture_text.sh).
-0387-sd-lavc-picture-subtitle-text-off-the-playloop.patch
 # 0362's speed splice reads the sound again from the demuxer's cache (0375;
 # the reading itself: test_demux_stream_rewind.sh).
 0388-player-a-speed-change-rereads-from-the-cache.patch
-# One cache limit (0320): a stream with nothing queued reads on into the back
-# buffer's room before the queues count as overflowing
-# (test_demux_cache_budget.sh).
-0389-demux-one-limit-a-starved-stream-reads-into-the-back-buffer.patch
-# --stream-http-read-timeout: a request that is sent nothing is given up,
-# asked again on a new connection, and fails the read if silent again
-# (test_http_parallel.sh).
-0390-stream-lavf-http-read-timeout.patch
 # Host mode's clock: a pause stops it and a resume goes on from there, a seek
 # moves it past what was stamped before, and a frame shown at once waits for
 # the layer (test_avf_host_clock.sh).
@@ -268,8 +211,6 @@
 0398-avfoundation-subref-measurement-behind-a-build-flag.patch
 # The MoltenVK context retains the embedder's CAMetalLayer.
 0399-moltenvk-keep-the-layer-while-the-context-lives.patch
-# 0316's enhancement layer kind is carried on for every frame.
-0400-video-dolby-vision-el-kind-follows-the-frames.patch
 # Host mode: after a pause the picture's clock starts when the sound goes on
 # (the core's plan for the next frame, VOCTRL_FRAME_PLAN), so the queued
 # frames are not shown ahead of it (test_avf_host_clock.sh).
@@ -284,10 +225,6 @@
 # The session's output channels asked for again when the route offers more
 # later (test_avf_route_channels.sh).
 0409-ao-avfoundation-ask-for-the-channels-again.patch
-# Apple keeps 0025's two keyframes and no limit of time for a failing hwdec;
-# 64 MiB of packets kept for the decoder that takes over
-# (test_hwdec_recovery.sh).
-0411-vd-lavc-apple-hwdec-recovery-defaults-and-64-mib-kept.patch
 # sink_note() reads nothing when verbose lines are not read; the player's
 # resume latency in the log; the thread of --sub-picture-text-callback.
 0412-avfoundation-sink-notes-resume-log-text-callback-thread.patch
@@ -296,43 +233,9 @@
 # watchdog's time bounds the wait (test_ao_avfoundation_sound_wait.sh,
 # test_ao_avfoundation_resume_heard.sh, test_avf_host_clock.sh).
 0413-avfoundation-a-passthrough-resume-waits-for-the-sound.patch
-# A network read that failed is asked again while playback has packets ahead
-# (--stream-network-retry), instead of 0383 ending the file once the
-# read-ahead has played out.
-0415-stream-a-network-read-that-failed-is-asked-again.patch
-# One connection for a server's file; more (in long ranged replies, which a
-# late request cannot stall) only while one falls behind the video
-# (--stream-http-connections-adaptive).
-0416-stream-lavf-one-connection-more-only-when-it-falls-behind.patch
-# A reply the reader runs up to is never given up for a new connection: the
-# reader's chunk is open-ended only with nothing another connection's ahead
-# of it, a request being made holds its lane, and a reply reads through what
-# is had (test_http_parallel.sh, test 18).
-0417-http-parallel-no-reply-the-reader-runs-up-to-is-given-up.patch
-# A server that throttles (429, or a 5xx with a Retry-After, which FFmpeg
-# 0417 hands back) is asked nothing new until it said, and on no new
-# connection; what it sends is read on (test_http_parallel.sh, test 19).
-0418-http-parallel-stream-lavf-a-server-that-throttles-is-waited-for.patch
-# A resource too large for the reader's chunk numbers (a size near the
-# largest offset, or chunks over 1 GiB) is read through the one connection
-# (test_http_parallel.sh, test 20).
-0419-http-parallel-a-resource-too-large-for-chunk-numbers-is-read-through-one-connection.patch
-# The demuxer's cache file is written and read outside the demuxer lock,
-# so a fill at any speed onto any storage never holds up a decoder
-# (test_demux_cache_writer.sh).
-0420-demux-the-cache-file-is-written-and-read-outside-the-demuxer-lock.patch
-# The audio device listener ends on the core thread it was started and
-# polled on, before that thread ends, instead of on the thread of the client
-# that destroys the player afterwards.
-0422-player-the-audio-device-listener-ends-on-the-core-thread.patch
 # macOS: ao_coreaudio's device listener runs on a queue of its own that is
 # waited out before the ao is freed or its audio unit disposed of.
 0423-ao-coreaudio-the-device-listener-is-waited-out-before-the-ao-goes.patch
 # Media mode: a paused redraw's subtitles go to the OSD layer at once, so a
 # second one shows (test_avf_paused_osd.sh).
 0424-avfoundation-a-paused-redraw-s-subtitles-go-to-the-layer-at-once.patch
-# An exact seek or a start with a subtitle on reads back for the subtitle
-# shown at the target (a DVD's, a Blu-ray's PGS, DVB, teletext), where the
-# demuxer doesn't itself (Matroska, MP4): the stretch before the keyframe,
-# only its subtitles kept (test_demux_sub_preroll.sh).
-0425-demux-an-exact-seek-reads-back-for-the-subtitle-shown-at-its-target.patch

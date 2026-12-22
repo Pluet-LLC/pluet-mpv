@@ -120,3 +120,10 @@
 # 416's "*/T" keeps the offset (test test_http_content_range.sh). After
 # 0080/0081, whose parser it mends.
 0327-http-a-content-range-without-a-usable-last-byte-ends-with-its-body.patch
+# The NAL unescape scan, VideoToolbox's largest FFmpeg leaf at high bitrates;
+# builds without NEON or fast 64-bit loads keep the original scan.
+0041-h2645-find-escapes-and-start-codes-a-zero-pair-at-a-time.patch
+# A busy reply's Retry-After is handed back ("retry_after"), and a keep-alive
+# seek answered 429 or 503 is not made again on a new connection, for mpv
+# 0418 (test_http_parallel.sh, test 19).
+0417-http-hand-back-a-busy-reply-s-retry-after.patch
