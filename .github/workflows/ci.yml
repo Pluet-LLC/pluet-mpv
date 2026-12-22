@@ -81,6 +81,7 @@ jobs:
           # DVDs (0315, 0429, 0440), with the pins and the patch every engine has.
           for lib in libdvdread libdvdnav; do
             python3 scripts/patches.py fetch-pinned "$lib" apple "$RUNNER_TEMP/$lib-src"
+            rm -rf "$RUNNER_TEMP/$lib-src/.git/logs"  # (else their build writes a ChangeLog of the clone)
           done
           meson setup "$RUNNER_TEMP/libdvdread-build" "$RUNNER_TEMP/libdvdread-src" --prefix="$RUNNER_TEMP/deps" \
             --libdir=lib --default-library=static --buildtype=release -Dlibdvdcss=disabled -Denable_docs=false

@@ -107,6 +107,12 @@ int main(int argc, char **argv)
         play(1);
         CHECK(edition == 0, "title %d after the seek back", edition);
         seek(film - 3);
+    } else if (!strcmp(what, "sound")) {
+        // Another sound track once the disc is through: it has nothing more
+        // to give, and the end comes all the same.
+        seek(film - 5);
+        play(1.5);
+        mpv_command(h, (const char *[]){"set", "aid", "2", NULL});
     }
     double t0 = now();
     play(film + 30);

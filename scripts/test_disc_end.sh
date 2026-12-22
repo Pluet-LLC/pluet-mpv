@@ -3,13 +3,13 @@
 # through it: an image over http whose last ten seconds are all read ahead (the
 # audio output holds them, as one that is sent Dolby Digital as it is does)
 # plays to its last frame, from the start and after skips near its end; a skip
-# back from there stays in the film; then the disc's next title plays, or the
+# back from there stays in the film, another sound track doesn't hold it up; then the disc's next title plays, or the
 # file ends, once, also where the disc goes on to its menu.
 #
 # Needs a libmpv build with DVD support (MPV_CFLAGS and MPV_LIBS, as pkg-config
 # gives them for one), and on the PATH ffmpeg, dvdauthor and one of
 # genisoimage, mkisofs, xorriso, hdiutil. The discs are made here.
-# Usage: test_disc_end.sh [case ...]   (full near tail next menu)
+# Usage: test_disc_end.sh [case ...]   (full near tail sound next menu)
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "${MPV_CFLAGS:-}${MPV_LIBS:-}" ]]; then
@@ -20,12 +20,13 @@ workdir="$(mktemp -d)"
 server=
 trap '[ -n "$server" ] && kill "$server" 2>/dev/null; rm -rf "$workdir"' EXIT
 cases=("$@")
-[ ${#cases[@]} -gt 0 ] || cases=(full near tail next menu)
+[ ${#cases[@]} -gt 0 ] || cases=(full near tail sound next menu)
 film=16
 export VIDEO_FORMAT=NTSC
 part() { # <name> <seconds> <picture>
     ffmpeg -hide_banner -loglevel error -f lavfi -i "$3=size=352x240:rate=30000/1001" \
-        -f lavfi -i "sine=f=440:r=48000" -t "$2" -target ntsc-dvd -s 352x240 -b:v 600k \
+        -f lavfi -i "sine=f=440:r=48000" -f lavfi -i "sine=f=660:r=48000" \
+        -map 0 -map 1 -map 2 -t "$2" -target ntsc-dvd -s 352x240 -b:v 600k \
         -c:a ac3 -ac 2 -b:a 192k -g 15 "$workdir/$1.mpg"
 }
 part film $film testsrc
@@ -34,7 +35,8 @@ disc() { # <name> <what the film's end does>
     cat > "$workdir/$1.xml" <<X
 <dvdauthor dest="$workdir/$1"><vmgm><menus><video format="ntsc"/><audio format="ac3"/>
 <pgc><vob file="$workdir/extra.mpg"/><post>jump vmgm menu 1;</post></pgc></menus></vmgm>
-<titleset><titles><video format="ntsc" aspect="4:3"/><audio format="ac3" lang="en"/>
+<titleset><titles><video format="ntsc" aspect="4:3"/>
+<audio format="ac3" lang="en"/><audio format="ac3" lang="fr"/>
 <pgc><vob file="$workdir/film.mpg" chapters="0,0:06,0:12"/><post>$2</post></pgc>
 <pgc><vob file="$workdir/extra.mpg"/><post>exit;</post></pgc></titles></titleset></dvdauthor>
 X
