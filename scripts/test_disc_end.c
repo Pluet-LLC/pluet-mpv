@@ -20,7 +20,7 @@ static double now(void)
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
-#define CHECK(c, ...) do { if (!(c)) { failures++; printf("  FAIL %s: ", #c); printf(__VA_ARGS__); puts(""); } } while (0)
+#define CHECK(c, f, ...) do { if (!(c)) { failures++; printf("  FAIL %s: " f "\n", #c, ##__VA_ARGS__); } } while (0)
 
 // Plays on for some seconds, or until the file ends.
 static void play(double secs)
