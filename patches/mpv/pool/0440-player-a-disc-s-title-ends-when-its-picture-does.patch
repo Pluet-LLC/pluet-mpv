@@ -26,14 +26,20 @@ never ended.
 A track switched on once everything is read (another sound track in those last
 seconds) is told that nothing more comes; it waited for ever, and the file with it.
 
+A disc that has stopped is started over to go back into its title. libdvdnav
+goes by a counter of its moves to notice one, and that starts over too: after a
+film played straight through it came back to the very value it had, and with a
+film of one chapter nothing else told of the move, so the disc went on from the
+title's end and stopped again. The move is made a second time then.
+
 Test: scripts/test_disc_end.sh (new).
 ---
- demux/demux.c          |  15 ++++-
+ demux/demux.c          |  15 +++-
  demux/demux_disc.c     |   4 +-
  player/discnav.c       |  13 ++++
  stream/stream.h        |   5 ++
- stream/stream_dvdnav.c | 163 ++++++++++++++++++++++++++++++++++++++++++++++---
- 5 files changed, 189 insertions(+), 11 deletions(-)
+ stream/stream_dvdnav.c | 183 ++++++++++++++++++++++++++++++++++++++++++++++---
+ 5 files changed, 208 insertions(+), 12 deletions(-)
 
 diff --git a/demux/demux.c b/demux/demux.c
 index f24c0a7..27a271a 100644
@@ -134,7 +140,7 @@ index c293bc3..df99714 100644
      // Disc-driven track selection.
      bool no_audio;      // the current playlist/domain has no audio
 diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
-index b07d3c7..5a99050 100644
+index b07d3c7..4a8558b 100644
 --- a/stream/stream_dvdnav.c
 +++ b/stream/stream_dvdnav.c
 @@ -62,6 +62,10 @@
@@ -298,7 +304,7 @@ index b07d3c7..5a99050 100644
          if (drain) {
              MP_DBG(s, "holding drain EOF (jump boundary)\n");
              return 0;
-@@ -1054,6 +1122,69 @@ static int fill_buffer(stream_t *s, void *buf, int max_len)
+@@ -1054,6 +1122,87 @@ static int fill_buffer(stream_t *s, void *buf, int max_len)
      return 0;
  }
  
@@ -313,6 +319,22 @@ index b07d3c7..5a99050 100644
 +    mp_mutex_unlock(&priv->lock);
 +    return shown ||
 +           dvdnav_current_title_info(priv->dvdnav, title, part) == DVDNAV_STATUS_OK;
++}
++
++// dvdnav_part_play(), and libdvdnav notices it with the next read. It goes by
++// a counter of the moves: a disc that has stopped starts its machine over for
++// this one, and the counter at 0, which can bring it to the very value it had
++// (that of a disc played from its start with no seek). Then the next read went
++// on from the end of the title, and the disc stopped again. A second move
++// tells the two apart. (It gives no position while it has one to notice.)
++static dvdnav_status_t play_part(struct priv *priv, int title, int part)
++{
++    dvdnav_status_t st = dvdnav_part_play(priv->dvdnav, title, part);
++    uint32_t pos, len;
++    if (st == DVDNAV_STATUS_OK &&
++        dvdnav_get_position(priv->dvdnav, &pos, &len) == DVDNAV_STATUS_OK)
++        st = dvdnav_part_play(priv->dvdnav, title, part);
++    return st;
 +}
 +
 +// For a seek in the title the picture is in, when the disc has left it: bring
@@ -334,7 +356,7 @@ index b07d3c7..5a99050 100644
 +    // (A disc that stopped starts anew, with its registers.)
 +    uint32_t pos, len;
 +    bool restart = dvdnav_get_position(dvdnav, &pos, &len) != DVDNAV_STATUS_OK;
-+    if (dvdnav_part_play(dvdnav, title, part) != DVDNAV_STATUS_OK) {
++    if (play_part(priv, title, part) != DVDNAV_STATUS_OK) {
 +        MP_WARN(stream, "cannot go back to title %d: %s\n", title,
 +                dvdnav_err_to_string(dvdnav));
 +        return false;
@@ -351,7 +373,7 @@ index b07d3c7..5a99050 100644
 +    for (int i = 0; i < 32; i++) {
 +        int event = DVDNAV_NOP, n = 0;
 +        if (dvdnav_get_next_block(dvdnav, buf, &event, &n) != DVDNAV_STATUS_OK)
-+            return false;
++            break;
 +        mp_mutex_lock(&priv->lock);
 +        int r = process_event(stream, event, buf, n);
 +        mp_mutex_unlock(&priv->lock);
@@ -362,13 +384,15 @@ index b07d3c7..5a99050 100644
 +        if (r >= 0)
 +            break;
 +    }
++    MP_WARN(stream, "went back to title %d, part %d, and found nothing\n",
++            title, part);
 +    return false;
 +}
 +
  // A seek into a slideshow title lands in a VOBU without video, and nothing
  // would show until the next picture, minutes later. Move back to the VOBU
  // holding the picture valid at the landing. The demuxer drops the audio in
-@@ -1119,7 +1250,7 @@ static int control(stream_t *stream, int cmd, void *arg)
+@@ -1119,7 +1268,7 @@ static int control(stream_t *stream, int cmd, void *arg)
  
      switch (cmd) {
      case STREAM_CTRL_GET_NUM_CHAPTERS: {
@@ -377,7 +401,7 @@ index b07d3c7..5a99050 100644
              break;
          if (dvdnav_get_number_of_parts(dvdnav, tit, &part) != DVDNAV_STATUS_OK)
              break;
-@@ -1131,7 +1262,7 @@ static int control(stream_t *stream, int cmd, void *arg)
+@@ -1131,7 +1280,7 @@ static int control(stream_t *stream, int cmd, void *arg)
      case STREAM_CTRL_GET_CHAPTER_TIME: {
          double *ch = arg;
          int chapter = *ch;
@@ -386,7 +410,7 @@ index b07d3c7..5a99050 100644
              break;
          uint64_t *parts = NULL, duration = 0;
          int n = dvdnav_describe_title_chapters(dvdnav, tit, &parts, &duration);
-@@ -1189,7 +1320,9 @@ static int control(stream_t *stream, int cmd, void *arg)
+@@ -1189,7 +1338,9 @@ static int control(stream_t *stream, int cmd, void *arg)
          return STREAM_OK;
      }
      case STREAM_CTRL_GET_CURRENT_TITLE: {
@@ -397,7 +421,16 @@ index b07d3c7..5a99050 100644
              break;
          *((unsigned int *) arg) = tit - 1;
          return STREAM_OK;
-@@ -1213,6 +1346,9 @@ static int control(stream_t *stream, int cmd, void *arg)
+@@ -1204,7 +1355,7 @@ static int control(stream_t *stream, int cmd, void *arg)
+         if (title == num_titles) {
+             status = dvdnav_menu_call(priv->dvdnav, DVD_MENU_Root);
+         } else {
+-            status = dvdnav_title_play(priv->dvdnav, title + 1);
++            status = play_part(priv, title + 1, 1);
+         }
+         if (status != DVDNAV_STATUS_OK)
+             break;
+@@ -1213,6 +1364,9 @@ static int control(stream_t *stream, int cmd, void *arg)
          mp_mutex_lock(&priv->lock);
          release_still(priv);
          priv->pci_valid = false;
@@ -407,7 +440,7 @@ index b07d3c7..5a99050 100644
          bump_discontinuity(priv, true);
          mp_mutex_unlock(&priv->lock);
          return STREAM_OK;
-@@ -1222,6 +1358,8 @@ static int control(stream_t *stream, int cmd, void *arg)
+@@ -1222,6 +1376,8 @@ static int control(stream_t *stream, int cmd, void *arg)
          double d = req->target;
          int flags = req->flags;
          req->skip_until = MP_NOPTS_VALUE;
@@ -416,7 +449,7 @@ index b07d3c7..5a99050 100644
          if (in_menu_domain(dvdnav)) {
              // The menu subpicture (buttons, highlight) is a one-shot packet
              // at its cell start, and dvdnav's time search lands mid-cell,
-@@ -1391,6 +1529,12 @@ static int control(stream_t *stream, int cmd, void *arg)
+@@ -1391,6 +1547,12 @@ static int control(stream_t *stream, int cmd, void *arg)
          MP_DBG(stream, "jump boundary drain enabled\n");
          return STREAM_OK;
      }
@@ -429,7 +462,7 @@ index b07d3c7..5a99050 100644
      case STREAM_CTRL_NAV_DRAIN_ACK: {
          mp_mutex_lock(&priv->lock);
          MP_DBG(stream, "jump boundary drain acked (was %d)\n",
-@@ -1422,6 +1566,8 @@ static int control(stream_t *stream, int cmd, void *arg)
+@@ -1422,6 +1584,8 @@ static int control(stream_t *stream, int cmd, void *arg)
              .change_id = priv->nav_change_id,
              .discontinuity_id = priv->discontinuity_id,
              .drain_pending = priv->pending_drain,
@@ -438,7 +471,7 @@ index b07d3c7..5a99050 100644
              .active_audio_id = dvd_physical_audio_to_substream(priv, priv->audio_physical),
              .active_sub_id = priv->sub_physical >= 0 ? 0x20 + priv->sub_physical : -1,
              .sub_visible = priv->sub_visible,
-@@ -1665,6 +1811,7 @@ static int open_s_internal(stream_t *stream)
+@@ -1665,6 +1829,7 @@ static int open_s_internal(stream_t *stream)
      if (p->track >= num_titles)
          p->track = TITLE_MENU;
  

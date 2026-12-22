@@ -3,13 +3,17 @@
 # through it: an image over http whose last ten seconds are all read ahead (the
 # audio output holds them, as one that is sent Dolby Digital as it is does)
 # plays to its last frame, from the start and after skips near its end; a skip
-# back from there stays in the film, another sound track doesn't hold it up; then the disc's next title plays, or the
+# back from there stays in the film (also the first one after playing straight
+# through, with the buffers and the seeks an app uses: ten seconds, to the
+# start, twice, paused, by chapter, after a skip past the end, after the end;
+# on an image from a server, a local one and a folder), another sound track doesn't hold it up; then the disc's next title plays, or the
 # file ends, once, also where the disc goes on to its menu.
 #
 # Needs a libmpv build with DVD support (MPV_CFLAGS and MPV_LIBS, as pkg-config
 # gives them for one), and on the PATH ffmpeg, dvdauthor and one of
 # genisoimage, mkisofs, xorriso, hdiutil. The discs are made here.
-# Usage: test_disc_end.sh [case ...]   (full near tail sound next menu)
+# Usage: test_disc_end.sh [case ...]   (full near tail sound next menu, and
+#        skip-back|far|twice|paused|chapter|beyond|replay|title|disk|nocache[@one|@local|@folder|@next|@menu])
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "${MPV_CFLAGS:-}${MPV_LIBS:-}" ]]; then
@@ -20,7 +24,9 @@ workdir="$(mktemp -d)"
 server=
 trap '[ -n "$server" ] && kill "$server" 2>/dev/null; rm -rf "$workdir"' EXIT
 cases=("$@")
-[ ${#cases[@]} -gt 0 ] || cases=(full near tail sound next menu)
+[ ${#cases[@]} -gt 0 ] || cases=(full near tail sound next menu
+    skip-{back,far,twice,paused,beyond,replay,title,disk,nocache}@one skip-{back,replay}@{local,folder}
+    skip-{back,chapter,replay,title} skip-{back,replay}@menu skip-back@next)
 film=16
 export VIDEO_FORMAT=NTSC
 part() { # <name> <seconds> <picture>
@@ -31,13 +37,13 @@ part() { # <name> <seconds> <picture>
 }
 part film $film testsrc
 part extra 6 smptebars
-disc() { # <name> <what the film's end does>
+disc() { # <name> <what the film's end does> [the film's chapters]
     cat > "$workdir/$1.xml" <<X
 <dvdauthor dest="$workdir/$1"><vmgm><menus><video format="ntsc"/><audio format="ac3"/>
 <pgc><vob file="$workdir/extra.mpg"/><post>jump vmgm menu 1;</post></pgc></menus></vmgm>
 <titleset><titles><video format="ntsc" aspect="4:3"/>
 <audio format="ac3" lang="en"/><audio format="ac3" lang="fr"/>
-<pgc><vob file="$workdir/film.mpg" chapters="0,0:06,0:12"/><post>$2</post></pgc>
+<pgc><vob file="$workdir/film.mpg" chapters="${3-0,0:06,0:12}"/><post>$2</post></pgc>
 <pgc><vob file="$workdir/extra.mpg"/><post>exit;</post></pgc></titles></titleset></dvdauthor>
 X
     dvdauthor -x "$workdir/$1.xml" > "$workdir/$1.log" 2>&1 || { cat "$workdir/$1.log"; exit 1; }
@@ -53,6 +59,9 @@ X
     fi
 }
 disc end "exit;"
+# A film of one chapter, as home-made discs have them: a disc started over for a
+# seek can then stand exactly where it stopped.
+disc one "exit;" 0
 disc next "jump title 2;"
 disc menu "call vmgm menu 1;"
 cat > "$workdir/server.py" <<'PY'
@@ -87,14 +96,35 @@ python3 -I "$workdir/server.py" "$workdir" > "$workdir/port" 2>/dev/null &
 server=$!
 for _ in $(seq 1 50); do [ -s "$workdir/port" ] && break; sleep 0.1; done
 # shellcheck disable=SC2086
-cc -std=gnu11 -Wall ${MPV_CFLAGS:-} "$here/test_disc_end.c" -o "$workdir/disc_end" ${MPV_LIBS:-}
+cc -std=gnu11 -Wall ${MPV_CFLAGS:-} "$here/test_disc_end.c" -o "$workdir/disc_end" ${MPV_LIBS:-} -lm
+url="http://127.0.0.1:$(cat "$workdir/port")"
+run() { # <case>
+    local c=${1%@*} at="disc://$url/end.iso"
+    case "$1" in
+        next | menu) at="disc://$url/$1.iso" ;;
+        *@one | *@next | *@menu) at="disc://$url/${1#*@}.iso" ;;
+        *@local) at="$workdir/one.iso" ;;
+        *@folder) at="dvd://longest/$workdir/one" ;;
+    esac
+    mkdir -p "$workdir/$1.cache"
+    DISC_END_DIR="$workdir/$1.cache" DISC_END_LOG="$workdir/$1.mpv" "$workdir/disc_end" "$at" $film "$c" > "$workdir/$1.out" 2>&1
+}
+# Four at a time: each plays in real time.
 failed=0
-for c in "${cases[@]}"; do
-    case "$c" in next | menu) iso=$c ;; *) iso=end ;; esac
-    if ! DISC_END_LOG="$workdir/$c.mpv" "$workdir/disc_end" \
-        "disc://http://127.0.0.1:$(cat "$workdir/port")/$iso.iso" $film "$c"; then
-        failed=1
-        grep -E "disc|dvdnav|End|seek" "$workdir/$c.mpv" | tail -40 || true
-    fi
+for ((n = 0; n < ${#cases[@]}; n += 4)); do
+    pids=()
+    for c in "${cases[@]:n:4}"; do run "$c" & pids+=("$!"); done
+    k=0
+    for c in "${cases[@]:n:4}"; do
+        ok=1
+        wait "${pids[k]}" || ok=0
+        k=$((k + 1))
+        echo "== $c"
+        grep -v "^libdvd" "$workdir/$c.out" || true
+        if [ $ok = 0 ]; then
+            failed=1
+            grep -E "disc|dvdnav|End|seek" "$workdir/$c.mpv" | tail -40 || true
+        fi
+    done
 done
 [ $failed = 0 ] && echo "disc end: passed" || { echo "disc end: FAILED"; exit 1; }

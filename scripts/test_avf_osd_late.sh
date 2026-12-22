@@ -18,12 +18,22 @@ fi
 
 vo="$source_dir/video/out/vo_avfoundation.m"
 for fn in mark_show_at_once create_image_sample_buffer enqueue_osd_sample layer_time_ns \
-    prime_osd_layer osd_layer_take_at_once clear_osd_layer osd_sample_due flip_enqueue_osd; do
-    # (A tree without 0441 has neither of these: the test then fails.)
-    [[ "$fn" = mark_show_at_once || "$fn" = osd_sample_due ]] && ! grep -q "$fn(" "$vo" && continue
+    prime_osd_layer osd_layer_take_at_once clear_osd_layer osd_sample_due \
+    osd_confirm_stop osd_layer_cleared osd_confirm_taken osd_confirm flip_enqueue_osd; do
+    # (A tree without 0441 has not all of these: the test then fails.)
+    case "$fn" in
+        mark_show_at_once | osd_sample_due | osd_confirm* | osd_layer_cleared) grep -q "$fn(" "$vo" || continue ;;
+    esac
     python3 "$root/scripts/extract.py" symbol "$vo" "$workdir/avf_osd_late.inc" --append --fn "$fn"
 done
-clang -O1 -fno-objc-arc -Wall -Wextra -Werror -Wno-unused-function -mmacosx-version-min=14.4 -I"$workdir" \
-    -framework Cocoa -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework QuartzCore \
+confirm=()
+if grep -q "@interface AVFOsdLook" "$vo"; then
+    confirm=(-DOSD_CONFIRM)
+    sed -n '/^@interface AVFOsdLook/,/^@implementation AVFOsdLook/p' "$vo" > "$workdir/avf_osd_look.inc"
+    echo "@end" >> "$workdir/avf_osd_look.inc"
+    grep "^#define AVF_OSD_CONFIRM_" "$vo" >> "$workdir/avf_osd_look.inc"
+fi
+clang ${confirm[@]+"${confirm[@]}"} -O1 -fno-objc-arc -Wall -Wextra -Werror -Wno-unused-function -mmacosx-version-min=14.4 -I"$workdir" \
+    -framework Cocoa -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework QuartzCore \
     -o "$workdir/test" "$root/scripts/test_avf_osd_late.m"
 "$workdir/test" || { code=$?; [ $code = 77 ] || exit $code; }

@@ -18,16 +18,88 @@ again until something changed.
 A sample whose time has passed is now marked to be shown at once, which is
 what its time asks for. The first line needs no clear before it then.
 
+That left a smaller chance of the same: the layer counts a clear shown at once
+from when it really showed it, a few milliseconds after it got it, and longer
+where the screen is drawn slowly (a simulator). A line handed over just in
+time was the older one then. And a flush can take a line that waits. Neither
+is told. So the first subtitle after such a clear or a flush is looked for on
+the layer once it is due, off the VO thread, and handed over again for as long
+as it isn't there. Later lines, and playback without one due, do nothing more
+than before.
+
 Test: scripts/test_avf_osd_late.sh (new).
 ---
- video/out/vo_avfoundation.m | 48 +++++++++++++++++++++++++++++++++++----------
- 1 file changed, 38 insertions(+), 10 deletions(-)
+ video/out/vo_avfoundation.m | 180 +++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 170 insertions(+), 10 deletions(-)
 
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
-index 9a285bb..aa32d83 100644
+index 9a285bb..2d77a02 100644
 --- a/video/out/vo_avfoundation.m
 +++ b/video/out/vo_avfoundation.m
-@@ -8584,6 +8584,18 @@ static CVPixelBufferRef render_subtitle_list_pixel_buffer(struct vo *vo,
+@@ -2997,6 +2997,16 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     int shifted, shifted_refreshes, held, held_in_vain;
+ };
+ 
++// What the OSD layer shows, asked for off the VO thread.
++@interface AVFOsdLook : NSObject {
++@public
++    atomic_bool done;
++    atomic_uint surface;    // the IOSurface's ID, 0: none
++}
++@end
++@implementation AVFOsdLook
++@end
++
+ struct priv {
+     struct mp_hwdec_ctx hwctx;
+     struct m_config_cache *opts_cache;
+@@ -3160,6 +3170,12 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     // empty and costs WindowServer nothing to composite.
+     bool osd_layer_dirty;
+     int64_t last_osd_recovery_ns;
++    // The first subtitle after a clear shown at once is looked for on the
++    // layer once it is due (osd_confirm()).
++    bool osd_after_clear;       // the next subtitle is such a one
++    int64_t osd_confirm_ns;     // when to look, on the layers' clock; 0: not
++    int osd_confirm_left;       // how often it may still be handed over again
++    AVFOsdLook *osd_look;       // the look under way
+ 
+     // Subtitles render ahead on the shared pipeline's thread (osd_ahead.h)
+     // and flip_page presents the results. When that thread cannot start,
+@@ -3387,6 +3403,8 @@ static CGFloat get_screen_scale(void)
+ 
+ static void clear_subtitle_cache(struct priv *p);
+ static void clear_osd_layer(struct vo *vo);
++static void osd_confirm_stop(struct priv *p);
++static void osd_layer_cleared(struct priv *p);
+ static void subref_session(struct vo *vo, const char *when);
+ static void subref_switches(struct vo *vo, const char *why);
+ static void ahead_invalidate(struct priv *p, double pts);
+@@ -6341,6 +6359,7 @@ static void release_osd_layer(struct vo *vo)
+     AVSampleBufferDisplayLayer *osdLayer = p->osdLayer;
+     p->osdLayer = nil;
+     p->osd_layer_dirty = false;
++    osd_confirm_stop(p);
+     avf_retire_osd_layer(osdLayer);
+ }
+ 
+@@ -6452,6 +6471,7 @@ static void update_avfoundation_options(struct vo *vo)
+     if (composite_changed && !should_composite_into_video(p))
+         release_ci_compositor(p);
+     clear_osd_layer(vo);
++    osd_layer_cleared(p);
+     sync_osd_layer_frame(vo);
+ }
+ 
+@@ -6493,6 +6513,7 @@ static void handle_layer_geometry_change(struct vo *vo)
+ 
+     clear_subtitle_cache(p);
+     clear_osd_layer(vo);
++    osd_layer_cleared(p);
+     sync_osd_layer_frame(vo);
+     // Repaint promptly even while paused so a rotation doesn't leave the
+     // old-geometry subtitle on screen until the next natural frame.
+@@ -8584,6 +8605,18 @@ static CVPixelBufferRef render_subtitle_list_pixel_buffer(struct vo *vo,
  // Wrap the overlay buffer pixbuf (not consumed) in a sample buffer, in the
  // OSD's colour (osd_color). An immediate sample is shown as soon as it
  // arrives instead of at pts on the layer's timebase.
@@ -46,7 +118,7 @@ index 9a285bb..aa32d83 100644
  static CMSampleBufferRef create_image_sample_buffer(struct vo *vo,
                                                      CVPixelBufferRef pixbuf,
                                                      int64_t pts_ns,
-@@ -8612,15 +8624,8 @@ static CMSampleBufferRef create_image_sample_buffer(struct vo *vo,
+@@ -8612,15 +8645,8 @@ static CMSampleBufferRef create_image_sample_buffer(struct vo *vo,
          return NULL;
      }
  
@@ -64,7 +136,7 @@ index 9a285bb..aa32d83 100644
  
      return buf;
  }
-@@ -10929,11 +10934,34 @@ static void report_osd_perf(struct vo *vo)
+@@ -10929,11 +10955,137 @@ static void report_osd_perf(struct vo *vo)
  }
  
  // Hand the frame's OSD sample to its layer, with the window's counts.
@@ -88,6 +160,107 @@ index 9a285bb..aa32d83 100644
 +    return true;
 +}
 +
++// --- avf osd confirm
++// The first subtitle after a clear that was shown at once can be lost though
++// it was handed over in time: the layer counts the clear from when it really
++// showed it, which is some milliseconds after it got it (more where the
++// screen is drawn slowly), and drops a subtitle stamped before that. A flush
++// can take one that waits, too. Nothing tells of either. So once it is due,
++// what the layer shows is looked at, and the subtitle handed over again, to be
++// shown at once, for as long as it isn't there. Later ones follow a subtitle
++// or a clear with its own time, and need none of this.
++#define AVF_OSD_CONFIRM_AFTER_NS MP_TIME_MS_TO_NS(40)
++#define AVF_OSD_CONFIRM_AGAIN_NS MP_TIME_MS_TO_NS(60)
++#define AVF_OSD_CONFIRM_TIMES 8
++
++static void osd_confirm_stop(struct priv *p)
++{
++    p->osd_confirm_ns = 0;
++    [p->osd_look release];
++    p->osd_look = nil;
++}
++
++// The layer was flushed, or given a picture to show at once.
++static void osd_layer_cleared(struct priv *p)
++{
++    osd_confirm_stop(p);
++    p->osd_after_clear = true;
++}
++
++// The layer took a sample stamped pts_ns.
++static void osd_confirm_taken(struct priv *p, int64_t pts_ns, bool subtitle)
++{
++    // (One that takes the place of a first one still to be seen, after a flush
++    // took that or because it moves, is looked for in its stead.)
++    bool first = p->osd_after_clear || p->osd_confirm_ns;
++    osd_confirm_stop(p);
++    if (!subtitle || !first)
++        return;
++    p->osd_after_clear = false;
++    p->osd_confirm_ns = MPMAX(pts_ns, layer_time_ns(p)) + AVF_OSD_CONFIRM_AFTER_NS;
++    p->osd_confirm_left = AVF_OSD_CONFIRM_TIMES;
++}
++
++// With every frame, after it was handed over.
++static void osd_confirm(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!p->osd_confirm_ns)
++        return;
++    if (!p->osdLayer || !p->has_subtitle || !p->cachedSubtitleBuffer) {
++        osd_confirm_stop(p);
++        return;
++    }
++    IOSurfaceRef surface = CVPixelBufferGetIOSurface(p->cachedSubtitleBuffer);
++    uint32_t want = surface ? IOSurfaceGetID(surface) : 0;
++    if (!p->osd_look) {
++        if (layer_time_ns(p) < p->osd_confirm_ns)
++            return;
++        if (want) {
++            if (@available(iOS 17.4, tvOS 17.4, macOS 14.4, *)) {
++                AVFOsdLook *look = p->osd_look = [[AVFOsdLook alloc] init];
++                AVSampleBufferVideoRenderer *renderer = p->osdLayer.sampleBufferRenderer;
++                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++                    CVPixelBufferRef shown = [renderer copyDisplayedPixelBuffer];
++                    IOSurfaceRef s = shown ? CVPixelBufferGetIOSurface(shown) : NULL;
++                    atomic_store(&look->surface, s ? IOSurfaceGetID(s) : 0);
++                    CVPixelBufferRelease(shown);
++                    atomic_store(&look->done, true);
++                });
++                return;
++            }
++        }
++        // Nothing to look with: once more, whether it shows or not.
++        p->osd_confirm_left = 1;
++    } else {
++        if (!atomic_load(&p->osd_look->done))
++            return;
++        bool shows = atomic_load(&p->osd_look->surface) == want;
++        [p->osd_look release];
++        p->osd_look = nil;
++        if (shows) {
++            osd_confirm_stop(p);
++            return;
++        }
++    }
++
++    CMSampleBufferRef buf =
++        create_image_sample_buffer(vo, p->cachedSubtitleBuffer, layer_time_ns(p), true);
++    if (!buf) {
++        osd_confirm_stop(p);
++        return;
++    }
++    MP_VERBOSE(vo, "the first subtitle is not on its layer: handed over again\n");
++    enqueue_osd_sample(vo, buf);
++    CFRelease(buf);
++    if (--p->osd_confirm_left <= 0) {
++        osd_confirm_stop(p);
++    } else {
++        p->osd_confirm_ns = layer_time_ns(p) + AVF_OSD_CONFIRM_AGAIN_NS;
++    }
++}
++// --- end avf osd confirm
++
  static bool flip_enqueue_osd(struct vo *vo, CMSampleBufferRef osd_buf,
                               bool osd_buf_has_subtitle)
  {
@@ -96,10 +269,55 @@ index 9a285bb..aa32d83 100644
 +    bool due = osd_sample_due(p, osd_buf);
 +    // (One that is due needs no clear before it: a layer's first image shows
 +    // at once, which is its time.)
++    if (osd_buf_has_subtitle && !p->osd_layer_dirty)
++        p->osd_after_clear = true;
 +    if (osd_buf_has_subtitle && !due)
          prime_osd_layer(vo);
      int64_t t = mp_time_ns();
      bool osd_enqueued = enqueue_osd_sample(vo, osd_buf);
+@@ -10954,6 +11106,8 @@ static bool flip_enqueue_osd(struct vo *vo, CMSampleBufferRef osd_buf,
+         p->osd_needs_enqueue = false;
+         if (osd_buf_has_subtitle)
+             p->osd_layer_dirty = true;
++        osd_confirm_taken(p, cm_time_to_ns(CMSampleBufferGetPresentationTimeStamp(osd_buf)),
++                          osd_buf_has_subtitle);
+         // Margin between the OSD enqueue and the frame's intended
+         // presentation time (same clock).
+         int64_t lead = p->next_present_host_ns - mp_time_ns();
+@@ -11035,6 +11189,8 @@ static void flip_page(struct vo *vo)
+         bool osd_taken_at_once = false;
+         if (p->next_osd_at_once) {
+             osd_taken_at_once = flip_paused_osd(vo, &osd_needed);
++            if (osd_taken_at_once)
++                osd_layer_cleared(p);
+         } else {
+             osd_buf = create_osd_sample_buffer(vo, osd_pts_ns, &osd_needed);
+         }
+@@ -11106,6 +11262,8 @@ static void flip_page(struct vo *vo)
+         if (video_buf)
+             CFRelease(video_buf);
+ 
++        osd_confirm(vo);
++
+         p->perf.frames++;
+         subref_look(vo);
+         subref_tick(vo);
+@@ -11389,6 +11547,7 @@ static void clear_subtitle_state(struct vo *vo)
+ 
+     clear_subtitle_cache(p);
+     clear_osd_layer(vo);
++    osd_layer_cleared(p);
+ }
+ 
+ static int reconfig(struct vo *vo, struct mp_image_params *params)
+@@ -11606,6 +11765,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+         }
+         // After the re-seed, so the clear is stamped on the new timeline.
+         clear_osd_layer(vo);
++        osd_layer_cleared(p);
+         subref_start_stretch(vo, p->subref.total.frames || p->subref.stretches
+                                  ? "seek" : "start");
+         rejoin_begin(vo, p->subref.total.frames || p->subref.stretches ? "seek" : "start");
 -- 
 2.54.0
 
