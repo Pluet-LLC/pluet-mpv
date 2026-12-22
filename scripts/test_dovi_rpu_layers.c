@@ -47,10 +47,6 @@ static const struct { const char *name; int kind; } expected[] = {
     {"unordered_l8_blocks.bin", 0},
 };
 
-// RPUs FFmpeg's writer does not reproduce, so ff_dovi_attach_rpu_buffer()
-// must refuse them (its verifying parse) and attach nothing: an empty
-// DM v1 extension block list.
-static const char *unwritable[] = {"empty_dmv1_blocks.bin"};
 // Written and parsed, with colour metadata the writer does not reproduce:
 // profile 4, which no AV1 stream carries.
 static const char *colour_differs[] = {"profile4.bin"};
@@ -157,12 +153,10 @@ static void check_file(const char *path)
     memcpy(sd->data, meta, meta_size);
     int ret = ff_dovi_attach_rpu_buffer(&enc, &dec, frame);
     const AVFrameSideData *rpu = av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
-    if (listed(unwritable, sizeof(unwritable) / sizeof(*unwritable), name)) {
-        CHECK(ret < 0 && !rpu, "%s: an RPU FFmpeg cannot write back was attached", name);
-    } else {
-        CHECK(ret >= 0 && rpu && rpu->size > 1 && rpu->data[0] == 0x19,
-              "%s: no RPU buffer written (%d)", name, ret);
-    }
+    // (Every one: until n8.0.1 FFmpeg could not read back what it wrote for an
+    // empty DM v1 extension block list, empty_dmv1_blocks.bin.)
+    CHECK(ret >= 0 && rpu && rpu->size > 1 && rpu->data[0] == 0x19,
+          "%s: no RPU buffer written (%d)", name, ret);
     if (ret >= 0 && rpu && rpu->size > 1) {
         AVDOVIMetadata *back = parse(rpu->data, rpu->size);
         CHECK(back, "%s: the written RPU does not parse", name);
