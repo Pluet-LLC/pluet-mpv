@@ -418,6 +418,7 @@ jobs:
           python3 scripts/patches.py fetch-pinned mpv apple "$RUNNER_TEMP/mpv-late"
           bash scripts/test_avf_osd_late.sh "$RUNNER_TEMP/mpv-late"
           git -C "$RUNNER_TEMP/mpv-late" apply -R "$PWD"/patches/mpv/pool/0441-*.patch
+          set -o pipefail
           if bash scripts/test_avf_osd_late.sh "$RUNNER_TEMP/mpv-late" | tee "$RUNNER_TEMP/late.txt"; then
             grep skipped "$RUNNER_TEMP/late.txt"
           fi
