@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:00:00 +0000
+Subject: [PATCH] stream: a disc image from a server waits out an outage too
+
+A disc:// image (0315) is read through a stream of its own, inside the disc's.
+A network read that failed there was not asked again while playback had packets
+ahead (0415: the demuxer told only its own stream what it has ahead), and did
+not end the file as failed (0383: it asked only its own stream), so a server
+away for a moment looked like the end of the disc. Nor was the image known for
+a network's, so nothing of it was read ahead by default.
+
+The disc's stream now names the one it is read through; the demuxer goes by
+that one, and the disc counts as streamed if it does.
+
+Test: scripts/test_disc_image_network.sh (new).
+---
+ demux/demux.c              | 12 ++++++++++--
+ stream/stream.h            |  4 ++++
+ stream/stream_disc_image.c | 14 ++++++++++++--
+ 3 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 6a6e739..f24c0a7 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -1354,6 +1354,14 @@ static double stream_ahead_wanted(void *ctx)
+     return secs;
+ }
+ 
++// The stream the file's data comes from: a disc image's own, which the disc
++// library reads through (stream->source).
++static struct stream *data_stream(struct demuxer *d_thread)
++{
++    struct stream *s = d_thread->stream;
++    return s && s->source ? s->source : s;
++}
++
+ // Start the demuxer thread, which reads ahead packets on its own.
+ void demux_start_thread(struct demuxer *demuxer)
+ {
+@@ -1363,7 +1371,7 @@ void demux_start_thread(struct demuxer *demuxer)
+     // A network read that fails is asked again while what was read ahead
+     // plays (stream.c, --stream-network-retry). Only with the thread: it
+     // reads with the lock let go.
+-    struct stream *stream = in->d_thread->stream;
++    struct stream *stream = data_stream(in->d_thread);
+     if (!in->threading && stream && stream->is_network) {
+         stream->has_ahead = stream_has_ahead;
+         stream->has_ahead_ctx = in;
+@@ -5101,7 +5109,7 @@ bool demux_stream_rewind(struct demuxer *demuxer, struct sh_stream *stream,
+ // the end the demuxer reports is not the file's then.
+ bool demux_stream_failed(struct demuxer *demuxer)
+ {
+-    struct stream *s = demuxer->in->d_thread->stream;
++    struct stream *s = data_stream(demuxer->in->d_thread);
+     return s && atomic_load(&s->io_failed);
+ }
+ 
+diff --git a/stream/stream.h b/stream/stream.h
+index 7d9f468..c293bc3 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -322,6 +322,10 @@ typedef struct stream {
+     // The disc a disc:// image holds, named as the stream that opens such a
+     // disc from a path ("bd", "dvdnav"), or NULL. See stream_kind_name().
+     const char *disc_type;
++    // The stream a disc:// image is read through, owned by this one, or NULL.
++    // What there is to know of the reading (whether it goes over a network,
++    // gave up, or may wait for a server that is away) is that stream's.
++    struct stream *source;
+     bool streaming : 1; // known to be a network stream if true
+     bool seekable : 1; // presence of general byte seeking support
+     bool fast_skip : 1; // consider stream fast enough to fw-seek by skipping
+diff --git a/stream/stream_disc_image.c b/stream/stream_disc_image.c
+index edd75e5..f8622a1 100644
+--- a/stream/stream_disc_image.c
++++ b/stream/stream_disc_image.c
+@@ -26,6 +26,16 @@
+ #include "disc_image.h"
+ #include "stream.h"
+ 
++// The disc's demuxer reads the image through the disc library: what the image
++// is read from is told by its own stream (stream.h, source), and an image a
++// server sends is read ahead like any other file of it.
++static int image_opened(stream_t *s, struct stream *image)
++{
++    s->source = image;
++    s->streaming = image->streaming;
++    return STREAM_OK;
++}
++
+ static int disc_image_open(stream_t *s)
+ {
+     const char *url = s->path;
+@@ -51,7 +61,7 @@ static int disc_image_open(stream_t *s)
+         MP_INFO(s, "Blu-ray disc image.\n");
+         // The demuxers and the player treat it as they treat bd://.
+         s->disc_type = "bd";
+-        return STREAM_OK;
++        return image_opened(s, image);
+     }
+ #endif
+ #if HAVE_DVDNAV
+@@ -59,7 +69,7 @@ static int disc_image_open(stream_t *s)
+         MP_INFO(s, "DVD disc image.\n");
+         // As they treat dvd://.
+         s->disc_type = "dvdnav";
+-        return STREAM_OK;
++        return image_opened(s, image);
+     }
+ #endif
+ 
+-- 
+2.54.0
+

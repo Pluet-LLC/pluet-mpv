@@ -257,3 +257,9 @@
 # on a full storage; a stream only its cache makes seekable is never asked for
 # more than that holds (test_demux_rewind.sh).
 0426-demux-the-cache-file-s-space-is-used-again-within-a-limit.patch
+# A disc image from a server waits out an outage as any other file of one
+# (test_disc_image_network.sh).
+0429-stream-a-disc-image-from-a-server-waits-out-an-outage-too.patch
+# The end of a file is no failed read: a seek back from it asks the server
+# once (test_http_end_seek.sh).
+0430-stream-lavf-the-end-of-a-file-is-no-failed-read.patch

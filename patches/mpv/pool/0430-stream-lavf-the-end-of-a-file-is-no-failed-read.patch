@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:00:00 +0000
+Subject: [PATCH] stream_lavf: the end of a file is no failed read
+
+A read that gave nothing was taken for one that failed (0415), at the end of
+the file too. The next read then opened the file again on a new connection:
+after a seek back from the end, one more request than the seek itself had just
+made, and the connection it had made it on dropped.
+
+It failed only short of the file's size, or, where that isn't known, with an
+error that isn't the end. A read that did fail still has the next one open the
+file again, also after a seek: a seek into what is buffered is no sign that the
+connection works.
+
+Test: scripts/test_http_end_seek.sh (new).
+---
+ stream/stream_lavf.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+index 716ef34..2609e45 100644
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -212,6 +212,14 @@ static int64_t reopen_time(int err, int64_t retry_after)
+     return mp_time_ns() + MP_TIME_S_TO_NS(secs);
+ }
+ 
++// Whether a read that gave nothing (r <= 0) at a place failed, rather than
++// found the end of the file there: only then is the connection done with. (Of
++// an unknown size, an end that says so is one.)
++static bool read_fell_short(int64_t at, int64_t size, int r)
++{
++    return size >= 0 ? at < size : r < 0 && r != AVERROR_EOF;
++}
++
+ static int fill_buffer(stream_t *s, void *buffer, int max_len)
+ {
+     struct priv *p = s->priv;
+@@ -269,8 +277,11 @@ static int fill_buffer(stream_t *s, void *buffer, int max_len)
+     }
+     int r = avio_read_partial(p->avio, buffer, max_len);
+     p->read_deadline = 0;
+-    p->read_failed = r <= 0 && !mp_cancel_test(s->cancel);
+-    if (r < 0 && p->reopen_url) {
++    // The end of the file is no failure: a seek back from it has the kept
++    // connection ask for its place, and the read after it goes on there.
++    p->read_failed = r <= 0 && !mp_cancel_test(s->cancel) &&
++        read_fell_short(avio_tell(p->avio), avio_size(p->avio), r);
++    if (r < 0 && p->read_failed && p->reopen_url) {
+         int64_t retry_after = -1;
+         av_opt_get_int(p->avio, "retry_after", AV_OPT_SEARCH_CHILDREN, &retry_after);
+         p->reopen_at = reopen_time(r, retry_after);
+-- 
+2.54.0
+

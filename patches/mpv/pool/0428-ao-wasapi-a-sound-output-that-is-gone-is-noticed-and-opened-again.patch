@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:00:00 +0000
+Subject: [PATCH] ao_wasapi: a sound output that is gone is noticed and opened
+ again
+
+The audio thread waited for the device's event without a limit. A stream that
+Windows invalidated (AUDCLNT_E_DEVICE_INVALIDATED: the TV or receiver off and
+on, the HDMI link made anew under an exclusive stream, a console that slept)
+signals nothing any more, so the thread slept for good: no sound, and the
+picture, which follows it, stood. On the desktop the device listener opens the
+output again when a device goes or the default one changes; a packaged app
+(Xbox) has no device id and no listener. A failed IAudioClient_Start() was
+only logged, to the same end.
+
+While the stream runs the thread waits half a second at most, then asks the
+stream for its state: an error reloads the output, and so does a stream that is
+there but took nothing for two seconds. A start that fails reloads too.
+---
+ audio/out/ao_wasapi.c | 51 +++++++++++++++++++++++++++++++++++++++++++++++----
+ audio/out/ao_wasapi.h |  5 +++++
+ 2 files changed, 52 insertions(+), 4 deletions(-)
+
+diff --git a/audio/out/ao_wasapi.c b/audio/out/ao_wasapi.c
+index 27138a6..15c90a0 100644
+--- a/audio/out/ao_wasapi.c
++++ b/audio/out/ao_wasapi.c
+@@ -84,6 +84,39 @@ exit_label:
+     return hr;
+ }
+ 
++// Pluet: a running stream asks for sound every few milliseconds. When it
++// didn't for this long, the audio thread looks whether it is still there.
++#define OUTPUT_CHECK_MS 500
++// So many looks in a row (2 s) at a stream that is there and asks for
++// nothing, and it is opened anew all the same.
++#define OUTPUT_CHECKS_IDLE 4
++
++// The output is gone: the player opens it again.
++static void output_lost(struct ao *ao, const char *why, HRESULT hr)
++{
++    struct wasapi_state *state = ao->priv;
++    state->running = false;
++    MP_WARN(ao, "%s (%s): opening the output again.\n", why,
++            mp_HRESULT_to_str(hr));
++    ao_request_reload(ao);
++}
++
++// Windows signals nothing any more when a stream was invalidated (the device
++// taken away, the HDMI link made anew, the console asleep in between), and
++// the thread would wait for its event for ever. A desktop device that goes is
++// also told by the device listener; a packaged app has none.
++static void check_output(struct ao *ao)
++{
++    struct wasapi_state *state = ao->priv;
++    UINT32 padding = 0;
++    HRESULT hr = IAudioClient_GetCurrentPadding(state->pAudioClient, &padding);
++    if (FAILED(hr)) {
++        output_lost(ao, "The sound output is gone", hr);
++    } else if (++state->idle_checks >= OUTPUT_CHECKS_IDLE) {
++        output_lost(ao, "The sound output takes no sound", hr);
++    }
++}
++
+ static bool thread_feed(struct ao *ao)
+ {
+     struct wasapi_state *state = ao->priv;
+@@ -145,8 +178,8 @@ static bool thread_feed(struct ao *ao)
+     return refill;
+ exit_label:
+     MP_ERR(state, "Error feeding audio: %s\n", mp_HRESULT_to_str(hr));
+-    MP_VERBOSE(ao, "Requesting ao reload\n");
+-    ao_request_reload(ao);
++    // (Once: the player closes this output for the new one.)
++    output_lost(ao, "The sound output takes no sound", hr);
+     return false;
+ }
+ 
+@@ -154,6 +187,7 @@ static void thread_pause(struct ao *ao)
+ {
+     struct wasapi_state *state = ao->priv;
+     MP_DBG(state, "Thread Pause\n");
++    state->running = false;
+     HRESULT hr = IAudioClient_Stop(state->pAudioClient);
+     if (FAILED(hr))
+         MP_ERR(state, "IAudioClient_Stop returned: %s\n", mp_HRESULT_to_str(hr));
+@@ -164,10 +198,14 @@ static void thread_unpause(struct ao *ao)
+     struct wasapi_state *state = ao->priv;
+     MP_DBG(state, "Thread Unpause\n");
+     HRESULT hr = IAudioClient_Start(state->pAudioClient);
+-    if (FAILED(hr)) {
++    state->idle_checks = 0;
++    if (FAILED(hr) && hr != AUDCLNT_E_NOT_STOPPED) {
+         MP_ERR(state, "IAudioClient_Start returned %s\n",
+                mp_HRESULT_to_str(hr));
++        output_lost(ao, "The sound output does not start", hr);
++        return;
+     }
++    state->running = true;
+ }
+ 
+ static void thread_reset(struct ao *ao)
+@@ -223,8 +261,13 @@ static DWORD __stdcall AudioThread(void *lpParameter)
+     MP_DBG(ao, "Entering dispatch loop\n");
+     while (true) {
+         HANDLE handles[] = {state->hWake, state->hUserWake};
+-        switch (WaitForMultipleObjects(MP_ARRAY_SIZE(handles), handles, FALSE, INFINITE)) {
++        DWORD wait = state->running ? OUTPUT_CHECK_MS : INFINITE;
++        switch (WaitForMultipleObjects(MP_ARRAY_SIZE(handles), handles, FALSE, wait)) {
++        case WAIT_TIMEOUT:
++            check_output(ao);
++            continue;
+         case WAIT_OBJECT_0:
++            state->idle_checks = 0;
+             // fill twice on under-full buffer (see comment in thread_feed)
+             if (thread_feed(ao) && thread_feed(ao))
+                 MP_ERR(ao, "Unable to fill buffer fast enough\n");
+diff --git a/audio/out/ao_wasapi.h b/audio/out/ao_wasapi.h
+index 79392eb..2286272 100644
+--- a/audio/out/ao_wasapi.h
++++ b/audio/out/ao_wasapi.h
+@@ -67,6 +67,11 @@ typedef struct wasapi_state {
+     struct mp_dispatch_queue *dispatch; // for volume/mute/session display
+     HANDLE hUserWake;        // mpv-requested wakeup event
+ 
++    // Pluet: the stream was started and asks for sound; how often in a row it
++    // did not for OUTPUT_CHECK_MS (audio thread only).
++    bool running;
++    int idle_checks;
++
+     // for setting the audio thread priority
+     HANDLE hTask;
+ 
+-- 
+2.54.0
+

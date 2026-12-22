@@ -1,1 +1,3 @@
-# Nothing of its own: every patch this platform takes is in series.common.
+# A WASAPI output that is gone (the TV or receiver off and on, the HDMI link
+# made anew, a machine that slept) is noticed and opened again.
+0428-ao-wasapi-a-sound-output-that-is-gone-is-noticed-and-opened-again.patch
