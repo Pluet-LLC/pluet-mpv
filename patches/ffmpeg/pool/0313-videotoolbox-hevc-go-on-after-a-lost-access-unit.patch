@@ -26,19 +26,19 @@ hevc8, hevc10, hevc10 60 fps, Dolby Vision 8.1 and one with four slices: holds o
 1.7 to 8.5 s -> none over 0.15 s; a lost keyframe 2.7 s (5 to 10 s where there is
 no other for long) -> 0.24 s (test_hevc_missing_ref.sh).
 ---
- libavcodec/hevc/hevcdec.c      |  11 +-
+ libavcodec/hevc/hevcdec.c      |  11 ++-
  libavcodec/hevc/hevcdec.h      |   3 +
- libavcodec/hevc/refs.c         |  50 +++++++++
- libavcodec/hevc_skip_picture.h |  29 +++++
- libavcodec/videotoolbox.c      | 197 ++++++++++++++++++++++++++-------
+ libavcodec/hevc/refs.c         |  50 +++++++++++
+ libavcodec/hevc_skip_picture.h |  29 ++++++
+ libavcodec/videotoolbox.c      | 197 ++++++++++++++++++++++++++++++++---------
  libavcodec/vt_internal.h       |   4 +
  6 files changed, 253 insertions(+), 41 deletions(-)
 
 diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
-index 1fe31e5..73d1012 100644
+index 6e7bcf2..970edbd 100644
 --- a/libavcodec/hevc/hevcdec.c
 +++ b/libavcodec/hevc/hevcdec.c
-@@ -3235,6 +3235,9 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
+@@ -3247,6 +3247,9 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
          return AVERROR_INVALIDDATA;
      }
  
@@ -48,15 +48,15 @@ index 1fe31e5..73d1012 100644
      av_refstruct_replace(&s->pps, pps);
      if (l->sps != sps) {
          const HEVCSPS *sps_base = s->layers[0].sps;
-@@ -3571,6 +3574,7 @@ static int decode_slice(HEVCContext *s, unsigned nal_idx, GetBitContext *gb)
-         (s->avctx->skip_frame >= AVDISCARD_NONKEY && !IS_IRAP(s)) ||
-         ((s->nal_unit_type == HEVC_NAL_RASL_R || s->nal_unit_type == HEVC_NAL_RASL_N) &&
+@@ -3594,6 +3597,7 @@ static int decode_slice(HEVCContext *s, unsigned nal_idx, GetBitContext *gb)
           s->no_rasl_output_flag)) {
+         if (s->sh.first_slice_in_pic_flag)
+             s->skipping_frame = 1;
 +        s->skipped |= s->avctx->skip_frame >= AVDISCARD_BIDIR;
          return 0;
      }
- 
-@@ -3784,8 +3788,12 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
+     if (s->sh.first_slice_in_pic_flag)
+@@ -3809,8 +3813,12 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
          H2645NAL *nal = &s->pkt.nals[i];
  
          if (s->avctx->skip_frame >= AVDISCARD_ALL ||
@@ -70,19 +70,19 @@ index 1fe31e5..73d1012 100644
  
          ret = decode_nal_unit(s, i);
          if (ret < 0) {
-@@ -4065,6 +4073,7 @@ static int hevc_update_thread_context(AVCodecContext *dst,
+@@ -4090,6 +4098,7 @@ static int hevc_update_thread_context(AVCodecContext *dst,
      av_refstruct_unref(&s->pps);
  
      s->poc_tid0   = s0->poc_tid0;
 +    s->skipped    = s0->skipped;
      s->eos        = s0->eos;
      s->no_rasl_output_flag = s0->no_rasl_output_flag;
- 
+     s->skipping_frame = s0->skipping_frame;
 diff --git a/libavcodec/hevc/hevcdec.h b/libavcodec/hevc/hevcdec.h
-index cd18f66..07f1ecd 100644
+index 23e67af..7bd309b 100644
 --- a/libavcodec/hevc/hevcdec.h
 +++ b/libavcodec/hevc/hevcdec.h
-@@ -592,6 +592,9 @@ typedef struct HEVCContext {
+@@ -596,6 +596,9 @@ typedef struct HEVCContext {
      // Calls of flush(): a hwaccel without one of its own (it is not called
      // with frame threads) tells a seek by it.
      unsigned nb_flushes;
@@ -93,7 +93,7 @@ index cd18f66..07f1ecd 100644
  
  /**
 diff --git a/libavcodec/hevc/refs.c b/libavcodec/hevc/refs.c
-index cfcd1eb..17d684c 100644
+index eb76c8c..6a461e6 100644
 --- a/libavcodec/hevc/refs.c
 +++ b/libavcodec/hevc/refs.c
 @@ -21,6 +21,8 @@
@@ -115,7 +115,7 @@ index cfcd1eb..17d684c 100644
  #include "libavutil/refstruct.h"
  
  void ff_hevc_unref_frame(HEVCFrame *frame, int flags)
-@@ -540,6 +545,47 @@ static int add_candidate_ref(HEVCContext *s, HEVCLayerContext *l,
+@@ -545,6 +550,47 @@ static int add_candidate_ref(HEVCContext *s, HEVCLayerContext *l,
      return 0;
  }
  
@@ -163,7 +163,7 @@ index cfcd1eb..17d684c 100644
  int ff_hevc_frame_rps(HEVCContext *s, HEVCLayerContext *l)
  {
      const ShortTermRPS *short_rps = s->sh.short_term_rps;
-@@ -565,6 +611,10 @@ int ff_hevc_frame_rps(HEVCContext *s, HEVCLayerContext *l)
+@@ -570,6 +616,10 @@ int ff_hevc_frame_rps(HEVCContext *s, HEVCLayerContext *l)
      if (!short_rps)
          goto inter_layer;
  
@@ -215,7 +215,7 @@ index 1890ecb..8b98efc 100644
  // start code or length) to buf. Returns its size, or -1.
  static inline int hevc_skip_picture(const HEVCSkipPicture *p, uint8_t *buf, int size)
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
-index 89466bb..dc2a326 100644
+index aaa872e..65361d7 100644
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
 @@ -557,6 +557,9 @@ static void videotoolbox_stop(AVCodecContext *avctx)
@@ -456,3 +456,6 @@ index a7211cd..22d7ca9 100644
  int ff_videotoolbox_alloc_frame(AVCodecContext *avctx, AVFrame *frame);
  int ff_videotoolbox_common_init(AVCodecContext *avctx);
  int ff_videotoolbox_frame_params(AVCodecContext *avctx,
+-- 
+2.54.0
+

@@ -2,9 +2,9 @@
 # Build the patched FFmpeg's http(s), tls (OpenSSL), hls and dash for the host
 # and open resources over loopback HTTPS servers with tls_verify on and a test
 # root as the CA file:
-#   - patch 0390: a server reached by its IP address is accepted only if its
+#   - a server reached by its IP address (n8.0.4's own check) is accepted only if its
 #     certificate names that address (IP subjectAltName);
-#   - patches 0043 and 0391: the segments an HLS playlist or a DASH manifest
+#   - patch 0391: the segments an HLS playlist or a DASH manifest
 #     leads to are checked as the playlist itself was, both when libavformat
 #     opens the playlist and when a caller reads it through its own
 #     AVIOContext and passes the options to the demuxer (mpv's way).

@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:00:00 +0000
+Subject: [PATCH] avfoundation: the sound's servo doesn't give up on clocks that
+ match
+
+With decoded sound at one frame per refresh the sound is played up to 500 ppm
+faster or slower so the picture never steps. 60 s at that cap were taken for
+clocks too far apart, and the servo stopped for the rest of the video. A start
+or a seek leaves the picture up to 38 ms from its place at 24p, which takes
+over a minute to close at the cap, the integral wound up meanwhile and ran past
+the middle, and the time at the cap added up from one seek to the next.
+
+Time at the cap counts only with clocks past it, by what the offset does beside
+what the servo does to it, and
+from each lock anew. An offset the proportional part alone is at the cap for
+isn't summed up. What was learned of the clocks with the picture in place is
+kept from lock to lock.
+
+Simulated with clocks that match, given up after one start: 5% before, never
+now; three seeks ten minutes apart: 15%, never; five a minute apart: 73%,
+never. Clocks 1001 ppm apart (24 fps on a 23.976 Hz mode) are still given up
+every time, after 126 s instead of 108.
+
+Test: scripts/test_avf_vsync_snap.sh.
+---
+ video/out/vo_avfoundation.m | 67 +++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 59 insertions(+), 8 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index d98ed04..0c1e8c9 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -2175,18 +2175,40 @@ static bool avf_grid_flat(double mean, double sd)
+     double integ;           // ms * s
+     double speed;           // last output, 1 = as recorded
+     bool saturated;         // at the cap: the steps must take the rest
+-    double saturated_s;     // how long it has been at the cap
++    double saturated_s;     // how long at the cap with the clocks past it
+     bool gave_up;           // a mismatch past the cap: steps only
++    double prev_av_ms;
++    double window_s;        // the clocks looked at since
++    double window_moved_ms; // how far the offset went in it (steps left out)
++    double window_sat_s;    // of it, at the cap
++    double window_u;        // the output, summed up over it (s)
++    double learned;         // integ as it was with the picture in place
+ };
+ 
+-// After this long at the cap the mismatch is taken to be past it (24 fps on
+-// a 23.976 Hz mode): resampling stops and the steps hide it all, rather
+-// than resampling and stepping fighting over the picture's offset.
++// After this long at the cap with a mismatch past it (24 fps on a 23.976 Hz
++// mode) resampling stops and the steps hide it all, rather than resampling
++// and stepping fighting over the picture's offset. The mismatch is what the
++// offset does beside what the servo does to it, over windows of this long.
+ #define AVF_SERVO_GIVE_UP_S 60
++#define AVF_SERVO_WINDOW_S 15
++// The offset jumps by a refresh at a step: not the clocks' doing.
++#define AVF_SERVO_JUMP_MS 4
+ 
+ #define AVF_SERVO_KP 3.3e-5     // speed per ms of offset
+ #define AVF_SERVO_KI 2.8e-7     // speed per ms*s of offset
+ 
++// A new lock (a start, a seek, a resume): its offset is new, up to a refresh
++// away, and says nothing of the clocks. What was learned of those stays, as it
++// was while the picture was in place; the time at the cap does not add up
++// from one lock to the next.
++static void avf_av_servo_relock(struct avf_av_servo *v)
++{
++    v->integ = v->learned;
++    v->saturated_s = 0;
++    v->window_s = v->window_moved_ms = v->window_sat_s = v->window_u = 0;
++    v->prev_av_ms = NAN;
++}
++
+ static double avf_av_servo_update(struct avf_av_servo *v, double av_ms,
+                                   double dt_s, double max_ppm)
+ {
+@@ -2196,7 +2218,10 @@ static double avf_av_servo_update(struct avf_av_servo *v, double av_ms,
+         v->speed = 1;
+         return v->speed;
+     }
+-    if (dt_s > 0 && dt_s < 1) {
++    // An offset the proportional part alone is at the cap for (a new lock's)
++    // teaches nothing of the mismatch: summed up it only had the servo run
++    // past the middle and spend as long again on the way back.
++    if (dt_s > 0 && dt_s < 1 && fabs(AVF_SERVO_KP * av_ms) < cap) {
+         v->integ += av_ms * dt_s;
+         // No wind-up past what the cap can use.
+         double lim = cap / AVF_SERVO_KI;
+@@ -2206,10 +2231,31 @@ static double avf_av_servo_update(struct avf_av_servo *v, double av_ms,
+     // av > 0: the picture is behind, so the sound (and with it mpv's
+     // schedule) must slow down.
+     v->saturated = fabs(u) >= cap * 0.98;
++    if (!v->saturated && fabs(av_ms) < 1)
++        v->learned = v->integ;
+     // Time at the cap, forgotten four times slower than it builds, so a
+-    // servo swung from one cap to the other by steps still counts.
+-    if (dt_s > 0 && dt_s < 1)
+-        v->saturated_s = fmax(0, v->saturated_s + (v->saturated ? dt_s : -dt_s / 4));
++    // servo swung from one cap to the other by steps still counts. Only with
++    // clocks past the cap: a new lock's offset takes over a minute at the cap
++    // to go, with clocks that match.
++    if (dt_s > 0 && dt_s < 1) {
++        double moved = av_ms - v->prev_av_ms;
++        if (fabs(moved) < AVF_SERVO_JUMP_MS)    // (not after a lock: NAN)
++            v->window_moved_ms += moved;
++        v->window_s += dt_s;
++        v->window_u += fmax(-cap, fmin(cap, u)) * dt_s;
++        if (v->saturated) {
++            v->window_sat_s += dt_s;
++        } else {
++            v->saturated_s = fmax(0, v->saturated_s - dt_s / 4);
++        }
++        if (v->window_s >= AVF_SERVO_WINDOW_S) {
++            double mismatch = (v->window_moved_ms * 1e-3 + v->window_u) / v->window_s;
++            if (fabs(mismatch) >= cap * 0.95)
++                v->saturated_s += v->window_sat_s;
++            v->window_s = v->window_moved_ms = v->window_sat_s = v->window_u = 0;
++        }
++    }
++    v->prev_av_ms = av_ms;
+     if (v->saturated_s >= AVF_SERVO_GIVE_UP_S) {
+         v->gave_up = true;
+         v->speed = 1;
+@@ -3055,6 +3101,7 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     double vsync_speed_sent;
+     int64_t vsync_servo_period;
+     int64_t vsync_servo_t;
++    int vsync_servo_relocks;    // the snap's lock it goes by
+     // How late the video enqueue falls after the pacing point (smoothed),
+     // taken off the next wait.
+     double vsync_pace_late_ns;
+@@ -4961,6 +5008,10 @@ static void vsync_snap_servo(struct vo *vo, int mode, int64_t period, int64_t ta
+         p->vsync_servo = (struct avf_av_servo){0};
+         p->vsync_servo_period = period;
+     }
++    if (p->vsync_servo_relocks != p->vsync_snap.relocks) {
++        p->vsync_servo_relocks = p->vsync_snap.relocks;
++        avf_av_servo_relock(&p->vsync_servo);
++    }
+     bool use = mode == AVF_VSYNC_SNAP_YES && p->presentation_host &&
+                p->opts->vsync_snap_resample_ppm > 0 &&
+                avf_vsync_one_to_one(&p->vsync_snap, (double)period) &&
+-- 
+2.54.0
+

@@ -43,10 +43,10 @@ scripts/test_hls_seek.sh.
  1 file changed, 71 insertions(+), 5 deletions(-)
 
 diff --git a/libavformat/hls.c b/libavformat/hls.c
-index 22ee1c6..d7ed739 100644
+index 53fc727..96a8c8f 100644
 --- a/libavformat/hls.c
 +++ b/libavformat/hls.c
-@@ -130,6 +130,7 @@ struct playlist {
+@@ -131,6 +131,7 @@ struct playlist {
      int broken;
      int64_t cur_seq_no;
      int64_t last_seq_no;
@@ -54,7 +54,7 @@ index 22ee1c6..d7ed739 100644
      int m3u8_hold_counters;
      int64_t cur_seg_offset;
      int64_t last_load_time;
-@@ -158,6 +159,9 @@ struct playlist {
+@@ -159,6 +160,9 @@ struct playlist {
  
      HLSAudioSetupInfo audio_setup_info;
  
@@ -64,15 +64,15 @@ index 22ee1c6..d7ed739 100644
      int64_t seek_timestamp;
      int seek_flags;
      int seek_stream_index; /* into subdemuxer stream array */
-@@ -219,6 +223,7 @@ typedef struct HLSContext {
-     int prefer_x_start;
+@@ -221,6 +225,7 @@ typedef struct HLSContext {
+     int master_time_offset_flag; ///< EXT-X-START was set by the Master Playlist
      int first_packet;
      int64_t first_timestamp;
 +    struct playlist *first_timestamp_pls; /* only if that is finished */
      int64_t cur_timestamp;
      AVIOInterruptCB *interrupt_callback;
      AVDictionary *avio_opts;
-@@ -331,7 +336,9 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
+@@ -333,7 +338,9 @@ static struct playlist *new_playlist(HLSContext *c, const char *url,
          av_free(pls);
          return NULL;
      }
@@ -82,7 +82,7 @@ index 22ee1c6..d7ed739 100644
  
      pls->is_id3_timestamped = -1;
      pls->id3_mpegts_timestamp = AV_NOPTS_VALUE;
-@@ -1684,6 +1691,8 @@ restart:
+@@ -1740,6 +1747,8 @@ restart:
          }
          segment_retries = 0;
          just_opened = 1;
@@ -91,7 +91,7 @@ index 22ee1c6..d7ed739 100644
      }
  
      if (c->http_multiple == -1) {
-@@ -1911,8 +1920,11 @@ static int find_timestamp_in_playlist(HLSContext *c, struct playlist *pls,
+@@ -1972,8 +1981,11 @@ static int find_timestamp_in_playlist(HLSContext *c, struct playlist *pls,
                    0 : c->first_timestamp;
  
      if (timestamp < pos) {
@@ -104,7 +104,7 @@ index 22ee1c6..d7ed739 100644
      }
  
      for (i = 0; i < pls->n_segments; i++) {
-@@ -2131,6 +2143,7 @@ static int hls_read_header(AVFormatContext *s)
+@@ -2192,6 +2204,7 @@ static int hls_read_header(AVFormatContext *s)
  
      c->first_packet = 1;
      c->first_timestamp = AV_NOPTS_VALUE;
@@ -112,7 +112,7 @@ index 22ee1c6..d7ed739 100644
      c->cur_timestamp = AV_NOPTS_VALUE;
  
      if ((ret = ffio_copy_url_options(s->pb, &c->avio_opts)) < 0)
-@@ -2440,10 +2453,12 @@ static int recheck_discard_flags(AVFormatContext *s, int first)
+@@ -2522,10 +2535,12 @@ static int recheck_discard_flags(AVFormatContext *s, int first)
              pls->needed = 1;
              changed = 1;
              pls->cur_seq_no = select_cur_seq_no(c, pls);
@@ -126,7 +126,7 @@ index 22ee1c6..d7ed739 100644
                  pls->seek_flags = AVSEEK_FLAG_ANY;
                  pls->seek_stream_index = -1;
              }
-@@ -2537,10 +2552,35 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+@@ -2619,10 +2634,35 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                          fill_timing_for_id3_timestamped_stream(pls);
                      }
  
@@ -164,7 +164,7 @@ index 22ee1c6..d7ed739 100644
                  }
  
                  seg = current_segment(pls);
-@@ -2662,6 +2702,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+@@ -2744,6 +2784,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
      int stream_subdemuxer_index;
      int64_t first_timestamp, seek_timestamp, duration;
      int64_t seq_no, seg_start_ts;
@@ -172,7 +172,7 @@ index 22ee1c6..d7ed739 100644
  
      if ((flags & AVSEEK_FLAG_BYTE) || (c->ctx->ctx_flags & AVFMTCTX_UNSEEKABLE))
          return AVERROR(ENOSYS);
-@@ -2690,6 +2731,11 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+@@ -2772,6 +2813,11 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
              }
          }
      }
@@ -184,7 +184,7 @@ index 22ee1c6..d7ed739 100644
      /* check if the timestamp is valid for the playlist with the
       * specified stream index */
      if (!seek_pls || !find_timestamp_in_playlist(c, seek_pls, seek_timestamp, &seq_no, &seg_start_ts))
-@@ -2700,6 +2746,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+@@ -2782,6 +2828,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
          /* Seeking to start of segment ensures we seek to a keyframe located
           * before the given timestamp. */
          seek_timestamp = seg_start_ts;
@@ -192,7 +192,7 @@ index 22ee1c6..d7ed739 100644
      }
  
      /* set segment now so we do not need to search again below */
-@@ -2712,6 +2759,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+@@ -2794,6 +2841,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
          AVIOContext *const pb = &pls->pb.pub;
          ff_format_io_close(pls->parent, &pls->input);
          pls->input_read_done = 0;
@@ -200,7 +200,7 @@ index 22ee1c6..d7ed739 100644
          ff_format_io_close(pls->parent, &pls->input_next);
          pls->input_next_requested = 0;
          av_packet_unref(pls->pkt);
-@@ -2729,9 +2777,27 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+@@ -2811,9 +2859,27 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
          /* Reset the init segment so it's re-fetched and served appropriately */
          pls->cur_init_section = NULL;
  
@@ -229,3 +229,6 @@ index 22ee1c6..d7ed739 100644
          if (pls != seek_pls) {
              /* set closest segment seq_no for playlists not handled above */
              find_timestamp_in_playlist(c, pls, seek_timestamp, &pls->cur_seq_no, NULL);
+-- 
+2.54.0
+

@@ -33,8 +33,8 @@
 # when given, is all that is trusted.
 0303-tls-openssl-apple-sectrust-fallback.patch
 # The system check gets the address of a server reached by IP as its name,
-# as OpenSSL does since 0390 (test test_tls_certificate_checks.sh covers
-# 0390; SecTrust's own matching of IP entries is checked by hand, see the
+# as FFmpeg's OpenSSL check does (test test_tls_certificate_checks.sh covers
+# that; SecTrust's own matching of IP entries is checked by hand, see the
 # patch).
 0392-tls-openssl-apple-the-system-trust-check-takes-the-address-too.patch
 # A chain the system trust check refuses for a missing intermediate is

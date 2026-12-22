@@ -239,3 +239,15 @@
 # Media mode: a paused redraw's subtitles go to the OSD layer at once, so a
 # second one shows (test_avf_paused_osd.sh).
 0424-avfoundation-a-paused-redraw-s-subtitles-go-to-the-layer-at-once.patch
+# A compressed stream that played is not given up for PCM when a seek's item
+# is slow to start (test_ao_avfoundation_stall.sh).
+0431-avfoundation-a-stream-that-played-is-not-given-up-for-a-slow-start.patch
+# The sound's servo gives up only on clocks that are past its cap, not on a
+# seek's offset (test_avf_vsync_snap.sh).
+0432-avfoundation-the-sound-s-servo-doesn-t-give-up-on-clocks-that-match.patch
+# The frames a flush took (Control Center, Siri, Picture in Picture) go to the
+# layer again, and each call of the output has an autorelease pool
+# (test_avf_presentation_resume.sh).
+0433-avfoundation-the-frames-a-flush-took-are-handed-over-again.patch
+# A video filmed upright plays upright with VideoToolbox (test_vt_rotate.sh).
+0434-filters-videotoolbox-frames-are-turned-as-their-file-says.patch

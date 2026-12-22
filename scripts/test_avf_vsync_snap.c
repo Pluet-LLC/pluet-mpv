@@ -1931,6 +1931,38 @@ static int hand_cases(void)
     return failures - before;
 }
 
+// The servo's pull after a new lock (0433): the picture starts up to a
+// refresh ahead of the sound at 24p, and closing that at the cap takes over a
+// minute. Clocks that match are never taken for ones that can't be, however
+// many seeks there are; clocks too far apart still are.
+static bool servo_gives_up(double ppm, int locks, double gap_s, unsigned seed)
+{
+    struct avf_av_servo v = {0};
+    for (int n = 0; n < locks; n++) {
+        seed = seed * 1103515245u + 12345u;
+        double av = -38 + 41.7 * ((seed >> 16 & 0x7fff) / 32767.0);
+        avf_av_servo_relock(&v);
+        for (double t = 0; t < gap_s; t += 0.041708) {
+            double speed = avf_av_servo_update(&v, av, 0.041708, 500);
+            av += (ppm * 1e-6 + (speed - 1)) * 41.708;
+            // At the cap the steps move the picture by a refresh.
+            if (v.saturated && fabs(av) > 37)
+                av -= copysign(41.708, av);
+            if (v.gave_up)
+                return true;
+        }
+    }
+    return false;
+}
+
+static int servo_gave_up(double ppm, int locks, double gap_s)
+{
+    int n = 0;
+    for (unsigned seed = 1; seed <= 200; seed++)
+        n += servo_gives_up(ppm, locks, gap_s, seed);
+    return n;
+}
+
 int main(void)
 {
     const double p24 = 1001.0 / 24000.0 * 1e9;   // 23.976 Hz, ns
@@ -2686,6 +2718,17 @@ int main(void)
         check(s.relocks == relocks_expected && s.steps_by_kind[AVF_STEP_FORCED] == 0 &&
               s.reslots == s.steps_by_kind[AVF_STEP_CUT] && bad == 0,
               "re-anchoring: one lock each, no forced step, even frames");
+    }
+
+    {
+        int one = servo_gave_up(0, 1, 600), three = servo_gave_up(0, 3, 600),
+            five = servo_gave_up(0, 5, 60), drift = servo_gave_up(400, 1, 600),
+            far = servo_gave_up(1001, 1, 900), other = servo_gave_up(-1001, 1, 900);
+        printf("servo, of 200: matching clocks given up after one start %d, three seeks "
+               "ten minutes apart %d, five a minute apart %d, 400 ppm apart %d; "
+               "1001 ppm apart %d, -1001 ppm %d\n", one, three, five, drift, far, other);
+        check(one + three + five + drift == 0, "servo: clocks within its cap are never given up");
+        check(far == 200 && other == 200, "servo: clocks past its cap always are");
     }
 
     if (failures) {

@@ -2,3 +2,5 @@
 # scripts/build_spatial.py). One pool filename per line; order is authoritative.
 # ao_spatial's lossless 7.1.4 route and Force Dolby MAT (mpv 0317).
 0001-renderer-optional-lossless-linear-pcm-output.patch
+# One damaged DTS:X frame is a moment of silence, not the end of the heights.
+0002-decoder-a-damaged-dts-x-frame-plays-as-silence.patch

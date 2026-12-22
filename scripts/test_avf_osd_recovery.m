@@ -35,6 +35,7 @@ struct priv {
     CMTimebaseRef timebase;
     CVPixelBufferRef cachedSubtitleBuffer;
     bool composite;
+    struct { bool stopped; } host_clock;
 };
 
 static int64_t now_ns = 1000000000;
@@ -55,6 +56,8 @@ static void rate_switch_cancel(struct priv *p) { (void)p; }
 static void subref_note_osd(struct vo *vo, CMSampleBufferRef b, bool e, bool f)
 { (void)vo; (void)b; (void)e; (void)f; }
 static bool should_use_inline_osd_layer(struct priv *p) { return !p->composite; }
+// 0433: the frames handed over again (test_avf_presentation_resume.sh): none.
+static int host_ring_hand_over(struct vo *vo) { (void)vo; return 0; }
 // A sample is only its content here: the cached subtitle's number, 100 a clear.
 static CVPixelBufferRef create_empty_osd_pixel_buffer(struct vo *vo)
 { (void)vo; return (CVPixelBufferRef)(intptr_t)100; }

@@ -1,0 +1,350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:00:00 +0000
+Subject: [PATCH] filters: VideoToolbox frames are turned as their file says
+
+A video a phone filmed upright is stored on its side with the angle to turn
+it by. vo_avfoundation doesn't turn pictures and the "rotate" filter takes
+frames in memory only, so with VideoToolbox decoding such a video played on
+its side ("Video rotation with this format not supported").
+
+The frames are turned by the system's rotation session, buffer to buffer: the
+same pixel format, colour, HDR and Dolby Vision metadata, the crop and the
+pixel aspect turned along, and hardware decoding kept. Before macOS 13 and iOS
+and tvOS 16 there is no such session and it is as before.
+
+Test: scripts/test_vt_rotate.sh (H.264 and 10-bit HEVC at 0, 90, 180 and 270
+degrees).
+---
+ filters/f_auto_filters.c |  17 ++++
+ filters/f_vt_rotate.h    |   7 ++
+ filters/f_vt_rotate.m    | 240 +++++++++++++++++++++++++++++++++++++++++++++++
+ meson.build              |   5 +-
+ 4 files changed, 267 insertions(+), 2 deletions(-)
+
+diff --git a/filters/f_auto_filters.c b/filters/f_auto_filters.c
+index c247728..84e4804 100644
+--- a/filters/f_auto_filters.c
++++ b/filters/f_auto_filters.c
+@@ -1,5 +1,7 @@
+ #include <math.h>
+ 
++#include "config.h"
++
+ #include "audio/aframe.h"
+ #include "audio/format.h"
+ #include "common/common.h"
+@@ -15,6 +17,9 @@
+ #include "f_hwtransfer.h"
+ #include "f_swscale.h"
+ #include "f_utils.h"
++#if HAVE_VO_AVFOUNDATION
++#include "f_vt_rotate.h"
++#endif
+ #include "filter.h"
+ #include "filter_internal.h"
+ #include "user_filters.h"
+@@ -274,6 +279,18 @@ static void rotate_process(struct mp_filter *f)
+         return;
+     }
+ 
++#if HAVE_VO_AVFOUNDATION
++    if (img->imgfmt == IMGFMT_VIDEOTOOLBOX) {
++        p->sub.filter = mp_vt_rotate_create(f, rotate);
++        if (p->sub.filter) {
++            MP_INFO(f, "Turning the picture by %d degrees.\n", rotate);
++            p->target_rotate = 0;
++            mp_subfilter_continue(&p->sub);
++            return;
++        }
++    }
++#endif
++
+     if (!mp_sws_supports_input(img->imgfmt)) {
+         MP_ERR(f, "Video rotation with this format not supported\n");
+         mp_subfilter_continue(&p->sub);
+diff --git a/filters/f_vt_rotate.h b/filters/f_vt_rotate.h
+new file mode 100644
+index 0000000..27a6ca2
+--- /dev/null
++++ b/filters/f_vt_rotate.h
+@@ -0,0 +1,7 @@
++#pragma once
++
++#include "filter.h"
++
++// Turns IMGFMT_VIDEOTOOLBOX frames clockwise by rotate (90, 180 or 270
++// degrees). NULL where the system can't (before macOS 13, iOS and tvOS 16).
++struct mp_filter *mp_vt_rotate_create(struct mp_filter *parent, int rotate);
+diff --git a/filters/f_vt_rotate.m b/filters/f_vt_rotate.m
+new file mode 100644
+index 0000000..6e5a88e
+--- /dev/null
++++ b/filters/f_vt_rotate.m
+@@ -0,0 +1,240 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// VideoToolbox frames turned by the angle their file says (a video a phone
++// filmed upright), as the "rotate" filter turns frames in memory: by the
++// system's own rotation session, buffer to buffer, 10 bit and HDR included.
++
++#include <VideoToolbox/VideoToolbox.h>
++
++#include <libavutil/hwcontext.h>
++
++#include "common/common.h"
++#include "common/msg.h"
++#include "filter_internal.h"
++#include "f_vt_rotate.h"
++#include "video/mp_image.h"
++
++struct priv {
++    int rotate;
++    CFTypeRef session;          // VTPixelRotationSessionRef
++    CVPixelBufferPoolRef pool;
++    int pool_w, pool_h;
++    OSType pool_fmt;
++    AVBufferRef *frames;        // of the turned frames
++    AVBufferRef *frames_of;     // the source's it was made for
++    bool failed;
++};
++
++static void release_buffer(void *arg)
++{
++    CVPixelBufferRelease(arg);
++}
++
++static bool ensure_pool(struct mp_filter *f, OSType fmt, int w, int h)
++{
++    struct priv *p = f->priv;
++    if (p->pool && p->pool_fmt == fmt && p->pool_w == w && p->pool_h == h)
++        return true;
++    CVPixelBufferPoolRelease(p->pool);
++    p->pool = NULL;
++    const void *surface = CFDictionaryCreate(NULL, NULL, NULL, 0,
++        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    int32_t sfmt = fmt;
++    CFNumberRef nums[3] = {
++        CFNumberCreate(NULL, kCFNumberSInt32Type, &sfmt),
++        CFNumberCreate(NULL, kCFNumberIntType, &w),
++        CFNumberCreate(NULL, kCFNumberIntType, &h),
++    };
++    const void *keys[] = {
++        kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
++        kCVPixelBufferHeightKey, kCVPixelBufferMetalCompatibilityKey,
++        kCVPixelBufferIOSurfacePropertiesKey,
++    };
++    const void *values[] = {nums[0], nums[1], nums[2], kCFBooleanTrue, surface};
++    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, values,
++        MP_ARRAY_SIZE(keys), &kCFTypeDictionaryKeyCallBacks,
++        &kCFTypeDictionaryValueCallBacks);
++    CVPixelBufferPoolCreate(NULL, NULL, attrs, &p->pool);
++    CFRelease(attrs);
++    CFRelease(surface);
++    for (int n = 0; n < 3; n++)
++        CFRelease(nums[n]);
++    p->pool_fmt = fmt;
++    p->pool_w = w;
++    p->pool_h = h;
++    return p->pool;
++}
++
++// The frames context (what a download of the frames goes by) for the size
++// the turned frames have.
++static AVBufferRef *turned_frames(struct mp_filter *f, struct mp_image *src,
++                                  int w, int h)
++{
++    struct priv *p = f->priv;
++    if (!src->hwctx)
++        return NULL;
++    if (!p->frames || p->frames_of->data != src->hwctx->data) {
++        av_buffer_unref(&p->frames);
++        av_buffer_unref(&p->frames_of);
++        AVHWFramesContext *from = (void *)src->hwctx->data;
++        AVBufferRef *ref = av_hwframe_ctx_alloc(from->device_ref);
++        if (!ref)
++            return NULL;
++        AVHWFramesContext *to = (void *)ref->data;
++        to->format = from->format;
++        to->sw_format = from->sw_format;
++        to->width = w;
++        to->height = h;
++        if (av_hwframe_ctx_init(ref) < 0) {
++            av_buffer_unref(&ref);
++            return NULL;
++        }
++        p->frames = ref;
++        p->frames_of = av_buffer_ref(src->hwctx);
++    }
++    return av_buffer_ref(p->frames);
++}
++
++static struct mp_rect turn_rect(struct mp_rect r, int w, int h, int rotate)
++{
++    switch (rotate) {
++    case 90:  return (struct mp_rect){h - r.y1, r.x0, h - r.y0, r.x1};
++    case 180: return (struct mp_rect){w - r.x1, h - r.y1, w - r.x0, h - r.y0};
++    case 270: return (struct mp_rect){r.y0, w - r.x1, r.y1, w - r.x0};
++    }
++    return r;
++}
++
++static struct mp_image *turn(struct mp_filter *f, struct mp_image *src)
++{
++    struct priv *p = f->priv;
++    if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
++        CVPixelBufferRef from = (CVPixelBufferRef)src->planes[3];
++        bool side = p->rotate != 180;
++        // (The buffer's own size: a decoder's can be larger than the picture.)
++        int bw = CVPixelBufferGetWidth(from), bh = CVPixelBufferGetHeight(from);
++        int w = side ? bh : bw, h = side ? bw : bh;
++        if (!ensure_pool(f, CVPixelBufferGetPixelFormatType(from), w, h))
++            return NULL;
++        CVPixelBufferRef to = NULL;
++        if (CVPixelBufferPoolCreatePixelBuffer(NULL, p->pool, &to) || !to)
++            return NULL;
++        // Colour, HDR and Dolby Vision's metadata stay the picture's. What
++        // says something of width and height does not.
++        CVBufferPropagateAttachments(from, to);
++        CVBufferRemoveAttachment(to, kCVImageBufferCleanApertureKey);
++        CVBufferRemoveAttachment(to, kCVImageBufferPreferredCleanApertureKey);
++        CVBufferRemoveAttachment(to, kCVImageBufferDisplayDimensionsKey);
++        CVBufferRemoveAttachment(to, kCVImageBufferPixelAspectRatioKey);
++        OSStatus err = VTPixelRotationSessionRotateImage(
++            (VTPixelRotationSessionRef)p->session, from, to);
++        if (err != noErr) {
++            if (!p->failed)
++                MP_ERR(f, "The frame could not be turned: %d\n", (int)err);
++            p->failed = true;
++            CVPixelBufferRelease(to);
++            return NULL;
++        }
++
++        struct mp_image wrap = {0};
++        mp_image_setfmt(&wrap, src->imgfmt);
++        mp_image_set_size(&wrap, w, h);
++        wrap.planes[3] = (void *)to;
++        struct mp_image *dst = mp_image_new_custom_ref(&wrap, to, release_buffer);
++        if (!dst) {
++            CVPixelBufferRelease(to);
++            return NULL;
++        }
++        dst->params = src->params;
++        dst->w = dst->params.w = side ? src->h : src->w;
++        dst->h = dst->params.h = side ? src->w : src->h;
++        mp_image_copy_attributes(dst, src);
++        dst->params.rotate = 0;
++        if (side) {
++            dst->params.p_w = src->params.p_h;
++            dst->params.p_h = src->params.p_w;
++        }
++        dst->params.crop = turn_rect(src->params.crop, src->w, src->h, p->rotate);
++        dst->hwctx = turned_frames(f, src, w, h);
++        return dst;
++    }
++    return NULL;
++}
++
++static void vt_rotate_process(struct mp_filter *f)
++{
++    if (!mp_pin_can_transfer_data(f->ppins[1], f->ppins[0]))
++        return;
++    struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
++    if (frame.type == MP_FRAME_VIDEO) {
++        struct mp_image *src = frame.data;
++        struct mp_image *dst = turn(f, src);
++        if (dst) {
++            talloc_free(src);
++            frame = MAKE_FRAME(MP_FRAME_VIDEO, dst);
++        }
++    }
++    mp_pin_in_write(f->ppins[1], frame);
++}
++
++static void vt_rotate_destroy(struct mp_filter *f)
++{
++    struct priv *p = f->priv;
++    if (p->session) {
++        if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *))
++            VTPixelRotationSessionInvalidate((VTPixelRotationSessionRef)p->session);
++        CFRelease(p->session);
++    }
++    CVPixelBufferPoolRelease(p->pool);
++    av_buffer_unref(&p->frames);
++    av_buffer_unref(&p->frames_of);
++}
++
++static const struct mp_filter_info vt_rotate_filter = {
++    .name = "vt-rotate",
++    .priv_size = sizeof(struct priv),
++    .process = vt_rotate_process,
++    .destroy = vt_rotate_destroy,
++};
++
++struct mp_filter *mp_vt_rotate_create(struct mp_filter *parent, int rotate)
++{
++    if (rotate != 90 && rotate != 180 && rotate != 270)
++        return NULL;
++    if (@available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
++        VTPixelRotationSessionRef session = NULL;
++        if (VTPixelRotationSessionCreate(NULL, &session) || !session)
++            return NULL;
++        // (mpv's angle is clockwise.)
++        VTSessionSetProperty(session, kVTPixelRotationPropertyKey_Rotation,
++                             rotate == 90 ? kVTRotation_CW90 :
++                             rotate == 180 ? kVTRotation_180 : kVTRotation_CCW90);
++        struct mp_filter *f = mp_filter_create(parent, &vt_rotate_filter);
++        if (!f) {
++            CFRelease(session);
++            return NULL;
++        }
++        struct priv *p = f->priv;
++        p->rotate = rotate;
++        p->session = session;
++        mp_filter_add_pin(f, MP_PIN_IN, "in");
++        mp_filter_add_pin(f, MP_PIN_OUT, "out");
++        return f;
++    }
++    return NULL;
++}
+diff --git a/meson.build b/meson.build
+index 1cc001e..9bd5648 100644
+--- a/meson.build
++++ b/meson.build
+@@ -882,7 +882,7 @@ if features['spatial-audio']
+ endif
+ 
+ vo_avfoundation_frameworks = ['AVFoundation', 'CoreMedia', 'CoreVideo',
+-                             'CoreImage', 'QuartzCore', 'Metal']
++                             'CoreImage', 'QuartzCore', 'Metal', 'VideoToolbox']
+ if cc.has_header('UIKit/UIKit.h')
+     vo_avfoundation_frameworks += ['UIKit']
+ elif cc.has_header('AppKit/AppKit.h')
+@@ -893,7 +893,8 @@ vo_avfoundation = dependency('appleframeworks', modules: vo_avfoundation_framewo
+ features += {'vo-avfoundation': vo_avfoundation.found()}
+ if features['vo-avfoundation']
+     dependencies += vo_avfoundation
+-    sources += files('video/out/avf_shaders.m',
++    sources += files('filters/f_vt_rotate.m',
++                     'video/out/avf_shaders.m',
+                      'video/out/vo_avfoundation.m')
+ endif
+ 
+-- 
+2.54.0
+

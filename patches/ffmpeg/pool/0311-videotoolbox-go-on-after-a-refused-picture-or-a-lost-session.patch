@@ -35,17 +35,16 @@ was. So is anything that does not work out.
  libavcodec/h264dec.h           |   4 +
  libavcodec/hevc/hevcdec.c      |   2 +
  libavcodec/hevc/hevcdec.h      |   4 +
- libavcodec/hevc_skip_picture.h | 462 +++++++++++++++++++++++++++++++++
- libavcodec/videotoolbox.c      | 455 ++++++++++++++++++++++++++++++--
- libavcodec/vt_internal.h       |  28 ++
+ libavcodec/hevc_skip_picture.h | 462 +++++++++++++++++++++++++++++++++++++++++
+ libavcodec/videotoolbox.c      | 455 ++++++++++++++++++++++++++++++++++++++--
+ libavcodec/vt_internal.h       |  28 +++
  8 files changed, 935 insertions(+), 22 deletions(-)
- create mode 100644 libavcodec/hevc_skip_picture.h
 
 diff --git a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
-index 7e53e38..c7e5c37 100644
+index 6ebc57e..4861354 100644
 --- a/libavcodec/h264_slice.c
 +++ b/libavcodec/h264_slice.c
-@@ -443,6 +443,7 @@ int ff_h264_update_thread_context(AVCodecContext *dst,
+@@ -445,6 +445,7 @@ int ff_h264_update_thread_context(AVCodecContext *dst,
                         FF_ARRAY_ELEMS(h->delayed_pic), h, h1);
  
      h->frame_recovered       = h1->frame_recovered;
@@ -54,7 +53,7 @@ index 7e53e38..c7e5c37 100644
      ret = ff_h2645_sei_ctx_replace(&h->sei.common, &h1->sei.common);
      if (ret < 0)
 diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
-index b1cf0f8..e69c885 100644
+index 29471d2..4479dbf 100644
 --- a/libavcodec/h264dec.c
 +++ b/libavcodec/h264dec.c
 @@ -494,6 +494,7 @@ static void h264_decode_flush(AVCodecContext *avctx)
@@ -81,10 +80,10 @@ index 1df9901..e888d64 100644
  
  extern const uint16_t ff_h264_mb_sizes[4];
 diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
-index 128ef03..1fe31e5 100644
+index e738454..6e7bcf2 100644
 --- a/libavcodec/hevc/hevcdec.c
 +++ b/libavcodec/hevc/hevcdec.c
-@@ -4114,6 +4114,7 @@ static int hevc_update_thread_context(AVCodecContext *dst,
+@@ -4140,6 +4140,7 @@ static int hevc_update_thread_context(AVCodecContext *dst,
      s->sei.tdrdi                       = s0->sei.tdrdi;
      s->sei.recovery_point              = s0->sei.recovery_point;
      s->recovery_poc                    = s0->recovery_poc;
@@ -92,19 +91,19 @@ index 128ef03..1fe31e5 100644
  
      return 0;
  }
-@@ -4212,6 +4213,7 @@ static void hevc_decode_flush(AVCodecContext *avctx)
-     ff_dovi_ctx_flush(&s->dovi_ctx);
+@@ -4239,6 +4240,7 @@ static void hevc_decode_flush(AVCodecContext *avctx)
      av_buffer_unref(&s->rpu_buf);
      s->eos = 1;
+     s->skipping_frame = 0;
 +    s->nb_flushes++;
  
      if (FF_HW_HAS_CB(avctx, flush))
          FF_HW_SIMPLE_CALL(avctx, flush);
 diff --git a/libavcodec/hevc/hevcdec.h b/libavcodec/hevc/hevcdec.h
-index 6a327d7..cd18f66 100644
+index 4180397..23e67af 100644
 --- a/libavcodec/hevc/hevcdec.h
 +++ b/libavcodec/hevc/hevcdec.h
-@@ -588,6 +588,10 @@ typedef struct HEVCContext {
+@@ -592,6 +592,10 @@ typedef struct HEVCContext {
  
      AVBufferRef *rpu_buf;       ///< 0 or 1 Dolby Vision RPUs.
      DOVIContext dovi_ctx;       ///< Dolby Vision decoding context
@@ -584,7 +583,7 @@ index 0000000..1890ecb
 +
 +#endif /* AVCODEC_HEVC_SKIP_PICTURE_H */
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
-index 218a78e..89466bb 100644
+index b2de425..aaa872e 100644
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
 @@ -31,6 +31,7 @@
@@ -1182,3 +1181,6 @@ index 2852d7e..a7211cd 100644
  } VTContext;
  
  int ff_videotoolbox_alloc_frame(AVCodecContext *avctx, AVFrame *frame);
+-- 
+2.54.0
+

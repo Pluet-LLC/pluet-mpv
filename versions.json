@@ -29,11 +29,11 @@
     },
     "ffmpeg": {
       "kind": "git",
-      "version": "n8.0.1",
+      "version": "n8.0.4",
       "url": "https://github.com/FFmpeg/FFmpeg",
-      "ref": "n8.0.1",
-      "commit": "894da5ca7d742e4429ffb2af534fcda0103ef593",
-      "provenance": "Tag carried over from main.swift; commit is the annotated tag's dereferenced target, resolved 2026-09-01 with `git ls-remote https://github.com/FFmpeg/FFmpeg 'refs/tags/n8.0.1*'` (peeled ^{} line).",
+      "ref": "n8.0.4",
+      "commit": "254f19d922331abe208bd4f0b7df0fb0d493fd4a",
+      "provenance": "Moved from n8.0.1 on 2026-12-21 for the security fixes of 8.0.2 to 8.0.4 (CVE-2026-8461 and the others at ffmpeg.org/security.html). Commit is the annotated tag's dereferenced target, resolved with `git ls-remote https://github.com/FFmpeg/FFmpeg 'refs/tags/n8.0.4*'` (tag object ea8369e43d275b6345ed6624917bf6c878ae1707, peeled ^{} line).",
       "platforms": [
         "apple",
         "android",
@@ -256,16 +256,16 @@
     },
     "libfribidi": {
       "kind": "prebuilt",
-      "version": "0.17.4",
-      "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.4/libfribidi-all.zip",
-      "sha256": "e20ccc160ea2995f2ef2c5ee0ec50f307cbc10c371fb299b5df62546de07d59d",
-      "provenance": "Hashed 2026-11-10: the archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 391452 bytes), equals the sha256 GitHub publishes for that release asset (gh api .../releases/tags/<tag>, assets[].digest). Nothing was unzipped or run. The apple driver now refuses an archive that does not match.",
+      "version": "0.17.5",
+      "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/libfribidi-all.zip",
+      "sha256": "7ae8cf8c8b16a8b4ebc004f3368044d9baf8454398d18d9e8bc37964b04a2fe6",
+      "provenance": "Moved from libass-build 0.17.4 on 2026-12-21. The archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 393673 bytes), equals the sha256 GitHub publishes for that release asset. Unzipped only to read the platform and minimum version of its libraries; nothing was run.",
       "upstream": {
         "url": "https://github.com/fribidi/fribidi",
-        "ref": "v1.0.12",
-        "commit": "6428d8469e536bcbb6e12c7b79ba6659371c435a",
-        "version": "1.0.12",
-        "provenance": "mpvkit/libass-build 0.17.4 (Sources/BuildScripts/XCFrameworkBuild/main.swift) clones this ref; the annotated tag 7b381a6d68fc9d6e01bdaace427d05f92c7809c7 dereferences to this commit, resolved 2026-10-28 with git ls-remote."
+        "ref": "v1.0.16",
+        "commit": "68162babff4f39c4e2dc164a5e825af93bda9983",
+        "version": "1.0.16",
+        "provenance": "mpvkit/libass-build 0.17.5 (Sources/BuildScripts/XCFrameworkBuild/main.swift) clones this ref; the tag 9123b467f080c7ea15509bd7cbd457817544a7e1 dereferences to this commit, resolved 2026-12-21 with git ls-remote."
       },
       "platforms": [
         "apple"
@@ -273,16 +273,16 @@
     },
     "libharfbuzz": {
       "kind": "prebuilt",
-      "version": "0.17.4",
-      "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.4/libharfbuzz-all.zip",
-      "sha256": "c1f56b4f47b64b15e0be16a93703a6db484079878de16b6d598d22055d86f24c",
-      "provenance": "Hashed 2026-11-10: the archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 19617295 bytes), equals the sha256 GitHub publishes for that release asset (gh api .../releases/tags/<tag>, assets[].digest). Nothing was unzipped or run. The apple driver now refuses an archive that does not match.",
+      "version": "0.17.5",
+      "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/libharfbuzz-all.zip",
+      "sha256": "ff67179fb84a9a0f34b2ba276c4028823fecd90315cf18496be400cdfc768a3e",
+      "provenance": "Moved from libass-build 0.17.4 on 2026-12-21. The archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 34473455 bytes), equals the sha256 GitHub publishes for that release asset. Unzipped only to read the platform and minimum version of its libraries; nothing was run.",
       "upstream": {
         "url": "https://github.com/harfbuzz/harfbuzz",
-        "ref": "8.1.1",
-        "commit": "1d665c2b521512cdd56964138fc601debd1f1177",
-        "version": "8.1.1",
-        "provenance": "mpvkit/libass-build 0.17.4 (Sources/BuildScripts/XCFrameworkBuild/main.swift) clones this ref; the annotated tag 6dee7ce2ffd3ec9eff0fbb9e3182edc831fe0895 dereferences to this commit, resolved 2026-10-28 with git ls-remote."
+        "ref": "14.2.0",
+        "commit": "b0ffab42d473eb380ad0fcf42730e0f1868cbc97",
+        "version": "14.2.0",
+        "provenance": "mpvkit/libass-build 0.17.5 (Sources/BuildScripts/XCFrameworkBuild/main.swift) clones this ref; the tag 769abd9ad368f63d3fcdf5e69fc99a907e4da6ad dereferences to this commit, resolved 2026-12-21 with git ls-remote."
       },
       "platforms": [
         "apple"

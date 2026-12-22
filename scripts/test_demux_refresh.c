@@ -72,6 +72,7 @@ struct demux_internal {
     // lock, and where (mpv patch 0420); none here, as with no disk cache.
     struct demux_packet *cache_written;
     int64_t cache_written_pos;
+    size_t cache_written_size;
     bool after_seek;
     bool after_seek_to_start;
     bool seeking;
@@ -80,6 +81,7 @@ struct demux_internal {
     double highest_av_pts;
     double duration;
     uint64_t total_bytes;
+    uint64_t total_file;
     int events;
 };
 
@@ -127,6 +129,8 @@ static void adjust_seek_range_on_packet(struct demux_stream *ds, struct demux_pa
     (void)ds; (void)dp;
 }
 static void prune_old_packets(struct demux_internal *in) { (void)in; }
+// 0426: what a packet took in the cache file; none here has any.
+static void release_cached(struct demux_internal *in, struct demux_packet *dp) { (void)in; assert(!dp->is_cached); }
 static void back_demux_see_packets(struct demux_stream *ds) { (void)ds; }
 static void wakeup_ds(struct demux_stream *ds) { (void)ds; }
 

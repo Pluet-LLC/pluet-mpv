@@ -32,6 +32,11 @@ jobs:
       - name: Test content keys
         run: bash scripts/test_keys.sh
 
+      # OpenSSL, libplacebo and the others uploaded by hand, and the archives
+      # of others: a version moved in versions.json alone never ships.
+      - name: Check the libraries no push builds
+        run: python3 scripts/hand_published.py check
+
       # The runner's cc, readelf and objcopy add a real linked ELF to the
       # synthetic ELF/PE/PDB fixtures.
       - name: Test debug symbols
@@ -59,7 +64,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config ffmpeg \
             libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev \
             libswscale-dev libswresample-dev zlib1g-dev autoconf automake libtool \
-            libfreetype-dev libfribidi-dev libharfbuzz-dev libfontconfig-dev
+            libfreetype-dev libfribidi-dev libharfbuzz-dev libfontconfig-dev libssl-dev libxml2-dev
           python3 scripts/patches.py fetch-pinned libass linux "$RUNNER_TEMP/libass-src"
           (cd "$RUNNER_TEMP/libass-src" && ./autogen.sh && \
             ./configure --prefix="$RUNNER_TEMP/deps" --libdir="$RUNNER_TEMP/deps/lib" --disable-static \
@@ -90,6 +95,15 @@ jobs:
           export MPV_CFLAGS="-I$RUNNER_TEMP/libmpv-src/include"
           export MPV_LIBS="-L$RUNNER_TEMP/libmpv-build -lmpv -Wl,-rpath,$RUNNER_TEMP/libmpv-build -Wl,-rpath,$RUNNER_TEMP/deps/lib"
           bash scripts/test_demux_rewind.sh soak
+
+      # 0429: a disc image from a server waits out an outage; 0430: a seek to
+      # a file's end is no failed read.
+      - name: Test files from a server with that libmpv
+        run: |
+          export MPV_CFLAGS="-I$RUNNER_TEMP/libmpv-src/include"
+          export MPV_LIBS="-L$RUNNER_TEMP/libmpv-build -lmpv -Wl,-rpath,$RUNNER_TEMP/libmpv-build -Wl,-rpath,$RUNNER_TEMP/deps/lib"
+          bash scripts/test_disc_image_network.sh "$RUNNER_TEMP/libmpv-src"
+          bash scripts/test_http_end_seek.sh "$RUNNER_TEMP/libmpv-src"
 
       # Every nonempty (component, group) series must still apply cleanly to
       # the exact source tree versions.json pins for it, otherwise the next
@@ -273,6 +287,12 @@ jobs:
                                env={**os.environ, 'SANITIZE': 'address'})
                 # 0321: the last segment of a finished playlist, never served.
                 subprocess.run(['bash', 'scripts/test_hls_last_segment.sh', str(dest)], check=True)
+                # 0418: HLS keeps its connections with the playlist through
+                # the player's own I/O (series.common).
+                subprocess.run(['bash', 'scripts/test_hls_connections.sh', str(dest)], check=True)
+                # tls_verify: a server's address in its certificate, and the
+                # requests a playlist or manifest leads to (0391).
+                subprocess.run(['bash', 'scripts/test_tls_certificate_checks.sh', str(dest)], check=True)
                 # 0322: the buffer of a MOV/MP4 opened over a network, sized
                 # from its index in one pass (series.common).
                 subprocess.run(['bash', 'scripts/test_index_buffer_size.sh', str(dest)], check=True)
@@ -349,8 +369,22 @@ jobs:
           rustup toolchain install "$rust_version" --profile minimal --no-self-update \
             --component rustc,cargo,rust-std --target aarch64-apple-darwin
 
+      # The Rust core's own tests, with the patches: a damaged DTS:X frame
+      # (0002) among them.
+      - name: Test the spatial decoder
+        run: |
+          python3 scripts/patches.py fetch-pinned spatialaudiobridge apple "$RUNNER_TEMP/spatial-tests"
+          cd "$RUNNER_TEMP/spatial-tests/Rust/SpatialAudioCore"
+          rustup run "$(sed -n 's/^rust=//p' "$GITHUB_WORKSPACE/toolchain/apple.txt")" cargo test --lib --locked
+
       - name: Test the lossless spatial route and Force Dolby MAT
         run: bash scripts/test_spatial_lossless.sh
+
+      # 0433: the frames an app switch's flush took, and 0326's subtitles.
+      - name: Test AVFoundation layer recovery
+        run: |
+          bash scripts/test_avf_presentation_resume.sh
+          bash scripts/test_avf_osd_recovery.sh
 
       # A real AVPlayer in a process that never services the main queue.
       - name: Test AVFoundation passthrough fallback

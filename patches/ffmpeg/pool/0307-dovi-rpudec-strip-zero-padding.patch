@@ -16,34 +16,14 @@ is the smallest block there is (one with no content).
 
 scripts/test_hevc_padded_metadata.sh.
 ---
- libavcodec/dovi_rpudec.c | 29 +++++++++++++++++++++++++++--
- 1 file changed, 27 insertions(+), 2 deletions(-)
+ libavcodec/dovi_rpudec.c | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
 
 diff --git a/libavcodec/dovi_rpudec.c b/libavcodec/dovi_rpudec.c
-index 4750d48..2af8225 100644
+index 31e79b9..c47c90e 100644
 --- a/libavcodec/dovi_rpudec.c
 +++ b/libavcodec/dovi_rpudec.c
-@@ -409,6 +409,9 @@ int ff_dovi_rpu_parse(DOVIContext *s, const uint8_t *rpu, size_t rpu_size,
-         VALIDATE(rpu[0], 25, 25); /* NAL prefix */
-         rpu++;
-         rpu_size--;
-+        /* Strip trailing padding zero bytes */
-+        while (rpu_size && !rpu[rpu_size - 1])
-+            rpu_size--;
-     }
- 
-     if ((ret = init_get_bits8(gb, rpu, rpu_size)) < 0)
-@@ -712,7 +715,8 @@ int ff_dovi_rpu_parse(DOVIContext *s, const uint8_t *rpu, size_t rpu_size,
-             return ret;
-         }
- 
--        if (get_bits_left(gb) > 48 /* padding + CRC32 + terminator */) {
-+        /* ue(1) + ue(0) + level + CRC32 + terminator */
-+        if (get_bits_left(gb) >= 3 + 1 + 8 + 32 + 8) {
-             if ((ret = parse_ext_blocks(s, gb, 2, dm_compression, err_recognition)) < 0) {
-                 ff_dovi_ctx_unref(s);
-                 return ret;
-@@ -723,18 +727,39 @@ int ff_dovi_rpu_parse(DOVIContext *s, const uint8_t *rpu, size_t rpu_size,
+@@ -729,18 +729,39 @@ int ff_dovi_rpu_parse(DOVIContext *s, const uint8_t *rpu, size_t rpu_size,
          av_refstruct_unref(&s->ext_blocks);
      }
  
@@ -84,3 +64,6 @@ index 4750d48..2af8225 100644
          if (crc) {
              av_log(s->logctx, AV_LOG_ERROR, "RPU CRC mismatch: %X\n", crc);
              if (err_recognition & AV_EF_EXPLODE) {
+-- 
+2.54.0
+

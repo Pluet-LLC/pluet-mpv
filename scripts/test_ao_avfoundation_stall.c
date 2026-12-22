@@ -144,6 +144,17 @@ int main(void)
     r = (struct avp_retry){ .reopens = 7 };
     CHECK(avp_retry_moved(&r) && avp_retry_grace_ns(&r, S(2)) == S(2), "a move ends that too");
 
+    // 0431: a stream this output has played is not given up for PCM when a
+    // later item (a seek's) is slow to start; the first of a stream is.
+    r = (struct avp_retry){0};
+    CHECK(!avp_retry_keeps(&r), "a stream that never played may turn to PCM");
+    avp_retry_moved(&r);
+    CHECK(avp_retry_keeps(&r), "a stream that played is tried again");
+    avp_retry_next(&r);
+    CHECK(avp_retry_keeps(&r), "however many items it takes");
+    r = (struct avp_retry){ .reopens = 1 };
+    CHECK(avp_retry_keeps(&r), "and by the output opened for it");
+
     printf(failures ? "%d FAILED\n" : "avp stall watchdog: all checks passed\n", failures);
     return failures ? 1 : 0;
 }

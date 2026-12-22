@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:00:00 +0000
+Subject: [PATCH] avfoundation: the frames a layer's flush took are handed over
+ again
+
+When the app has been inactive for a moment (Control Center, Siri, coming back
+from Picture in Picture) the layer is flushed, also when nothing is wrong with
+it. In host mode that dropped the next 128 ms of frames: the picture stood for
+three frames at 24 fps, or seven at 60, while the sound went on. While paused
+the clock went on counting them as queued and waited for them to play out, so
+the next Play began with a still picture.
+
+The frames handed over are kept anyway until another has replaced them on
+screen. They now go to the layer again after the flush, the one on screen
+first, each with its own stamp. A layer that had failed gets none.
+
+And each call of the output has an autorelease pool: the VO thread has none, so
+what AVFoundation autoreleased on every frame was kept until the video closed.
+
+Test: scripts/test_avf_presentation_resume.sh (new), test_avf_osd_recovery.sh
+(its stand-ins only).
+---
+ video/out/vo_avfoundation.m | 89 ++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 76 insertions(+), 13 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 24437b3..ba8205a 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -3009,6 +3009,7 @@ static bool avf_subref_predict(double lead_v, double lead_o, bool crossed)
+     struct {
+         struct mp_image *img;
+         int64_t stamp_ns;
++        CMSampleBufferRef buf;  // as it was handed over
+     } host_ring[AVF_HOST_RING];
+     int host_ring_n;
+     bool next_host_stamp_valid;
+@@ -3993,10 +3994,18 @@ static int64_t host_clock_now(struct priv *p)
+     return c->stopped ? c->stopped_ns : mp_time_ns() + c->shift_ns;
+ }
+ 
++static void host_ring_drop(struct priv *p, int i)
++{
++    mp_image_unrefp(&p->host_ring[i].img);
++    if (p->host_ring[i].buf)
++        CFRelease(p->host_ring[i].buf);
++    p->host_ring[i].buf = NULL;
++}
++
+ static void host_ring_clear(struct priv *p)
+ {
+     for (int i = 0; i < p->host_ring_n; i++)
+-        mp_image_unrefp(&p->host_ring[i].img);
++        host_ring_drop(p, i);
+     p->host_ring_n = 0;
+ }
+ 
+@@ -4020,7 +4029,8 @@ static int64_t host_ring_next(struct priv *p)
+ 
+ // A frame went to the layer: kept until another has replaced it on screen
+ // (the layer holds its buffer that long anyway).
+-static void host_ring_push(struct priv *p, struct mp_image *img, int64_t stamp_ns)
++static void host_ring_push(struct priv *p, struct mp_image *img, int64_t stamp_ns,
++                           CMSampleBufferRef buf)
+ {
+     int64_t now = host_clock_now(p);
+     int shown = host_ring_shown(p), keep = 0;
+@@ -4028,11 +4038,11 @@ static void host_ring_push(struct priv *p, struct mp_image *img, int64_t stamp_n
+         if (p->host_ring[i].stamp_ns > now || i == shown) {
+             p->host_ring[keep++] = p->host_ring[i];
+         } else {
+-            mp_image_unrefp(&p->host_ring[i].img);
++            host_ring_drop(p, i);
+         }
+     }
+     if (keep == AVF_HOST_RING) {
+-        mp_image_unrefp(&p->host_ring[0].img);
++        host_ring_drop(p, 0);
+         memmove(&p->host_ring[0], &p->host_ring[1],
+                 (AVF_HOST_RING - 1) * sizeof(p->host_ring[0]));
+         keep--;
+@@ -4042,6 +4052,7 @@ static void host_ring_push(struct priv *p, struct mp_image *img, int64_t stamp_n
+     if (ref) {
+         p->host_ring[keep].img = ref;
+         p->host_ring[keep].stamp_ns = stamp_ns;
++        p->host_ring[keep].buf = (CMSampleBufferRef)CFRetain(buf);
+         p->host_ring_n = keep + 1;
+     }
+ }
+@@ -5908,6 +5919,28 @@ static bool display_layer_needs_recovery(AVSampleBufferDisplayLayer *displayLaye
+            sample_buffer_renderer_requires_flush(displayLayer);
+ }
+ 
++// Host mode, after a flush of a layer that is well (the app was inactive for a
++// moment: Control Center, Siri, Picture in Picture): the frames the flush took
++// go to it again as they were, the one on screen first. Their stamps are the
++// clock's, so each still shows at its time; without them the picture stood
++// for the queue's length while the sound went on, and a clock that was paused
++// waited for frames that were gone. Returns how many there were.
++static int host_ring_hand_over(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!p->presentation_host || !p->displayLayer)
++        return 0;
++    int shown = host_ring_shown(p), n = 0;
++    int64_t now = host_clock_now(p);
++    for (int i = 0; i < p->host_ring_n; i++) {
++        if (p->host_ring[i].buf && (i == shown || p->host_ring[i].stamp_ns > now)) {
++            sample_buffer_renderer_enqueue(p->displayLayer, p->host_ring[i].buf);
++            n++;
++        }
++    }
++    return n;
++}
++
+ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+ {
+     struct priv *p = vo->priv;
+@@ -5946,26 +5979,32 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+     sample_buffer_renderer_flush(displayLayer);
+     sample_buffer_renderer_flush(osdLayer);
+     p->monotonic_told = false;
++    // (A layer that failed may have failed over one of them.)
++    int again = status != AVQueuedSampleBufferRenderingStatusFailed && force
++        ? host_ring_hand_over(vo) : 0;
+ 
+     MP_WARN(vo, "Recovered AVFoundation display layer after %s "
+-                "(status=%ld, requiresFlush=%s, ready=%s, "
++                "(status=%ld, requiresFlush=%s, ready=%s, %d frames handed over again, "
+                 "mediaPts=%.3f, timebase=%.3f, rate=%.3f)\n",
+             reason, (long)status, requires_flush ? "yes" : "no",
+-            ready ? "yes" : "no",
++            ready ? "yes" : "no", again,
+             current_media_time_ns(p) / 1000000000.0,
+             timebase_ns / 1000000000.0, timebase_rate);
+ 
+     p->not_ready_drop_count = 0;
+     p->last_not_ready_drop_ns = 0;
+-    p->last_video_enqueue_ns = 0;
++    p->last_video_enqueue_ns = again ? mp_time_ns() : 0;
+     rate_switch_cancel(p);
+     p->timebase_anchor_valid = false;
+     p->osd_change_id = 0;
+     // The flush took the frames that were queued, and a layer that came back
+     // from a failure (or from the background) may show nothing: while playing
+     // the next frame fills it, while paused nothing would until the viewer
+-    // did something. Ask the core for the current frame again.
+-    vo->want_redraw = true;
++    // did something. Ask the core for the current frame again. (Not while it
++    // plays on with what was handed over again: a redraw then would only come
++    // between.)
++    if (!again || p->host_clock.stopped)
++        vo->want_redraw = true;
+     // The flush took what the OSD layer had queued. The render thread posts a
+     // list only when the OSD changes, so the next frame carries the subtitle
+     // as it is now (or a clear) again: a change that was queued would
+@@ -10833,7 +10872,7 @@ static bool enqueue_video_sample(struct vo *vo, CMSampleBufferRef buf)
+     p->last_video_enqueue_ns = mp_time_ns();
+     if (p->presentation_host) {
+         host_ring_push(p, p->next_image,
+-                       cm_time_to_ns(CMSampleBufferGetPresentationTimeStamp(buf)));
++                       cm_time_to_ns(CMSampleBufferGetPresentationTimeStamp(buf)), buf);
+     }
+     subref_note_video(vo, buf);
+     return true;
+@@ -11745,15 +11784,39 @@ static int control(struct vo *vo, uint32_t request, void *data)
+     },
+ };
+ 
++// The VO thread is a plain thread with no autorelease pool, and every frame asks
++// AVFoundation for things several times: what those calls autorelease was kept
++// until the video closed, all of a channel left on for a day.
++static bool draw_frame_in_pool(struct vo *vo, struct vo_frame *frame)
++{
++    @autoreleasepool {
++        return draw_frame(vo, frame);
++    }
++}
++
++static void flip_page_in_pool(struct vo *vo)
++{
++    @autoreleasepool {
++        flip_page(vo);
++    }
++}
++
++static int control_in_pool(struct vo *vo, uint32_t request, void *data)
++{
++    @autoreleasepool {
++        return control(vo, request, data);
++    }
++}
++
+ const struct vo_driver video_out_avfoundation = {
+     .description = "AVFoundation AVSampleBufferDisplayLayer (macOS/iOS)",
+     .name = "avfoundation",
+     .caps = 0,
+     .preinit = preinit,
+     .query_format = query_format,
+-    .control = control,
+-    .draw_frame = draw_frame,
+-    .flip_page = flip_page,
++    .control = control_in_pool,
++    .draw_frame = draw_frame_in_pool,
++    .flip_page = flip_page_in_pool,
+     .reconfig = reconfig,
+     .uninit = uninit,
+     .priv_size = sizeof(struct priv),
+-- 
+2.54.0
+

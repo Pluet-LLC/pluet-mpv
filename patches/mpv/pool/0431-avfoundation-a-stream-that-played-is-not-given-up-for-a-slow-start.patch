@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:00:00 +0000
+Subject: [PATCH] ao_avfoundation: a compressed stream that played is not given
+ up for a slow start after a seek
+
+A seek or a track change makes a new item for the player. Only an item made
+for a stall, or by an output opened again for one, was tried again when it did
+not start; a seek's counted as one of a stream that had never played, and when
+it had not started within 2 s, and again 2 s after a seek to its start, the
+codec was decoded to PCM, and stayed so until the route changed or for ten
+minutes. A receiver or television that took four seconds once cost Dolby Atmos
+for the rest of the film.
+
+An output that has had a playhead move keeps the stream: later items are tried
+again as after a stall. An interruption moves the time to start for every
+item, also a stream's first.
+
+Test: scripts/test_ao_avfoundation_stall.sh.
+---
+ audio/out/ao_avfoundation.m | 29 +++++++++++++++++++++--------
+ 1 file changed, 21 insertions(+), 8 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 408ba5e..c719dfd 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -170,6 +170,7 @@ static enum avp_stall_action avp_stall_check(struct avp_stall *s, int64_t now,
+ struct avp_retry {
+     int items;      // made in a row by this output with the playhead standing
+     int reopens;    // outputs opened in a row for that
++    bool played;    // this output has had a playhead move
+ };
+ 
+ enum avp_retry_action {
+@@ -190,9 +191,21 @@ static bool avp_retry_moved(struct avp_retry *r)
+ {
+     bool was = r->items || r->reopens;
+     r->items = r->reopens = 0;
++    r->played = true;
+     return was;
+ }
+ 
++// Whether the stream is one this route plays, so that an item that does not
++// start is tried again instead of the stream given up for PCM: this output
++// has played it (a seek or a track change makes a new item, and one the
++// receiver, the television or an interruption held up for some seconds cost
++// Dolby Atmos for the rest of the film), or it was opened for a stream that
++// had played.
++static bool avp_retry_keeps(const struct avp_retry *r)
++{
++    return r->played || r->reopens > 0;
++}
++
+ // How long an item is given at each step of its start.
+ static int64_t avp_retry_grace_ns(const struct avp_retry *r, int64_t base_ns)
+ {
+@@ -1263,6 +1276,12 @@ static void avp_update_transport(struct ao *ao)
+     }
+     if (now < p->avp_start_deadline)
+         return;
++    // Nothing starts while the session is interrupted, and that says nothing
++    // of the stream: the time to start begins with the interruption's end.
++    if (p->avp_interrupted) {
++        p->avp_start_deadline = now + AVP_GRACE_NS(p);
++        return;
++    }
+     if (!p->avp_start_seeked) {
+         MP_WARN(ao, "playback did not engage; seeking to the stream start\n");
+         avp_report_unasked_loader(ao, MSGL_WARN);
+@@ -1275,11 +1294,6 @@ static void avp_update_transport(struct ao *ao)
+     if (p->avp_rebuilt) {
+         // The stream played before this item was made for it: tried again
+         // for as long as the core has it playing, and never given up for PCM.
+-        // (An interruption that has not ended only moves the deadline.)
+-        if (p->avp_interrupted) {
+-            p->avp_start_deadline = now + AVP_GRACE_NS(p);
+-            return;
+-        }
+         MP_WARN(ao, "the new item did not start in %.0f s; the picture waits "
+                 "for the sound\n", 2 * AVP_GRACE_NS(p) / 1e9);
+         avp_report_unasked_loader(ao, MSGL_WARN);
+@@ -1518,9 +1532,8 @@ static void avp_create_item(struct ao *ao)
+     p->pulled_samples = 0;
+     p->es_dropped_ns = 0;
+     p->avp_eof = false;
+-    // (An output opened again for a stream that would not play goes on as
+-    // the one before it did: no PCM for want of a start.)
+-    p->avp_rebuilt = p->avp_retry.reopens > 0;
++    // No PCM for want of a start, but for the first of a stream.
++    p->avp_rebuilt = avp_retry_keeps(&p->avp_retry);
+     p->avp_rebuilds = 0;
+ }
+ 
+-- 
+2.54.0
+

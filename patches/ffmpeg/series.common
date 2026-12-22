@@ -1,8 +1,13 @@
 # Patches applied on every platform, before series.<platform>, to the one
-# n8.0.1 pin all four groups build. Promote a per-platform patch here once a
+# n8.0.4 pin all four groups build. Promote a per-platform patch here once a
 # second platform needs the same pool file, instead of copying it into another
 # series -- the pool entry stays the single source of truth and the resolved
 # order stays series.common first.
+#
+# In n8.0.4 itself, so no longer here: 0043 (DASH opens through io_open), 0044
+# (a DTS core size the packet does not hold), 0045 (Dolby Vision RPU partition
+# counts) and 0390 (a server reached by its IP address must have that address
+# in its certificate; still tested by test_tls_certificate_checks.sh).
 #
 # The libdovi profile 7 to 8.1 conversion helper the MediaCodec and the
 # VideoToolbox paths both call. It only builds where one of them is enabled,
@@ -21,30 +26,17 @@
 # OpenSSL is the TLS backend on apple, android and windows. Linux configures
 # GnuTLS, so tls_openssl.c is not compiled there and this changes nothing.
 0035-tls-openssl-read-ahead.patch
-# With tls_verify on, a server reached by its IP address must have that
-# address in its certificate, as a host name must (test
-# test_tls_certificate_checks.sh). Wherever tls_openssl.c is compiled.
-0390-tls-openssl-check-the-address-of-a-server-reached-by-ip.patch
 # TrueHD passthrough keeps its MAT padding across a seamless-branch timing
 # jump instead of dropping it, which broke the carrier cadence a receiver
 # locks onto (edde746/plezy#2925). Upstream 2db563fac2, in no release through
 # n9.0.2; drop it once the pin carries it. mpv patch 0026 recreates the muxer
 # on seek, which this fix relies on.
 0039-spdifenc-preserve-truehd-mat-padding-across-branches.patch
-# A DTS core size the packet does not hold is not sent alone in DTS-HD
-# passthrough: upstream 6f80e27654, in no release through n8.0.1; drop it
-# once the pin carries it.
-0044-spdifenc-bound-dts-core-size-against-the-packet-size.patch
 # NEON inverse MDCT for aarch64, which the float AAC, AC-3/E-AC-3, Opus and
 # Vorbis decoders run through: upstream a122b3c3b6 and 31d17a6cac (on
 # release/9.1); drop it once the pin carries them. Other architectures, and
 # the Apple slices built without asm (Catalyst), keep the C transform.
 0042-lavu-tx-aarch64-neon-inverse-mdct.patch
-# DASH opens its manifests and segments through the AVFormatContext's
-# io_open, as HLS does, so the caller's own opener (mpv's, with its options)
-# sees them: upstream fbc4003642, in no release through n8.0.1; drop it once
-# the pin carries it.
-0043-dashdec-respect-io-open-set-in-avformatcontext.patch
 # HTTP keeps its connection across seeks instead of opening one per seek:
 # upstream's persistent range requests (on release/9.1; drop 0080 once the pin
 # carries them), and the cases in which a connection must not be reused
@@ -63,9 +55,6 @@
 # test_hevc_padded_metadata.sh).
 0306-hdr10plus-tolerate-zero-padding-past-the-payload.patch
 0307-dovi-rpudec-strip-zero-padding.patch
-# Dolby Vision RPU partition counts kept in range: upstream 79e10e5196, in no
-# release through n8.0.1; drop it once the pin carries it.
-0045-dovi-rpudec-bound-num-x-y-partitions.patch
 # The 'dav1' sample entry (AV1 Dolby Vision, profile 10.0 above all) read as
 # AV1 and written on request: upstream 4c6d67fe0f, in no release through
 # n9.0.2; drop it once the pin carries it. Without it such a file opened with
@@ -102,8 +91,7 @@
 # test_hls_encoder_runs.sh). After 0320.
 0325-hls-a-segment-whose-run-s-section-does-not-read-starts-no-run.patch
 # The requests an HLS playlist or a DASH manifest leads to take its
-# certificate check options (test test_tls_certificate_checks.sh). After
-# 0043.
+# certificate check options (test test_tls_certificate_checks.sh).
 0391-hls-dashdec-the-playlist-s-other-requests-take-its-certificate-check.patch
 # The AVIO buffer of a MOV/MP4 opened over a network, sized from the index:
 # each timestamp rescaled once and mostly without a division, and all streams
@@ -127,3 +115,6 @@
 # seek answered 429 or 503 is not made again on a new connection, for mpv
 # 0418 (test_http_parallel.sh, test 19).
 0417-http-hand-back-a-busy-reply-s-retry-after.patch
+# HLS keeps its connections although mpv reads the playlist through its own
+# I/O; n8.0.2 and later end that (test test_hls_connections.sh). After 0391.
+0418-hls-a-player-s-own-i-o-for-the-playlist-keeps-its-connections.patch

@@ -27,7 +27,7 @@ leave a value alone. verifyhost is a single host's and is not carried.
  6 files changed, 102 insertions(+)
 
 diff --git a/libavformat/avio_internal.h b/libavformat/avio_internal.h
-index 7d4756d..79941ac 100644
+index fadf19d..a36e53f 100644
 --- a/libavformat/avio_internal.h
 +++ b/libavformat/avio_internal.h
 @@ -241,6 +241,16 @@ int ffio_fdopen(AVIOContext **s, struct URLContext *h);
@@ -48,7 +48,7 @@ index 7d4756d..79941ac 100644
   * Open a write-only fake memory stream. The written data is not stored
   * anywhere - this is only used for measuring the amount of data
 diff --git a/libavformat/aviobuf.c b/libavformat/aviobuf.c
-index 9041280..ab1d5e8 100644
+index 52b9986..f44aa27 100644
 --- a/libavformat/aviobuf.c
 +++ b/libavformat/aviobuf.c
 @@ -28,8 +28,12 @@
@@ -64,7 +64,7 @@ index 9041280..ab1d5e8 100644
  #include "internal.h"
  #include <stdarg.h>
  
-@@ -1012,6 +1016,32 @@ int ffio_copy_url_options(AVIOContext* pb, AVDictionary** avio_opts)
+@@ -1026,6 +1030,32 @@ int ffio_copy_url_options(AVIOContext* pb, AVDictionary** avio_opts)
      return ret;
  }
  
@@ -98,12 +98,12 @@ index 9041280..ab1d5e8 100644
  {
      if (s->update_checksum && s->buf_ptr > s->checksum_ptr) {
 diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
-index f2ddec4..698cfcd 100644
+index c1e219e..8f4d772 100644
 --- a/libavformat/dashdec.c
 +++ b/libavformat/dashdec.c
-@@ -154,6 +154,10 @@ typedef struct DASHContext {
-     AVDictionary *avio_opts;
+@@ -158,6 +158,10 @@ typedef struct DASHContext {
      int max_url_size;
+     int max_reload;
      char *cenc_decryption_key;
 +    int tls_verify;
 +    char *ca_file;
@@ -112,7 +112,7 @@ index f2ddec4..698cfcd 100644
  
      /* Flags for init section*/
      int is_init_section_common_video;
-@@ -2034,6 +2038,9 @@ static int dash_read_header(AVFormatContext *s)
+@@ -2170,6 +2174,9 @@ static int dash_read_header(AVFormatContext *s)
  
      if ((ret = ffio_copy_url_options(s->pb, &c->avio_opts)) < 0)
          return ret;
@@ -122,10 +122,10 @@ index f2ddec4..698cfcd 100644
  
      if ((ret = parse_manifest(s, s->url, s->pb)) < 0)
          return ret;
-@@ -2355,6 +2362,14 @@ static const AVOption dash_options[] = {
-         {.str = "aac,m4a,m4s,m4v,mov,mp4,webm,ts"},
-         INT_MIN, INT_MAX, FLAGS},
+@@ -2500,6 +2507,14 @@ static const AVOption dash_options[] = {
      { "cenc_decryption_key", "Media decryption key (hex)", OFFSET(cenc_decryption_key), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
+     { "max_reload", "Maximum number of manifest reloads in get_current_fragment() before giving up",
+         OFFSET(max_reload), AV_OPT_TYPE_INT, { .i64 = 100 }, 0, INT_MAX, FLAGS },
 +    {"tls_verify", "Verify the certificates of the manifest's other requests (segments, manifests; -1: as the manifest's own request)",
 +        OFFSET(tls_verify), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 1, FLAGS},
 +    {"ca_file", "Certificate authority file for the manifest's other requests",
@@ -138,10 +138,10 @@ index f2ddec4..698cfcd 100644
  };
  
 diff --git a/libavformat/hls.c b/libavformat/hls.c
-index e3e9849..a232158 100644
+index 899b7d6..f7d7be3 100644
 --- a/libavformat/hls.c
 +++ b/libavformat/hls.c
-@@ -274,6 +274,10 @@ typedef struct HLSContext {
+@@ -316,6 +316,10 @@ typedef struct HLSContext {
      int http_multiple;
      int http_seekable;
      int seg_max_retry;
@@ -152,7 +152,7 @@ index e3e9849..a232158 100644
      AVIOContext *playlist_pb;
      HLSCryptoContext  crypto_ctx;
  } HLSContext;
-@@ -2309,6 +2313,9 @@ static int hls_read_header(AVFormatContext *s)
+@@ -3072,6 +3076,9 @@ static int hls_read_header(AVFormatContext *s)
  
      if ((ret = ffio_copy_url_options(s->pb, &c->avio_opts)) < 0)
          return ret;
@@ -160,9 +160,9 @@ index e3e9849..a232158 100644
 +                                     c->key_file, &c->avio_opts)) < 0)
 +        return ret;
  
-     /* XXX: Some HLS servers don't like being sent the range header,
-        in this case, we need to set http_seekable = 0 to disable
-@@ -3351,6 +3358,14 @@ static const AVOption hls_options[] = {
+     /* http_persistent and http_multiple auto-detection both rely on the
+      * AVIOContext being backed by the builtin URLContext. Neither works
+@@ -4156,6 +4163,14 @@ static const AVOption hls_options[] = {
          OFFSET(seg_format_opts), AV_OPT_TYPE_DICT, {.str = NULL}, 0, 0, FLAGS},
      {"seg_max_retry", "Maximum number of times to reload a segment on error.",
       OFFSET(seg_max_retry), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, FLAGS},
@@ -178,10 +178,10 @@ index e3e9849..a232158 100644
  };
  
 diff --git a/libavformat/http.c b/libavformat/http.c
-index b07273f..e64cd00 100644
+index 86d5613..5b17992 100644
 --- a/libavformat/http.c
 +++ b/libavformat/http.c
-@@ -880,6 +880,28 @@ bail_out:
+@@ -910,6 +910,28 @@ bail_out:
      return ret;
  }
  
@@ -229,3 +229,6 @@ index d1b6918..1fa1bb8 100644
 +int ff_http_copy_tls_options(URLContext *h, AVDictionary **dict);
 +
  #endif /* AVFORMAT_HTTP_H */
+-- 
+2.54.0
+

@@ -1,0 +1,434 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:00:00 +0000
+Subject: [PATCH] decoder: a damaged DTS:X frame plays as silence
+
+One damaged frame (a missing extension, a header that doesn't read, a frame
+that doesn't decode) ended the session, and with it a film's heights to its
+end; TrueHD already goes on after damage.
+
+Once DTS:X has decoded, a damaged frame is silence of its length, the next
+core header is looked for where the length isn't known, and the decoder starts
+anew after it, with the usual frames of silence while its filters settle. 94
+damaged frames in a row (a second), or 64 KiB without a header, still end the
+session with the first error, and so does a stream that never decoded. The
+recovery statistics count it, as for TrueHD.
+
+Tests: cargo test (decode::dts_tests).
+---
+ Rust/SpatialAudioCore/src/decode.rs | 358 +++++++++++++++++++++++++++++-------
+ 1 file changed, 295 insertions(+), 63 deletions(-)
+
+diff --git a/Rust/SpatialAudioCore/src/decode.rs b/Rust/SpatialAudioCore/src/decode.rs
+index c4e0f29..c726f2b 100644
+--- a/Rust/SpatialAudioCore/src/decode.rs
++++ b/Rust/SpatialAudioCore/src/decode.rs
+@@ -70,11 +70,11 @@ enum Source {
+     Dts(Box<Dts>),
+ }
+ impl Core {
+-    /// Cumulative snapshot; fresh sessions and DTS:X sessions start at zero.
++    /// Cumulative snapshot; fresh sessions start at zero.
+     pub fn recovery_statistics(&self) -> RecoveryStatistics {
+         match &self.source {
+             Source::TrueHd(decoder) => decoder.recovery,
+-            Source::Dts(_) => RecoveryStatistics::default(),
++            Source::Dts(decoder) => decoder.recovery,
+         }
+     }
+     /// Whether the stream has proven spatial: TrueHD with its first object metadata, or a DTS:X
+@@ -606,6 +606,38 @@ fn trim_gain(
+ /// (about 3 dB below the signal in the first, up to −16 dBFS in the second).
+ const DTS_WARMUP_FRAMES: u8 = 2;
+ 
++/// Damaged DTS:X frames in a row that play as silence before the stream counts as failed: about a
++/// second, as long as TrueHD can be without a major sync at its slowest.
++const MAX_LOST_DTS_FRAMES: usize = 94;
++
++/// Bytes without a DTS core header, after a damaged frame, before the stream counts as failed.
++const MAX_DTS_SEARCH: usize = 64 * 1024;
++
++/// A frame that could not be decoded: why, how many bytes it takes in the buffer (none if that
++/// isn't known: the next core header is looked for) and how many samples it stands for.
++struct Damage {
++    error: Error,
++    bytes: Option<usize>,
++    frames: Option<usize>,
++}
++impl<E: Into<Error>> From<E> for Damage {
++    fn from(error: E) -> Self {
++        Self {
++            error: error.into(),
++            bytes: None,
++            frames: None,
++        }
++    }
++}
++
++/// The first DTS core header at or after `from`; one cut off by the end of `data` counts.
++fn next_dts_core(data: &[u8], from: usize) -> Option<usize> {
++    (from..data.len().saturating_sub(3)).find(|&at| {
++        data[at..at + 4] == [0x7f, 0xfe, 0x80, 0x01]
++            && (data.len() - at < 18 || dca::parse_header(&data[at..]).is_ok())
++    })
++}
++
+ pub struct Dts {
+     buffer: Vec<u8>,
+     decoder: dca::HdDecoder,
+@@ -616,6 +648,13 @@ pub struct Dts {
+     presentation: Option<dca::XPresentation>,
+     object_gains: [Option<Gains>; dca::MAX_SOURCES],
+     seen: bool,
++    /// Samples in the last frame.
++    unit: usize,
++    /// The error that lost a frame, and how many have been concealed in a row with it.
++    lost: Option<(Error, usize)>,
++    /// Bytes passed over since a damaged frame, looking for the next core header.
++    searched: Option<usize>,
++    recovery: RecoveryStatistics,
+ }
+ impl Dts {
+     fn new(layout: Layout) -> Self {
+@@ -629,7 +668,145 @@ impl Dts {
+             presentation: None,
+             object_gains: [None; dca::MAX_SOURCES],
+             seen: false,
++            unit: 512,
++            lost: None,
++            searched: None,
++            recovery: RecoveryStatistics::default(),
++        }
++    }
++    /// The next frame of the buffer and its length there, or none while it is not all there.
++    fn next(&mut self) -> Result<Option<(usize, Pcm)>, Damage> {
++        if self.buffer.len() < 18 {
++            return Ok(None);
++        }
++        let header = dca::parse_header(&self.buffer)
++            .map_err(|e| format!("DTS core header (16-bit big-endian required): {e}"))?;
++        let core_len = header.frame_size;
++        let frames = header.samples_per_channel();
++        if self.buffer.len() < core_len + 4 {
++            return Ok(None);
++        }
++        if self.buffer[core_len..core_len + 4] != [0x64, 0x58, 0x20, 0x25] {
++            let message = "DTS:X requires the complete DTS-HD extension after each core frame";
++            // Once DTS:X has decoded, a missing extension is damage, not a core-only track.
++            return Err(if self.seen {
++                message.into()
++            } else {
++                Error::Unsupported(message.into()).into()
++            });
++        }
++        let exss = &self.buffer[core_len..];
++        let Some(exss_len) = dca::exss_substream_size(exss) else {
++            // (After a frame that decoded, the next core header says that the extension's own is
++            // damaged, not cut off by the end of what is there.)
++            if exss.len() > 64 * 1024 || (self.seen && next_dts_core(exss, 4).is_some()) {
++                return Err("Invalid DTS-HD extension header".into());
++            }
++            return Ok(None);
++        };
++        let bytes = core_len + exss_len;
++        if self.buffer.len() < bytes {
++            return Ok(None);
++        }
++        self.unit = frames;
++        let damage = |error: Error| Damage {
++            error,
++            bytes: Some(bytes),
++            frames: Some(frames),
++        };
++        let pcm = match self.decoder.decode_into(
++            &self.buffer[..core_len],
++            &self.buffer[core_len..bytes],
++            &mut self.decoded,
++        ) {
++            Ok(()) => {
++                // Lend the frame to rendering, then retain its buffers for the next decode.
++                let frame = std::mem::take(&mut self.decoded);
++                let rendered = self.render(&frame);
++                self.decoded = frame;
++                let mut pcm = rendered.map_err(damage)?;
++                if self.warmup > 0 {
++                    self.warmup -= 1;
++                    pcm.data.fill(0.);
++                }
++                self.seen = true;
++                self.lost = None;
++                pcm
++            }
++            // Entered mid-stream, the lossless layer can span frames and yield nothing yet;
++            // its duration still plays, as silence, so later audio keeps its time.
++            Err(dca::HdError::Pending) if self.lost.is_none() => self.silence(frames),
++            Err(e) => return Err(damage(format!("DTS-HD decoding: {e:?}").into())),
++        };
++        Ok(Some((bytes, pcm)))
++    }
++    fn silence(&self, frames: usize) -> Pcm {
++        let channels = self.renderer.panner.count();
++        Pcm {
++            data: vec![0.; frames * channels],
++            frames,
++            rate: 48_000,
++            channels,
++        }
++    }
++    /// Plays a damaged frame of a DTS:X stream as silence of its length and enters the stream
++    /// anew after it. One bad frame of a film is no reason to end its heights. A stream that
++    /// has not decoded yet, or goes on failing, gives up with the first error.
++    fn conceal(
++        &mut self,
++        damage: Damage,
++        output: &mut impl FnMut(Pcm) -> Result<(), String>,
++    ) -> Result<(), Error> {
++        if !self.seen {
++            return Err(damage.error);
++        }
++        let frames = damage.frames.unwrap_or(self.unit);
++        let (first, count) = self.lost.take().unwrap_or((damage.error, 0));
++        if count >= MAX_LOST_DTS_FRAMES {
++            return Err(first);
++        }
++        if count == 0 {
++            // The lossless layer and the filters build on the frame that is missing.
++            self.decoder = dca::HdDecoder::new();
++            self.warmup = DTS_WARMUP_FRAMES;
++            self.recovery.concealment_events += 1;
++        }
++        self.lost = Some((first, count + 1));
++        self.recovery.concealed_frames += frames as u64;
++        self.recovery.longest_concealment_frames = self
++            .recovery
++            .longest_concealment_frames
++            .max((count as u64 + 1) * frames as u64);
++        match damage.bytes {
++            Some(bytes) => {
++                self.buffer.drain(..bytes);
++            }
++            None => {
++                self.buffer.drain(..self.buffer.len().min(4));
++                self.searched = Some(0);
++            }
++        }
++        output(self.silence(frames))?;
++        Ok(())
++    }
++    /// After a damaged frame of unknown length: passes over the buffer up to the next core
++    /// header. False while there is none.
++    fn search(&mut self) -> Result<bool, Error> {
++        let Some(searched) = self.searched else {
++            return Ok(true);
++        };
++        let found = next_dts_core(&self.buffer, 0);
++        let past = found.unwrap_or(self.buffer.len().saturating_sub(3));
++        self.buffer.drain(..past);
++        if found.is_some() {
++            self.searched = None;
++            return Ok(true);
++        }
++        if searched + past > MAX_DTS_SEARCH {
++            return Err("DTS core header not found after a damaged frame".into());
+         }
++        self.searched = Some(searched + past);
++        Ok(false)
+     }
+     fn push(
+         &mut self,
+@@ -638,69 +815,19 @@ impl Dts {
+         output: &mut impl FnMut(Pcm) -> Result<(), String>,
+     ) -> Result<(), Error> {
+         self.buffer.extend_from_slice(data);
+-        loop {
+-            if self.buffer.len() < 18 {
+-                break;
+-            }
+-            let header = dca::parse_header(&self.buffer)
+-                .map_err(|e| format!("DTS core header (16-bit big-endian required): {e}"))?;
+-            let core_len = header.frame_size;
+-            if self.buffer.len() < core_len + 4 {
+-                break;
+-            }
+-            if self.buffer[core_len..core_len + 4] != [0x64, 0x58, 0x20, 0x25] {
+-                let message = "DTS:X requires the complete DTS-HD extension after each core frame";
+-                // Once DTS:X has decoded, a missing extension is damage, not a core-only track.
+-                return Err(if self.seen {
+-                    message.into()
+-                } else {
+-                    Error::Unsupported(message.into())
+-                });
+-            }
+-            let exss = &self.buffer[core_len..];
+-            let Some(exss_len) = dca::exss_substream_size(exss) else {
+-                if exss.len() > 64 * 1024 {
+-                    return Err("Invalid DTS-HD extension header".into());
++        while self.search()? {
++            match self.next() {
++                Ok(Some((bytes, pcm))) => {
++                    self.buffer.drain(..bytes);
++                    output(pcm)?;
+                 }
+-                break;
+-            };
+-            if self.buffer.len() < core_len + exss_len {
+-                break;
++                Ok(None) => break,
++                Err(damage) => self.conceal(damage, output)?,
+             }
+-            let pcm = match self.decoder.decode_into(
+-                &self.buffer[..core_len],
+-                &self.buffer[core_len..core_len + exss_len],
+-                &mut self.decoded,
+-            ) {
+-                Ok(()) => {
+-                    // Lend the frame to rendering, then retain its buffers for the next decode.
+-                    let frame = std::mem::take(&mut self.decoded);
+-                    let rendered = self.render(&frame);
+-                    self.decoded = frame;
+-                    let mut pcm = rendered?;
+-                    if self.warmup > 0 {
+-                        self.warmup -= 1;
+-                        pcm.data.fill(0.);
+-                    }
+-                    self.seen = true;
+-                    pcm
+-                }
+-                // Entered mid-stream, the lossless layer can span frames and yield nothing yet;
+-                // its duration still plays, as silence, so later audio keeps its time.
+-                Err(dca::HdError::Pending) => {
+-                    let frames = header.samples_per_channel();
+-                    let channels = self.renderer.panner.count();
+-                    Pcm {
+-                        data: vec![0.; frames * channels],
+-                        frames,
+-                        rate: 48_000,
+-                        channels,
+-                    }
+-                }
+-                Err(e) => return Err(format!("DTS-HD decoding: {e:?}").into()),
+-            };
+-            self.buffer.drain(..core_len + exss_len);
+-            output(pcm)?;
++        }
++        // A loss in the last frame was already concealed, as mid-stream.
++        if end && self.seen && self.searched.is_some() {
++            return Ok(());
+         }
+         if self.buffer.len() > 2 * 1024 * 1024 {
+             return Err("DTS-HD access unit exceeds 2 MiB".into());
+@@ -1148,6 +1275,111 @@ mod metadata_tests {
+ #[cfg(test)]
+ mod dts_tests {
+     use super::*;
++
++    /// A DTS core header (48 kHz, 512 samples, 5.0) for a core of `size` bytes, zeros after it.
++    fn core(size: usize) -> Vec<u8> {
++        let mut bits: Vec<(u64, u32)> = vec![(0x7ffe_8001, 32), (1, 1), (31, 5), (0, 1), (15, 7)];
++        bits.extend([(size as u64 - 1, 14), (9, 6), (13, 4), (15, 5), (0, 1)]);
++        // Flags, extension type, LFE; then filter, revision, history, 24 bits, sums, dialogue.
++        bits.extend([(0, 4), (0, 3), (0, 1), (0, 1), (0, 2), (0, 1), (0, 1), (7, 4), (0, 2)]);
++        bits.extend([(6, 3), (0, 2), (0, 4)]);
++        let mut data = vec![0u8; size];
++        let mut at = 0;
++        for (value, count) in bits {
++            for bit in (0..count).rev() {
++                data[at / 8] |= (((value >> bit) & 1) as u8) << (7 - at % 8);
++                at += 1;
++            }
++        }
++        data
++    }
++
++    /// Decodes nothing (no media here), but frames as a DTS:X stream that played does.
++    fn playing() -> Dts {
++        let mut decoder = Dts::new(Layout::SevenOneFour);
++        decoder.seen = true;
++        decoder.warmup = 0;
++        decoder
++    }
++
++    #[test]
++    fn a_damaged_frame_plays_as_silence_of_its_length_and_the_stream_goes_on() {
++        assert_eq!(dca::parse_header(&core(96)).unwrap().samples_per_channel(), 512);
++        // A core frame whose extension is missing, garbage, then the next core frame.
++        let mut data = core(96);
++        data.extend([0u8; 40]);
++        data.extend(core(128));
++        for chunk in [1, 7, data.len()] {
++            let (mut decoder, mut played) = (playing(), 0);
++            for part in data.chunks(chunk) {
++                decoder
++                    .push(part, false, &mut |pcm| {
++                        assert!(pcm.data.iter().all(|&s| s == 0.));
++                        assert_eq!((pcm.rate, pcm.channels), (48_000, 12));
++                        played += pcm.frames;
++                        Ok(())
++                    })
++                    .unwrap();
++            }
++            assert_eq!(played, 512, "one frame lost, in chunks of {chunk}");
++            assert_eq!(decoder.buffer, core(128), "the next frame is what is read next");
++            assert_eq!(decoder.warmup, DTS_WARMUP_FRAMES);
++            assert_eq!(
++                decoder.recovery,
++                RecoveryStatistics {
++                    concealed_frames: 512,
++                    concealment_events: 1,
++                    longest_concealment_frames: 512,
++                }
++            );
++            assert!(decoder.lost.is_some());
++        }
++    }
++
++    #[test]
++    fn a_damaged_header_is_passed_over() {
++        let mut data = core(96);
++        data[1] ^= 1;
++        data.extend(core(96));
++        let (mut decoder, mut played) = (playing(), 0);
++        decoder
++            .push(&data, false, &mut |pcm| {
++                played += pcm.frames;
++                Ok(())
++            })
++            .unwrap();
++        assert_eq!((played, decoder.buffer.len()), (512, 96));
++        // At the end of the stream the lost frame was the last.
++        let mut decoder = playing();
++        assert!(decoder.push(&data[..90], true, &mut |_| Ok(())).is_ok());
++    }
++
++    #[test]
++    fn a_stream_that_goes_on_failing_or_never_played_fails_with_its_first_error() {
++        let mut stream = Vec::new();
++        for _ in 0..MAX_LOST_DTS_FRAMES + 2 {
++            stream.extend(core(96));
++        }
++        let (mut decoder, mut played) = (playing(), 0);
++        let error = decoder
++            .push(&stream, false, &mut |pcm| {
++                played += pcm.frames;
++                Ok(())
++            })
++            .unwrap_err();
++        assert!(error.to_string().contains("extension"), "{error}");
++        assert_eq!(played, MAX_LOST_DTS_FRAMES * 512);
++        // No header for long.
++        let mut decoder = playing();
++        let garbage = vec![0x55; MAX_DTS_SEARCH + 100];
++        assert!(decoder.push(&garbage, false, &mut |_| Ok(())).is_err());
++        // Not DTS:X at all: refused at once, as before.
++        let mut fresh = Dts::new(Layout::SevenOneFour);
++        assert!(matches!(
++            fresh.push(&stream, false, &mut |_| Ok(())),
++            Err(Error::Unsupported(_))
++        ));
++    }
+     use dca::{BedFold, SourceMetadata, SourceRole, SphericalPosition, XMetadata, XPresentation};
+ 
+     fn position(azimuth: i16, elevation: i16) -> SphericalPosition {
+-- 
+2.54.0
+

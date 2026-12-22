@@ -85,8 +85,12 @@ from servers that keep connections alive, close them, ignore Range, send
 chunked bodies, redirect, cut a reply short, stall, cap a range or do
 not know the total size.
 
+---
+ libavformat/http.c | 384 ++++++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 318 insertions(+), 66 deletions(-)
+
 diff --git a/libavformat/http.c b/libavformat/http.c
-index f448841..b5b5091 100644
+index c84d298..51c2c80 100644
 --- a/libavformat/http.c
 +++ b/libavformat/http.c
 @@ -78,7 +78,7 @@ typedef struct HTTPContext {
@@ -98,7 +102,7 @@ index f448841..b5b5091 100644
      char *uri;
      char *location;
      HTTPAuthState auth_state;
-@@ -146,6 +146,22 @@ typedef struct HTTPContext {
+@@ -147,7 +147,22 @@ typedef struct HTTPContext {
      unsigned int retry_after;
      int reconnect_max_retries;
      int reconnect_delay_total_max;
@@ -113,7 +117,7 @@ index f448841..b5b5091 100644
 +    int nb_redirects;
 +    int64_t sum_latency; /* divide by nb_requests */
 +    int64_t max_latency;
-+    int max_redirects;
+     int max_redirects;
 +    uint64_t oc_filesize; /* Complete size (200 Content-Length or Content-Range total) */
 +    int end_of_resource; /* The end of an unknown-size resource was reached */
 +    /* Reply is a partial response with unknown total ("bytes A-B/" + '*'). */
@@ -121,7 +125,7 @@ index f448841..b5b5091 100644
  } HTTPContext;
  
  #define OFFSET(x) offsetof(HTTPContext, x)
-@@ -153,7 +169,7 @@ typedef struct HTTPContext {
+@@ -155,7 +170,7 @@ typedef struct HTTPContext {
  #define E AV_OPT_FLAG_ENCODING_PARAM
  #define DEFAULT_USER_AGENT "Lavf/" AV_STRINGIFY(LIBAVFORMAT_VERSION)
  
@@ -130,7 +134,7 @@ index f448841..b5b5091 100644
      { "seekable", "control seekability of connection", OFFSET(seekable), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, D },
      { "chunked_post", "use chunked transfer-encoding for posts", OFFSET(chunked_post), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, E },
      { "http_proxy", "set HTTP proxy to tunnel through", OFFSET(http_proxy), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
-@@ -161,7 +177,9 @@ static const AVOption options[] = {
+@@ -163,7 +178,9 @@ static const AVOption options[] = {
      { "content_type", "set a specific content type for the POST messages", OFFSET(content_type), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
      { "user_agent", "override User-Agent header", OFFSET(user_agent), AV_OPT_TYPE_STRING, { .str = DEFAULT_USER_AGENT }, 0, 0, D },
      { "referer", "override referer header", OFFSET(referer), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D },
@@ -141,23 +145,15 @@ index f448841..b5b5091 100644
      { "post_data", "set custom HTTP post data", OFFSET(post_data), AV_OPT_TYPE_BINARY, .flags = D | E },
      { "mime_type", "export the MIME type", OFFSET(mime_type), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
      { "http_version", "export the http response version", OFFSET(http_version), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
-@@ -191,6 +209,7 @@ static const AVOption options[] = {
-     { "resource", "The resource requested by a client", OFFSET(resource), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, E },
-     { "reply_code", "The http status code to return to a client", OFFSET(reply_code), AV_OPT_TYPE_INT, { .i64 = 200}, INT_MIN, 599, E},
-     { "short_seek_size", "Threshold to favor readahead over seek.", OFFSET(short_seek_size), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, D },
-+    { "max_redirects", "Maximum number of redirects", OFFSET(max_redirects), AV_OPT_TYPE_INT, { .i64 = MAX_REDIRECTS }, 0, INT_MAX, D },
-     { NULL }
- };
- 
-@@ -283,6 +302,7 @@ static int http_open_cnx_internal(URLContext *h, AVDictionary **options)
-     ff_url_join(buf, sizeof(buf), lower_proto, NULL, hostname, port, NULL);
+@@ -311,6 +328,7 @@ static int http_open_cnx_internal(URLContext *h, AVDictionary **options)
+         ffurl_closep(&s->hd);
  
      if (!s->hd) {
 +        s->nb_connections++;
          err = ffurl_open_whitelist(&s->hd, buf, AVIO_FLAG_READ_WRITE,
                                     &h->interrupt_callback, options,
                                     h->protocol_whitelist, h->protocol_blacklist, h);
-@@ -369,21 +389,49 @@ static int redirect_cache_set(HTTPContext *s, const char *source, const char *de
+@@ -397,23 +415,48 @@ static int redirect_cache_set(HTTPContext *s, const char *source, const char *de
      return 0;
  }
  
@@ -202,15 +198,16 @@ index f448841..b5b5091 100644
  
      cached = redirect_cache_get(s);
      if (cached) {
+-        if (redirects++ >= s->max_redirects)
+-            return AVERROR(EIO);
 +        if (redirects++ >= s->max_redirects) {
 +            ret = AVERROR(EIO);
 +            goto fail;
 +        }
-+
+ 
          av_free(s->location);
          s->location = av_strdup(cached);
-         if (!s->location) {
-@@ -399,9 +447,12 @@ redo:
+@@ -430,9 +473,12 @@ redo:
      cur_proxy_auth_type = s->auth_state.auth_type;
  
      off = s->off;
@@ -223,7 +220,7 @@ index f448841..b5b5091 100644
              reconnect_delay > s->reconnect_delay_max ||
              (s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
              reconnect_delay_total > s->reconnect_delay_total_max)
-@@ -413,14 +464,17 @@ redo:
+@@ -444,14 +490,17 @@ redo:
              if (reconnect_delay > s->reconnect_delay_max)
                  goto fail;
              s->retry_after = 0;
@@ -242,7 +239,7 @@ index f448841..b5b5091 100644
          conn_attempts++;
  
          /* restore the offset (http_connect resets it) */
-@@ -447,13 +501,13 @@ redo:
+@@ -478,13 +527,13 @@ redo:
          } else
              goto fail;
      }
@@ -252,7 +249,7 @@ index f448841..b5b5091 100644
 +    if (is_redirect(s->http_code) && s->new_location) {
          /* url moved, get next */
          ffurl_closep(&s->hd);
--        if (redirects++ >= MAX_REDIRECTS)
+-        if (redirects++ >= s->max_redirects)
 -            return AVERROR(EIO);
 +        if (redirects++ >= s->max_redirects) {
 +            ret = AVERROR(EIO);
@@ -261,7 +258,7 @@ index f448841..b5b5091 100644
  
          if (!s->expires) {
              s->expires = (s->http_code == 301 || s->http_code == 308) ? INT64_MAX : -1;
-@@ -466,6 +520,7 @@ redo:
+@@ -497,6 +546,7 @@ redo:
          av_free(s->location);
          s->location = s->new_location;
          s->new_location = NULL;
@@ -269,7 +266,7 @@ index f448841..b5b5091 100644
  
          /* Restart the authentication process with the new target, which
           * might use a different auth mechanism. */
-@@ -476,6 +531,9 @@ redo:
+@@ -507,6 +557,9 @@ redo:
      return 0;
  
  fail:
@@ -279,7 +276,7 @@ index f448841..b5b5091 100644
      if (s->hd)
          ffurl_closep(&s->hd);
      if (ret < 0)
-@@ -530,7 +588,10 @@ int ff_http_do_new_request2(URLContext *h, const char *uri, AVDictionary **opts)
+@@ -561,7 +614,10 @@ int ff_http_do_new_request2(URLContext *h, const char *uri, AVDictionary **opts)
  
      s->end_chunked_post = 0;
      s->chunkend      = 0;
@@ -290,7 +287,7 @@ index f448841..b5b5091 100644
      s->icy_data_read = 0;
  
      av_free(s->location);
-@@ -547,7 +608,7 @@ int ff_http_do_new_request2(URLContext *h, const char *uri, AVDictionary **opts)
+@@ -578,7 +634,7 @@ int ff_http_do_new_request2(URLContext *h, const char *uri, AVDictionary **opts)
          return ret;
  
      av_log(s, AV_LOG_INFO, "Opening \'%s\' for %s\n", uri, h->flags & AVIO_FLAG_WRITE ? "writing" : "reading");
@@ -299,7 +296,7 @@ index f448841..b5b5091 100644
      av_dict_free(&options);
      return ret;
  }
-@@ -740,7 +801,10 @@ static int http_open(URLContext *h, const char *uri, int flags,
+@@ -771,7 +827,10 @@ static int http_open(URLContext *h, const char *uri, int flags,
      else
          h->is_streamed = 1;
  
@@ -310,7 +307,7 @@ index f448841..b5b5091 100644
  
      s->location = av_strdup(uri);
      if (!s->location)
-@@ -770,7 +834,7 @@ static int http_open(URLContext *h, const char *uri, int flags,
+@@ -804,7 +863,7 @@ static int http_open(URLContext *h, const char *uri, int flags,
      if (s->listen) {
          return http_listen(h, uri, flags, options);
      }
@@ -319,7 +316,7 @@ index f448841..b5b5091 100644
  bail_out:
      if (ret < 0) {
          av_dict_free(&s->chained_options);
-@@ -875,19 +939,33 @@ static int parse_location(HTTPContext *s, const char *p)
+@@ -910,19 +969,33 @@ static int parse_location(HTTPContext *s, const char *p)
  }
  
  /* "bytes $from-$to/$document_size" */
@@ -357,7 +354,7 @@ index f448841..b5b5091 100644
  }
  
  static int parse_content_encoding(URLContext *h, const char *p)
-@@ -1232,7 +1310,8 @@ static int process_line(URLContext *h, char *line, int line_count, int *parsed_h
+@@ -1357,7 +1430,8 @@ static int process_line(URLContext *h, char *line, int line_count, int *parsed_h
                     s->filesize == UINT64_MAX) {
              s->filesize = strtoull(p, NULL, 10);
          } else if (!av_strcasecmp(tag, "Content-Range")) {
@@ -367,7 +364,7 @@ index f448841..b5b5091 100644
          } else if (!av_strcasecmp(tag, "Accept-Ranges") &&
                     !strncmp(p, "bytes", 5) &&
                     s->seekable == -1) {
-@@ -1248,7 +1327,7 @@ static int process_line(URLContext *h, char *line, int line_count, int *parsed_h
+@@ -1373,7 +1447,7 @@ static int process_line(URLContext *h, char *line, int line_count, int *parsed_h
          } else if (!av_strcasecmp(tag, "Proxy-Authenticate")) {
              ff_http_auth_handle_header(&s->proxy_auth_state, tag, p);
          } else if (!av_strcasecmp(tag, "Connection")) {
@@ -376,7 +373,7 @@ index f448841..b5b5091 100644
                  s->willclose = 1;
          } else if (!av_strcasecmp(tag, "Server")) {
              if (!av_strcasecmp(p, "AkamaiGHost")) {
-@@ -1401,12 +1480,16 @@ static int http_read_header(URLContext *h)
+@@ -1533,12 +1607,16 @@ static int http_read_header(URLContext *h)
      s->expires = 0;
      s->chunksize = UINT64_MAX;
      s->filesize_from_content_range = UINT64_MAX;
@@ -394,7 +391,7 @@ index f448841..b5b5091 100644
  
          av_log(h, AV_LOG_TRACE, "header='%s'\n", line);
  
-@@ -1432,10 +1515,21 @@ static int http_read_header(URLContext *h)
+@@ -1564,10 +1642,21 @@ static int http_read_header(URLContext *h)
      // filesize from Content-Range can always be used, even if using chunked Transfer-Encoding
      if (s->filesize_from_content_range != UINT64_MAX)
          s->filesize = s->filesize_from_content_range;
@@ -416,7 +413,7 @@ index f448841..b5b5091 100644
      // add any new cookies into the existing cookie string
      cookie_string(s->cookie_dict, &s->cookies);
      av_dict_free(&s->cookie_dict);
-@@ -1474,6 +1568,14 @@ static void bprint_escaped_path(AVBPrint *bp, const char *path)
+@@ -1606,6 +1695,14 @@ static void bprint_escaped_path(AVBPrint *bp, const char *path)
      }
  }
  
@@ -431,7 +428,7 @@ index f448841..b5b5091 100644
  static int http_connect(URLContext *h, const char *path, const char *local_path,
                          const char *hoststr, const char *auth,
                          const char *proxyauth)
-@@ -1485,6 +1587,7 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+@@ -1617,6 +1714,7 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
      uint64_t off = s->off;
      const char *method;
      int send_expect_100 = 0;
@@ -439,7 +436,7 @@ index f448841..b5b5091 100644
  
      av_bprint_init_for_buffer(&request, s->buffer, sizeof(s->buffer));
  
-@@ -1518,8 +1621,7 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+@@ -1650,8 +1748,7 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
               * WWW-Authenticate header, or an 100 continue if no auth actually
               * is needed. */
              if (auth && *auth &&
@@ -449,7 +446,7 @@ index f448841..b5b5091 100644
                  send_expect_100 = 1;
          }
      }
-@@ -1543,17 +1645,33 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+@@ -1675,17 +1772,33 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
      // Note: we send the Range header on purpose, even when we're probing,
      // since it allows us to detect more reliably if a (non-conforming)
      // server supports seeking by analysing the reply headers.
@@ -486,7 +483,7 @@ index f448841..b5b5091 100644
  
      if (!has_header(s->headers, "\r\nHost: "))
          av_bprintf(&request, "Host: %s\r\n", hoststr);
-@@ -1605,7 +1723,8 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+@@ -1737,7 +1850,8 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
      s->icy_data_read    = 0;
      s->filesize         = UINT64_MAX;
      s->chunkend         = 0;
@@ -496,7 +493,7 @@ index f448841..b5b5091 100644
      s->end_chunked_post = 0;
      s->end_header       = 0;
  #if CONFIG_ZLIB
-@@ -1621,25 +1740,50 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+@@ -1753,11 +1867,20 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
      }
  
      /* wait for header */
@@ -517,19 +514,8 @@ index f448841..b5b5091 100644
 +        s->http_code == 401 || s->http_code == 407)
          s->off = off;
  
--    err = (off == s->off) ? 0 : -1;
-+    if (off != s->off) {
-+        av_log(h, AV_LOG_ERROR,
-+               "Unexpected offset: expected %"PRIu64", got %"PRIu64"\n",
-+               off, s->off);
-+        err = AVERROR(EIO);
-+        goto done;
-+    }
-+
-+    err = 0;
- done:
-     av_freep(&authstr);
-     av_freep(&proxyauthstr);
+     if (off != s->off) {
+@@ -1775,6 +1898,11 @@ done:
      return err;
  }
  
@@ -541,15 +527,7 @@ index f448841..b5b5091 100644
  static int http_buf_read(URLContext *h, uint8_t *buf, int size)
  {
      HTTPContext *s = h->priv_data;
-     int len;
- 
-+    if (!s->hd)
-+        return AVERROR(EIO);
-+
-     if (s->chunksize != UINT64_MAX) {
-         if (s->chunkend) {
-             return AVERROR_EOF;
-@@ -1659,15 +1803,21 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
+@@ -1802,15 +1930,21 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
                     "Chunked encoding data size: %"PRIu64"\n",
                      s->chunksize);
  
@@ -580,7 +558,7 @@ index f448841..b5b5091 100644
              }
              else if (s->chunksize == UINT64_MAX) {
                  av_log(h, AV_LOG_ERROR, "Invalid chunk size %"PRIu64"\n",
-@@ -1686,9 +1836,12 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
+@@ -1829,9 +1963,12 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
          memcpy(buf, s->buf_ptr, len);
          s->buf_ptr += len;
      } else {
@@ -595,7 +573,7 @@ index f448841..b5b5091 100644
          len = ffurl_read(s->hd, buf, size);
          if ((!len || len == AVERROR_EOF) &&
              (!s->willclose || s->chunksize == UINT64_MAX) && s->off < target_end) {
-@@ -1724,6 +1877,10 @@ static int http_buf_read_compressed(URLContext *h, uint8_t *buf, int size)
+@@ -1867,6 +2004,10 @@ static int http_buf_read_compressed(URLContext *h, uint8_t *buf, int size)
  
      if (s->inflate_stream.avail_in == 0) {
          int read = http_buf_read(h, s->inflate_buffer, DECOMPRESS_BUF_SIZE);
@@ -606,7 +584,7 @@ index f448841..b5b5091 100644
          if (read <= 0)
              return read;
          s->inflate_stream.next_in  = s->inflate_buffer;
-@@ -1742,6 +1899,17 @@ static int http_buf_read_compressed(URLContext *h, uint8_t *buf, int size)
+@@ -1885,6 +2026,17 @@ static int http_buf_read_compressed(URLContext *h, uint8_t *buf, int size)
  }
  #endif /* CONFIG_ZLIB */
  
@@ -624,7 +602,7 @@ index f448841..b5b5091 100644
  static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int force_reconnect);
  
  static int http_read_stream(URLContext *h, uint8_t *buf, int size)
-@@ -1753,9 +1921,16 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+@@ -1896,9 +2048,16 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
      int reconnect_delay_total = 0;
      int conn_attempts = 1;
  
@@ -642,7 +620,7 @@ index f448841..b5b5091 100644
      if (s->end_chunked_post && !s->end_header) {
          err = http_read_header(h);
          if (err < 0)
-@@ -1766,13 +1941,31 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+@@ -1909,13 +2068,31 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
      if (s->compressed)
          return http_buf_read_compressed(h, buf, size);
  #endif /* CONFIG_ZLIB */
@@ -675,7 +653,7 @@ index f448841..b5b5091 100644
  
          /* The last chunk of a persistent chunked response is the end of the
           * body, not a dropped connection: filesize is unknown for chunked
-@@ -1796,7 +1989,8 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+@@ -1939,7 +2116,8 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
              reconnect_delay_total > s->reconnect_delay_total_max)
              return AVERROR(EIO);
  
@@ -685,7 +663,7 @@ index f448841..b5b5091 100644
          err = ff_network_sleep_interruptible(1000U*1000*reconnect_delay, &h->interrupt_callback);
          if (err != AVERROR(ETIMEDOUT))
              return err;
-@@ -1805,9 +1999,14 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+@@ -1948,9 +2126,14 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
          conn_attempts++;
          seek_ret = http_seek_internal(h, target, SEEK_SET, 1);
          if (seek_ret >= 0 && seek_ret != target) {
@@ -700,10 +678,10 @@ index f448841..b5b5091 100644
  
          read_ret = http_buf_read(h, buf, size);
      }
-@@ -1988,24 +2187,42 @@ static int http_close(URLContext *h)
-     av_dict_free(&s->redirect_cache);
+@@ -2132,24 +2315,42 @@ static int http_close(URLContext *h)
      av_freep(&s->new_location);
      av_freep(&s->uri);
+     av_freep(&s->host);
 +
 +    av_log(h, AV_LOG_DEBUG, "Statistics: %d connection%s, %d request%s, %d retr%s, %d reconnection%s, %d redirect%s\n",
 +           s->nb_connections, s->nb_connections == 1 ? ""  : "s",
@@ -749,7 +727,7 @@ index f448841..b5b5091 100644
      else if ((s->filesize == UINT64_MAX && whence == SEEK_END))
          return AVERROR(ENOSYS);
  
-@@ -2017,16 +2234,19 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+@@ -2161,16 +2362,19 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
          return AVERROR(EINVAL);
      if (off < 0)
          return AVERROR(EINVAL);
@@ -776,7 +754,7 @@ index f448841..b5b5091 100644
      }
  
      /* if the location changed (redirect), revert to the original uri */
-@@ -2042,18 +2262,66 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+@@ -2186,18 +2390,66 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
      /* we save the old context in case the seek fails */
      old_buf_size = s->buf_end - s->buf_ptr;
      memcpy(old_buf, s->buf_ptr, old_buf_size);
@@ -851,7 +829,7 @@ index f448841..b5b5091 100644
      av_dict_free(&options);
      ffurl_close(old_hd);
      return off;
-@@ -2082,7 +2350,7 @@ static int http_get_short_seek(URLContext *h)
+@@ -2226,7 +2478,7 @@ static int http_get_short_seek(URLContext *h)
  static const AVClass flavor ## _context_class = {   \
      .class_name = # flavor,                         \
      .item_name  = av_default_item_name,             \
@@ -860,3 +838,6 @@ index f448841..b5b5091 100644
      .version    = LIBAVUTIL_VERSION_INT,            \
  }
  
+-- 
+2.54.0
+

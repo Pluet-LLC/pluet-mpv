@@ -1,0 +1,104 @@
+{
+  "libdav1d": {
+    "frameworks": {
+      "Libdav1d": {
+        "checksum": "7965ecf274af5448fa830bc1fec4e78257cf1d7509ed1cd95e32023b7bdff965",
+        "url": "https://github.com/corruptmods/mpv-build/releases/download/binaries-apple/Libdav1d-1.5.3-neon.xcframework.zip"
+      }
+    },
+    "inputs": [
+      "version=1.5.3-neon",
+      "url=https://github.com/edde746/libdav1d-build/releases/download/1.5.3-neon/libdav1d-all.zip",
+      "sha256=ae80dd63322cd8acc262f6a825334b363f41c3182cb1a3ec7490c644aef27095"
+    ]
+  },
+  "libdvdnav": {
+    "frameworks": {
+      "Libdvdnav": {
+        "checksum": "ceb02b475a8a5c8cdab9d828fe13860a11d8b8043e78784a828fc9e66b25a569",
+        "url": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-302f8d7a9ba2/Libdvdnav-7.0.0-ceb02b475a8a.xcframework.zip"
+      }
+    },
+    "inputs": [
+      "version=7.0.0",
+      "url=https://code.videolan.org/videolan/libdvdnav.git",
+      "ref=7.0.0",
+      "commit=38238caf599dc9405eddf1531c858c725015f776",
+      "patch=0001-vm-keep-stream-callbacks-across-a-reset.patch:74760ffeffc16d6e3c92a459f70ef12cc1887bafb7c06159633c2db82d8fed09"
+    ]
+  },
+  "libdvdread": {
+    "frameworks": {
+      "Libdvdread": {
+        "checksum": "0988217d86386090cb7e6d1def97a60c01532bf6835b05d8edb4cc8653e137db",
+        "url": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-302f8d7a9ba2/Libdvdread-7.1.1-0988217d8638.xcframework.zip"
+      }
+    },
+    "inputs": [
+      "version=7.1.1",
+      "url=https://code.videolan.org/videolan/libdvdread.git",
+      "ref=7.1.1",
+      "commit=8e43bfea6cc731f48902ce55e41c540b497b6a84"
+    ]
+  },
+  "libfreetype": {
+    "frameworks": {
+      "Libfreetype": {
+        "checksum": "a2243663912dfc78286e4c9ec3a6da7971c3351a56b15a5689f1a9103cb799f3",
+        "url": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6d44956e7f7b/Libfreetype-2.15.0-a2243663912d.xcframework.zip"
+      }
+    },
+    "inputs": [
+      "version=VER-2-15-0",
+      "url=https://gitlab.freedesktop.org/freetype/freetype.git",
+      "ref=VER-2-15-0",
+      "commit=37515cf56ba3349656049edbed89ffc6f6466f2d"
+    ]
+  },
+  "libplacebo": {
+    "frameworks": {
+      "Libplacebo": {
+        "checksum": "54ded8dcc5f1a03ed22add85c6494122ec45281017944c324b92ea30ca50fae6",
+        "url": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-302f8d7a9ba2/Libplacebo-7.387.0-54ded8dcc5f1.xcframework.zip"
+      }
+    },
+    "inputs": [
+      "version=v7.387.0",
+      "url=https://github.com/haasn/libplacebo",
+      "ref=v7.387.0",
+      "commit=275f7dea27924cdd34ab2e6c20e448b6bc4fab65"
+    ]
+  },
+  "libzvbi": {
+    "frameworks": {
+      "Libzvbi": {
+        "checksum": "8d356d0453a17a449614f02ad1762fd10b211fa445dcc16a6b55fea5c6e11c51",
+        "url": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-302f8d7a9ba2/Libzvbi-0.2.46-8d356d0453a1.xcframework.zip"
+      }
+    },
+    "inputs": [
+      "version=v0.2.46",
+      "url=https://github.com/zapping-vbi/zvbi.git",
+      "ref=v0.2.46",
+      "commit=34bb6f660c5c1bacd4a66cc7b22311e4ca3c1ab5"
+    ]
+  },
+  "openssl": {
+    "frameworks": {
+      "Libcrypto": {
+        "checksum": "08bbe25c3a593c1583869057f0f6006e2fe8259a5354f25d9803d495d2347840",
+        "url": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-0cf7b74e5cc5/Libcrypto-4.0.4-08bbe25c3a59.xcframework.zip"
+      },
+      "Libssl": {
+        "checksum": "615d6be8824bee6bfb83050b339c8aa3574b9aac958ecce48c0d69772f13b736",
+        "url": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-0cf7b74e5cc5/Libssl-4.0.4-615d6be8824b.xcframework.zip"
+      }
+    },
+    "inputs": [
+      "version=4.0.4",
+      "url=https://github.com/openssl/openssl",
+      "ref=openssl-4.0.4",
+      "commit=17b1bb350226597ba99c8670164dc63576f0d715"
+    ]
+  }
+}

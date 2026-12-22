@@ -224,7 +224,7 @@ patches now run on the apple trees.
 
 The app's Android engine is built from `android/engine` in
 [Pluet-LLC/Pluet](https://github.com/Pluet-LLC/Pluet) (libmpv-android's JNI,
-mpv 0.42, FFmpeg n8.0.1) and published here as `binaries-android-<key>`
+mpv 0.42, FFmpeg n8.0.4) and published here as `binaries-android-<key>`
 prereleases. It takes this fork's `series.common` for mpv, FFmpeg and libass
 as they are, the generic patches the other platforms add (mpv `0025`, `0306`,
 `0316`, `0318`, `0320`, `0321`, `0333`, `0344`, `0345`-`0348`, `0362`; FFmpeg

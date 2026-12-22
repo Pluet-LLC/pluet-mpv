@@ -1,7 +1,7 @@
 # mpv-build
 
 [![mpv](https://img.shields.io/badge/mpv-v0.42.0-blue.svg)](https://github.com/mpv-player/mpv)
-[![ffmpeg](https://img.shields.io/badge/ffmpeg-n8.0.1-blue.svg)](https://github.com/FFmpeg/FFmpeg)
+[![ffmpeg](https://img.shields.io/badge/ffmpeg-n8.0.4-blue.svg)](https://github.com/FFmpeg/FFmpeg)
 [![license](https://img.shields.io/github/license/edde746/mpv-build)](https://github.com/edde746/mpv-build/blob/main/LICENSE)
 
 Patched `libmpv` and FFmpeg binaries for the apps Plezy and Tortuga ship, built
@@ -235,6 +235,8 @@ stay for reference and run only by hand.
 | `test_avf_vsync_snap.sh` | frame stamps placed inside their refresh with hysteresis and enqueues paced to one point of it: no skip/repeat at any phase, one clean step per drift crossing, cadences (60, 50, 120, 48 Hz) kept, relock on a seek, a rate change or a moved display, 55 min of a 14 ppm drift, the auto pace rule, 3 h of drift with every repeat/skip at a cut, the cut/still classifier (patch 0307) | PR |
 | `test_avf_osd_ahead.sh` | how long flip_page may hold video for its subtitles | main |
 | `test_avf_paused_osd.sh` | a redraw's subtitles while the media clock stands go to the OSD layer at once, also a second one, and the layer is left alone when nothing changed (mpv patch 0424) | main |
+| `test_avf_presentation_resume.sh` | the frames a flush took when the app was inactive for a moment go to the layer again, playing and paused, and not after a failure (mpv patch 0433) | PR |
+| `test_vt_rotate.sh` | videos filmed upright play upright with VideoToolbox, H.264 and 10-bit HEVC at every quarter turn (mpv patch 0434; needs a libmpv of the Apple series) | by hand |
 | `test_avf_osd_blend.sh` | the OSD's NEON blends, libass masks and premultiplied BGRA, match their scalar references bit for bit (patch 0043; aarch64 host) | main |
 | `test_avf_osd_damage.sh` | an overlay buffer drawn by tile, whatever it held, ends up exactly as a full clear and blend of the frame (patch 0048) | main |
 | `test_avf_osd_layer_geometry.sh` | the inline OSD layer's placement (macOS) | main |
@@ -273,6 +275,7 @@ stay for reference and run only by hand.
 | `test_hls_encoder_runs.sh` | HLS from a server that starts an encoder for each segment it has not made and places the run only in its initialization section (Emby): every frame at its place, read through, after a warm-up, after seeks forward and back, and a server whose fragments carry their own time asks for no more sections (FFmpeg 0320; builds a minimal host FFmpeg) | PR |
 | `test_hls_last_segment.sh` | HLS whose last listed segment the server never serves (Emby lists one past the film's end): every frame before it, then the stream's end 10 s after it was asked for, and not before the one before it was read; a last segment served at once or late is read, and an event playlist or a seek into it waits as the server does (FFmpeg 0321; builds a minimal host FFmpeg) | PR |
 | `test_mov_dav1_sample_entry.sh` | MP4's `dav1` sample entry (AV1 Dolby Vision, profile 10.0) read as AV1 with its Dolby Vision configuration, every sample, and written by the mp4 muxer on request; `av01` unchanged (FFmpeg 0046; builds a minimal host FFmpeg) | PR |
+| `test_hls_connections.sh` | HLS keeps its connections when the player reads the playlist through its own I/O, as mpv does: 12 segments from a loopback server that counts connections (FFmpeg 0418; builds a minimal host FFmpeg) | PR |
 | `test_index_buffer_size.sh` | The AVIO buffer of a MOV/MP4 opened over a network, sized from its index: the same buffer size and short seek threshold as n8.0.1's pair walk on generated indexes of every shape and with failed allocations, under ASan and UBSan; with an index dump, timed against n8.0.1 (FFmpeg 0322) | PR |
 | `test_dovi_fold.sh` | a Dolby Vision profile 7 full enhancement layer's luma residual fitted into the 8.1 luma curve on synthetic pictures, and the 8.1 RPU written back for every profile 7 RPU of libdovi's test assets (FFmpeg 0323) | PR |
 | `test_vt_recover.sh` | hardware decoding goes on after a picture VideoToolbox refuses and after a lost session (FFmpeg 0311), over a model of a session | PR |
