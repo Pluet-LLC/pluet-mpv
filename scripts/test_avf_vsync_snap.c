@@ -331,7 +331,7 @@ static int sim_cases(void)
     int bad = 0;
     char what[300];
     const int three_h = 24 * 3600 * 3;
-    // a. Passthrough on the Master TV (refresh 14 ppm slow): 3 or 4 skips
+    // a. Passthrough on a 2nd generation Apple TV 4K (refresh 14 ppm slow): 3 or 4 skips
     //    in 3 hours whatever the content; where each falls.
     for (int c = C_CUTS; c <= C_PAN_LOCAL; c++) {
         struct sim_out o;
@@ -1302,7 +1302,7 @@ static int slot_cases(void)
 // --- the whole-refresh lead (avf_pace_lead_ns) ---
 // The VO as it runs on a TV: mpv hands it each frame 128 ms before its planned
 // time, it starts WORK ms later with a jitter of JIT ms (both fitted to the
-// Master TV's log of 2026-11-29: this model puts the mixed leads where the log
+// A 2nd generation Apple TV 4K's log: this model puts the mixed leads where the log
 // has them), one frame at a time, waits for its point, and hands it over.
 // Planned times carry Matroska's 1 ms rounding and drift ppm against the
 // refresh; the snap decides the refresh exactly as in the VO. It models the
@@ -2272,7 +2272,7 @@ int main(void)
         check(q.relocks == 1, "microseconds of grid noise never take a new lock");
     }
 
-    // 10. Tonight's Master TV (Apple TV 4K, 2nd generation): a 23.976 fps
+    // 10. An Apple TV 4K (2nd generation): a 23.976 fps
     //     Matroska film whose audio clock runs 14 ppm off a 41.709 ms
     //     refresh, so the planned times sweep the whole refresh every ~49
     //     minutes. 80,000 frames (55 min) cover a whole sweep and one lock
