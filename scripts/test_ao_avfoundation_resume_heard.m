@@ -125,7 +125,11 @@ static void *run(void *arg)
             double worst = 0;
             int64_t reached = 0;
             int good = 0;
-            while (host_ns() < plan + 100 * MS) {
+            // At least that long, and for more than 50 looks: a busy machine
+            // wakes this thread every 7 ms or so, not every one, and the same
+            // number then takes longer.
+            while (host_ns() < plan + 100 * MS ||
+                   (good <= 50 && host_ns() < plan + 3000 * MS)) {
                 usleep(1000);
                 int64_t t, p;
                 if (!look(item, &t, &p))
