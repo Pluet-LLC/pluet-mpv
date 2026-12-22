@@ -7,6 +7,8 @@
 // start or a skip was never shown then.
 #import <AVFoundation/AVFoundation.h>
 #import <Cocoa/Cocoa.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 #define MP_TIME_MS_TO_NS(x) ((int64_t)(x) * 1000000)
 #define MPMAX(a, b) ((a) > (b) ? (a) : (b))
@@ -118,6 +120,29 @@ static void check(int want, const char *what)
     printf("%s: %s (%d, wanted %d)\n", got == want ? "ok" : "FAIL", what, got, want);
 }
 
+// Other work on the machine: threads that never rest.
+static atomic_bool busy;
+static void *spin(void *arg)
+{
+    (void)arg;
+    for (volatile unsigned n = 0; atomic_load(&busy); n++) {}
+    return NULL;
+}
+
+// Starts with a line ahead: a new layer, and the line's sample handed over
+// lead ms before its time. How many of n never showed it?
+static int starts(int n, double lead)
+{
+    int lost = 0;
+    for (int k = 0; k < n; k++) {
+        new_layer();
+        hand_over(101 + k, lead / 1000);
+        wait_s(lead / 1000 + 0.25);
+        lost += shown() != 101 + k;
+    }
+    return lost;
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -142,6 +167,26 @@ int main(void)
         if (shown() != 50) {
             printf("test_avf_osd_late: skipped, no screen shows a layer here (%d)\n", shown());
             return 77;
+        }
+
+        // The first line after a start, in time by little or much, on a quick
+        // machine and on a busy one.
+        for (int load = 0; load < 2; load++) {
+            pthread_t t[16];
+            atomic_store(&busy, load);
+            for (int n = 0; n < 16 && load; n++)
+                pthread_create(&t[n], NULL, spin, NULL);
+            static const double leads[] = {0.5, 2, 5, 10, 20, 40, 80, 130};
+            for (int n = 0; n < 8; n++) {
+                int lost = starts(20, leads[n]);
+                checks++;
+                failures += lost > 0;
+                printf("%s: 20 starts%s, the line handed over %.1f ms ahead: %d lost\n",
+                       lost ? "FAIL" : "ok", load ? " on a busy machine" : "", leads[n], lost);
+            }
+            atomic_store(&busy, false);
+            for (int n = 0; n < 16 && load; n++)
+                pthread_join(t[n], NULL);
         }
 
         new_layer();

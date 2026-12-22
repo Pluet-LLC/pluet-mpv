@@ -378,6 +378,17 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # 0441, with a real layer: without the patch the late lines must fail.
+      - name: Test a subtitle handed over late
+        run: |
+          python3 scripts/patches.py fetch-pinned mpv apple "$RUNNER_TEMP/mpv-late"
+          bash scripts/test_avf_osd_late.sh "$RUNNER_TEMP/mpv-late"
+          git -C "$RUNNER_TEMP/mpv-late" apply -R "$PWD"/patches/mpv/pool/0441-*.patch
+          set -o pipefail
+          if bash scripts/test_avf_osd_late.sh "$RUNNER_TEMP/mpv-late" | tee "$RUNNER_TEMP/late.txt"; then
+            grep skipped "$RUNNER_TEMP/late.txt"
+          fi
+
       - name: Test spatial audio output
         run: bash scripts/test_ao_spatial.sh
 
@@ -411,17 +422,6 @@ jobs:
         run: |
           bash scripts/test_avf_presentation_resume.sh
           bash scripts/test_avf_osd_recovery.sh
-
-      # 0441, with a real layer: without the patch the late lines must fail.
-      - name: Test a subtitle handed over late
-        run: |
-          python3 scripts/patches.py fetch-pinned mpv apple "$RUNNER_TEMP/mpv-late"
-          bash scripts/test_avf_osd_late.sh "$RUNNER_TEMP/mpv-late"
-          git -C "$RUNNER_TEMP/mpv-late" apply -R "$PWD"/patches/mpv/pool/0441-*.patch
-          set -o pipefail
-          if bash scripts/test_avf_osd_late.sh "$RUNNER_TEMP/mpv-late" | tee "$RUNNER_TEMP/late.txt"; then
-            grep skipped "$RUNNER_TEMP/late.txt"
-          fi
 
       # A real AVPlayer in a process that never services the main queue.
       - name: Test AVFoundation passthrough fallback
