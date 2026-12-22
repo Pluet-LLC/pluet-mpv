@@ -28,15 +28,15 @@ seconds) is told that nothing more comes; it waited for ever, and the file with 
 
 Test: scripts/test_disc_end.sh (new).
 ---
- demux/demux.c          |  14 ++++-
+ demux/demux.c          |  15 ++++-
  demux/demux_disc.c     |   4 +-
  player/discnav.c       |  13 ++++
  stream/stream.h        |   5 ++
  stream/stream_dvdnav.c | 163 ++++++++++++++++++++++++++++++++++++++++++++++---
- 5 files changed, 188 insertions(+), 11 deletions(-)
+ 5 files changed, 189 insertions(+), 11 deletions(-)
 
 diff --git a/demux/demux.c b/demux/demux.c
-index f24c0a7..f47d180 100644
+index f24c0a7..27a271a 100644
 --- a/demux/demux.c
 +++ b/demux/demux.c
 @@ -2615,7 +2615,9 @@ static bool sub_preroll_disc_busy(struct demux_internal *in)
@@ -50,24 +50,25 @@ index f24c0a7..f47d180 100644
  }
  
  // Called locked, from execute_seek(). Returns where the demuxer is to seek to,
-@@ -4864,8 +4866,16 @@ static void initiate_refresh_seek(struct demux_internal *in,
-         refresh_possible &= ds->queue->correct_dts || ds->queue->correct_pos;
-     }
- 
--    if (start_ts == MP_NOPTS_VALUE || !seekable)
-+    if (start_ts == MP_NOPTS_VALUE || !seekable) {
-+        // At the end already (a disc's title, read ahead of the picture), the
-+        // stream gets nothing any more: read on, so it is told so. Its reader
-+        // waited for ever otherwise, and the file never ended.
-+        if (in->eof) {
+@@ -4962,8 +4964,17 @@ static bool select_track(struct demux_internal *in,
+     ds->selected = selected;
+     update_stream_selection_state(in, ds);
+     in->tracks_switched = true;
+-    if (ds->selected)
++    if (ds->selected) {
+         refresh_track(in, stream, ref_pts);
++        // At the end already, and nothing read again for it (a disc's title,
++        // read ahead of the picture): the stream gets nothing any more. Read
++        // on, so its reader is told so; it waited for ever otherwise, and the
++        // file never ended.
++        if (in->eof && !in->seeking) {
 +            in->eof = false;
 +            in->reading = true;
 +        }
-         return;
 +    }
+     return true;
+ }
  
-     if (!normal_seek) {
-         if (!refresh_possible) {
 diff --git a/demux/demux_disc.c b/demux/demux_disc.c
 index 77838f2..1a29e6e 100644
 --- a/demux/demux_disc.c

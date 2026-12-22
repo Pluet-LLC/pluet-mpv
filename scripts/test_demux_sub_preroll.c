@@ -51,7 +51,7 @@ struct demux_opts { double sub_preroll_secs; };
 struct demux_internal;
 // A disc's stream: its navigation state (stream/stream.h).
 enum { STREAM_CTRL_GET_NAV_STATE = 1 };
-struct stream_nav_state { bool nav_active, menu_active, still_active, drain_pending; };
+struct stream_nav_state { bool nav_active, menu_active, still_active, drain_pending, jump_waits, can_return; };
 struct stream { bool answers; struct stream_nav_state nav; };
 static int stream_control(struct stream *s, int cmd, void *arg)
 {
@@ -447,16 +447,18 @@ int main(void)
     }
     // A disc: its titles are read back as any file; a menu (whose seeks are
     // program skips), a still, a jump the disc made itself, or a stream that
-    // gives no state are left to it.
-    for (int i = 0; i < 5; i++) {
+    // gives no state are left to it. A jump that waits for playback to reach
+    // it (0440) is none of a seek's business, if the disc can go back.
+    for (int i = 0; i < 7; i++) {
         rig(&demuxer_desc_lavf, "mpeg");
         make_file(1.0, subs, 4);
         in.nav_active = true;
         disc = (struct stream){.answers = i != 4, .nav = {.nav_active = true,
-            .menu_active = i == 1, .still_active = i == 2, .drain_pending = i == 3}};
+            .menu_active = i == 1, .still_active = i == 2, .drain_pending = i == 3 || i >= 5,
+            .jump_waits = i >= 5, .can_return = i == 5}};
         int before = failures;
         seek(7.5, SEEK_HR, true);
-        if (i == 0) {
+        if (i == 0 || i == 5) {
             CHECK(in.sub_preroll.active && fabs(seek_pts[0] - 0.5) < 1e-9 && seek_flags[0] == 0);
             drain(100000);
             CHECK(count_sub(2.0) == 1 && got[V].key[0] && fabs(got[V].dts[0] - 7.0) < 1e-9);
