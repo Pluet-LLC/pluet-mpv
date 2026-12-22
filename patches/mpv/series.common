@@ -263,3 +263,6 @@
 # The end of a file is no failed read: a seek back from it asks the server
 # once (test_http_end_seek.sh).
 0430-stream-lavf-the-end-of-a-file-is-no-failed-read.patch
+# A disc's title ends when its picture does, not when the reader is through
+# it; a menu after the film is its end (test_disc_end.sh).
+0440-player-a-disc-s-title-ends-when-its-picture-does.patch

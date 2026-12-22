@@ -262,6 +262,7 @@ stay for reference and run only by hand.
 | `test_demux_stream_rewind.sh` | one stream's reader set back inside the demuxer's cache, the other streams untouched (patch 0375) | PR, main |
 | `test_demux_sub_preroll.sh` | an exact seek or a start with a subtitle on reads back for the subtitle shown at the target: it is handed on first, the picture and sound from the last keyframe at or before the target, nothing twice and nothing lost; without a keyframe in the stretch the plain exact seek; a seek queued meanwhile; Matroska, MP4, keyframe and the demuxer's own seeks left alone (patch 0425) | PR, main |
 | `test_ao_hold.sh` | `--ao-hold`: the output stays closed while the chain decodes, opens once when cleared; `ao-reload` while held (patches 0376, 0377) | PR, main |
+| `test_disc_end.sh` | a DVD image over http plays to its last frame though its end is read ahead, from the start, after skips near the end and back; then the next title or the end, once (patch 0440; needs a libmpv, ffmpeg, dvdauthor) | PR |
 | `test_disc_image_type.sh` | a `disc://` image is a Blu-ray or DVD to the demuxers and the player (patch 0378) | PR, main |
 | `test_gpu_emulated16_antiring.sh` | anti-ringing and polar scalers over emulated 16-bit planes (patches 0203, 0379) | PR, main |
 | `test_audio_pts_follow.sh` | the audio pts correction never passes the distance (patches 0332, 0380) | PR, main |

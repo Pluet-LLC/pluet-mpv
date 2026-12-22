@@ -1,0 +1,409 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:00:00 +0000
+Subject: [PATCH] player, stream: a disc's title ends when its picture does
+
+A DVD's title ended before its picture did. libdvdnav leaves the title with
+the read after its last block, and the player followed at once, with a seek
+that drops everything read and not yet shown: the demuxer's packets, the
+decoders' frames and what the audio output holds. With decoded sound that is
+half a second or so; an output that is sent Dolby Digital as it is takes some
+ten seconds of it, and a film was over ten seconds early. Every DVD is read
+like this (an image, a folder, a server's or a local one), since mpv 0.42's
+disc navigation.
+
+A jump the disc makes by itself now waits until picture and sound have both
+played out; the player's own (a menu's button, a title chosen) still are
+followed at once. Until then the title, its chapters, its tracks and its
+duration stay those of what is shown, and a seek goes back into that title,
+where it took the disc's jump for the seek's own and went on to the next one.
+
+The disc's end is the end: another read started the disc over. And without
+--disc-menu or a menu opened since, a title that goes on to the disc's menu
+is over too: the menu played on as if it were part of the film, so the file
+never ended.
+
+Test: scripts/test_disc_end.sh (new).
+---
+ demux/demux.c          |   4 +-
+ demux/demux_disc.c     |   4 +-
+ player/discnav.c       |  13 +++++
+ stream/stream.h        |   5 ++
+ stream/stream_dvdnav.c | 150 ++++++++++++++++++++++++++++++++++++++++++++++---
+ 5 files changed, 166 insertions(+), 10 deletions(-)
+
+diff --git a/demux/demux.c b/demux/demux.c
+index f24c0a7..fabcfbf 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -2615,7 +2615,9 @@ static bool sub_preroll_disc_busy(struct demux_internal *in)
+     if (!in->d_thread->stream ||
+         stream_control(in->d_thread->stream, STREAM_CTRL_GET_NAV_STATE, &nav) < 1)
+         return true;
+-    return nav.menu_active || nav.still_active || nav.drain_pending;
++    // (A jump playback has yet to reach isn't in a seek's way.)
++    return nav.menu_active || nav.still_active ||
++           (nav.drain_pending && !(nav.jump_waits && nav.can_return));
+ }
+ 
+ // Called locked, from execute_seek(). Returns where the demuxer is to seek to,
+diff --git a/demux/demux_disc.c b/demux/demux_disc.c
+index 77838f2..1a29e6e 100644
+--- a/demux/demux_disc.c
++++ b/demux/demux_disc.c
+@@ -652,9 +652,11 @@ static void d_seek(demuxer_t *demuxer, double seek_pts, int flags)
+ 
+     // If the disc VM jumped on its own, this seek is the resync for it. The
+     // VM is already at the destination, only flush and release the held data.
++    // While the jump still waits for playback to reach it, the seek is the
++    // player's own, in the title still shown.
+     struct stream_nav_state nav = {0};
+     bool have_nav = stream_control(demuxer->stream, STREAM_CTRL_GET_NAV_STATE, &nav) >= 1;
+-    bool resync = have_nav && nav.drain_pending;
++    bool resync = have_nav && nav.drain_pending && !(nav.jump_waits && nav.can_return);
+     // The BD equivalent of a jump resync, the slave reopen for it is still
+     // pending on the packet-read path.
+     bool bd_jump = have_nav && !p->is_dvd && nav.discontinuity_id != p->last_discontinuity_id;
+diff --git a/player/discnav.c b/player/discnav.c
+index a083bd6..3897b1b 100644
+--- a/player/discnav.c
++++ b/player/discnav.c
+@@ -543,6 +543,19 @@ void disc_nav_update(struct MPContext *mpctx)
+         return;
+     }
+ 
++    // The reader is past a jump the disc made by itself, a title's end mostly.
++    // Playback is not: the demuxer's packets, the decoders and above all the
++    // audio output (10 seconds and more of Dolby Digital, sent as it is) hold
++    // what comes before it. That plays to its last frame, in the title it is
++    // of, with its tracks; then the player follows.
++    if (nav.drain_pending && nav.jump_waits) {
++        if (mpctx->video_status != STATUS_EOF || mpctx->audio_status != STATUS_EOF)
++            return;
++        MP_VERBOSE(s, "playback reached the disc's jump (id %u)\n",
++                   nav.discontinuity_id);
++        stream_control(s, STREAM_CTRL_NAV_JUMP_REACHED, NULL);
++    }
++
+     if (!st->menu_active_seen || nav.menu_active != st->last_menu_active) {
+         st->menu_active_seen = true;
+         st->last_menu_active = nav.menu_active;
+diff --git a/stream/stream.h b/stream/stream.h
+index c293bc3..df99714 100644
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -107,6 +107,7 @@ enum stream_ctrl {
+     STREAM_CTRL_SET_STILL_PAGE,      // int*, force the shown still page
+     STREAM_CTRL_NAV_DRAIN_ENABLE,    // start holding EOF at jump boundaries
+     STREAM_CTRL_NAV_DRAIN_ACK,       // flush done, release the held EOF
++    STREAM_CTRL_NAV_JUMP_REACHED,    // playback got to a jump that waits for it
+     STREAM_CTRL_GET_STREAMS,         // struct stream_streams_req*
+     STREAM_CTRL_GET_SEGMENTS,        // struct stream_segments_req*
+ };
+@@ -199,6 +200,10 @@ struct stream_nav_state {
+     uint32_t change_id; // Bumped whenever any of the above changes
+     uint32_t discontinuity_id; // Bumped when the stream's source position jumps
+     bool drain_pending; // holding an EOF at a jump boundary, awaiting ACK
++    bool jump_waits;    // the disc made that jump by itself (a title's end), so
++                        // what was read before it is played first; until
++                        // STREAM_CTRL_NAV_JUMP_REACHED
++    bool can_return;    // a seek meanwhile goes back to the title still shown
+ 
+     // Disc-driven track selection.
+     bool no_audio;      // the current playlist/domain has no audio
+diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
+index b07d3c7..7a9f0db 100644
+--- a/stream/stream_dvdnav.c
++++ b/stream/stream_dvdnav.c
+@@ -62,6 +62,10 @@
+ #define DVD_TIME_TO_S(x) ((x) / (double)(DVD_TIMEBASE))
+ #define DVD_TIME_FROM_S(x) ((int64_t)((x) * DVD_TIMEBASE))
+ 
++// How many blocks after the player moved the disc a jump is taken for its
++// doing. (libdvdnav tells of it with the next one; a read may be under way.)
++#define ASKED_BLOCKS 8
++
+ #define DVD_SRC_W_DEFAULT 720
+ #define DVD_SRC_H_DEFAULT 576
+ 
+@@ -96,6 +100,13 @@ struct priv {
+     bool drain_enabled;                 // a demuxer is attached and acks drains
+     bool pending_drain;                 // hold EOF until the demuxer acks
+     bool at_boundary;                   // no payload delivered since last jump
++    bool jump_due;                      // pending_drain doesn't wait for playback
++    int asked;                          // the player moved the disc: a jump
++                                        // within this many blocks is its doing
++    bool menus;                         // the disc's menus are in use
++    bool ended;                         // nothing more is played by itself
++    int shown_title, shown_part;        // where the last VOBU read is (from 1),
++                                        // 0: no title
+     int src_w, src_h;                   // video resolution in pixels
+     int auto_actioned_button;           // last auto-activated button; 0 if none
+     pci_t pci;                          // Copy of the last NAV packet's PCI.
+@@ -583,6 +594,7 @@ static bool do_nav_cmd(stream_t *stream, struct stream_nav_cmd *cmd)
+ // Mark a source-position jump. Runs with priv->lock held. Set requested for a
+ // move mpv asked the disc to make, as opposed to one the disc reported.
+ static void drop_segments(struct priv *priv);
++static void set_dvd_languages(stream_t *stream);
+ 
+ // Record the active audio stream: physical stream number, -1 for none.
+ static void set_active_audio(struct priv *priv, int physical)
+@@ -606,8 +618,26 @@ static void set_active_sub(struct priv *priv, int raw)
+     }
+ }
+ 
++// The disc is ahead of what playback shows: past a jump of its own that
++// playback has yet to reach, or at its end. Runs with priv->lock held.
++static bool disc_is_ahead(struct priv *priv)
++{
++    return priv->ended || (priv->pending_drain && !priv->jump_due);
++}
++
+ static void bump_discontinuity(struct priv *priv, bool requested)
+ {
++    bool asked = requested || priv->asked > 0;
++    // A film's end mostly leads to the disc's menu. To somebody who plays a
++    // title and never opened the menus, it is the end.
++    if (!asked && !priv->menus && priv->shown_title > 0 &&
++        in_menu_domain(priv->dvdnav))
++    {
++        MP_VERBOSE(priv, "title %d ended (the disc goes to its menu)\n",
++                   priv->shown_title);
++        priv->ended = true;
++        return;
++    }
+     // DVDNAV_AUDIO_STREAM_CHANGE and DVDNAV_SPU_STREAM_CHANGE only come with
+     // the next block. With the EOF held at the boundary that is after the
+     // player resynced and the demuxer reads again, so the player would switch
+@@ -620,16 +650,19 @@ static void bump_discontinuity(struct priv *priv, bool requested)
+     priv->tl_anchor = true;
+     // Back-to-back disc events with no payload between them are one jump. A
+     // held still never delivers payload, so a requested move must not wait.
+-    if (priv->at_boundary && !requested)
++    if (priv->at_boundary && !requested) {
++        priv->jump_due |= asked;
+         return;
++    }
+     priv->at_boundary = true;
+     priv->discontinuity_id++;
+     // Hold an EOF at the boundary until the demuxer flushed and acked.
+     // Off while no demuxer is attached (open/probing would starve).
+     if (priv->drain_enabled)
+         priv->pending_drain = true;
+-    MP_DBG(priv, "discontinuity -> %"PRIu32" (drain=%d)\n",
+-           priv->discontinuity_id, priv->pending_drain);
++    priv->jump_due = asked;
++    MP_DBG(priv, "discontinuity -> %"PRIu32" (drain=%d, asked for=%d)\n",
++           priv->discontinuity_id, priv->pending_drain, asked);
+ }
+ 
+ static bool nav_action_prohibited(dvdnav_t *dvdnav, enum stream_nav_action a)
+@@ -676,7 +709,18 @@ static int handle_nav_cmd(stream_t *stream, struct stream_nav_cmd *cmd)
+     bool activated = acted || priv->auto_actioned_button != prev_auto;
+     // The reader is parked on a held still, and dvdnav_go_up bumps no hop
+     // channel, so neither move would be reported. Announce them here.
+-    if (activated && (was_still || cmd->action == STREAM_NAV_GO_UP))
++    if (activated) {
++        priv->asked = ASKED_BLOCKS;
++        priv->jump_due = true;
++    }
++    bool was_ended = priv->ended;
++    if (acted && cmd->action != STREAM_NAV_SELECT &&
++        cmd->action != STREAM_NAV_MOUSE_CLICK)
++    {
++        priv->menus = true;
++        priv->ended = false;
++    }
++    if (activated && (was_still || was_ended || cmd->action == STREAM_NAV_GO_UP))
+         bump_discontinuity(priv, true);
+     mp_mutex_unlock(&priv->lock);
+     return STREAM_OK;
+@@ -868,10 +912,14 @@ static int process_event(stream_t *s, int event, void *buf, int len)
+         // the last jump boundary (if any) has been crossed.
+         priv->still_active = false;
+         priv->at_boundary = false;
++        if (priv->asked > 0)
++            priv->asked--;
+         return len;
+     case DVDNAV_STOP:
+-        // End of disc: a real EOF, not a held still.
++        // End of disc: a real EOF, not a held still. (Another read would
++        // start the disc over.)
+         priv->still_active = false;
++        priv->ended = true;
+         return 0;
+     case DVDNAV_NAV_PACKET: {
+         pci_t *pci = &priv->pci;
+@@ -883,6 +931,12 @@ static int process_event(stream_t *s, int event, void *buf, int len)
+         priv->pci_valid = true;
+         MP_TRACE(s, "start pts = %"PRIu32"\n", pci->pci_gi.vobu_s_ptm);
+         record_vobu(s, pci);
++        int32_t tit = 0, part = 0;
++        if (in_menu_domain(dvdnav) ||
++            dvdnav_current_title_info(dvdnav, &tit, &part) != DVDNAV_STATUS_OK)
++            tit = part = 0;
++        priv->shown_title = tit;
++        priv->shown_part = part;
+         // Reset selection to first button if the current selection is out of
+         // range. libdvdnav holds stale button selections when the menu changes,
+         // which makes the new page unusable.
+@@ -1026,7 +1080,10 @@ static int fill_buffer(stream_t *s, void *buf, int max_len)
+     while (1) {
+         mp_mutex_lock(&priv->lock);
+         bool drain = priv->pending_drain;
++        bool ended = priv->ended;
+         mp_mutex_unlock(&priv->lock);
++        if (ended)
++            return 0;
+         if (drain) {
+             MP_DBG(s, "holding drain EOF (jump boundary)\n");
+             return 0;
+@@ -1054,6 +1111,69 @@ static int fill_buffer(stream_t *s, void *buf, int max_len)
+     return 0;
+ }
+ 
++// The title the picture is in, and its part: the disc may be further. (libdvdnav
++// answers for where it is itself.)
++static bool title_shown(struct priv *priv, int *title, int *part)
++{
++    mp_mutex_lock(&priv->lock);
++    bool shown = disc_is_ahead(priv) && priv->shown_title > 0;
++    *title = priv->shown_title;
++    *part = priv->shown_part;
++    mp_mutex_unlock(&priv->lock);
++    return shown ||
++           dvdnav_current_title_info(priv->dvdnav, title, part) == DVDNAV_STATUS_OK;
++}
++
++// For a seek in the title the picture is in, when the disc has left it: bring
++// the disc back there. Returns false if it can't be.
++static bool return_to_shown(stream_t *stream)
++{
++    struct priv *priv = stream->priv;
++    dvdnav_t *dvdnav = priv->dvdnav;
++    uint8_t buf[2048];
++
++    mp_mutex_lock(&priv->lock);
++    bool ahead = disc_is_ahead(priv);
++    int title = priv->shown_title, part = priv->shown_part;
++    mp_mutex_unlock(&priv->lock);
++    if (!ahead)
++        return true;
++    if (title <= 0)
++        return false;
++    // (A disc that stopped starts anew, with its registers.)
++    uint32_t pos, len;
++    bool restart = dvdnav_get_position(dvdnav, &pos, &len) != DVDNAV_STATUS_OK;
++    if (dvdnav_part_play(dvdnav, title, part) != DVDNAV_STATUS_OK) {
++        MP_WARN(stream, "cannot go back to title %d: %s\n", title,
++                dvdnav_err_to_string(dvdnav));
++        return false;
++    }
++    if (restart)
++        set_dvd_languages(stream);
++    mp_mutex_lock(&priv->lock);
++    priv->ended = false;
++    priv->pending_drain = false;
++    priv->at_boundary = true; // the seek tells of the move
++    mp_mutex_unlock(&priv->lock);
++    // libdvdnav knows its position, and we the title's length, once the
++    // events of the move are read.
++    for (int i = 0; i < 32; i++) {
++        int event = DVDNAV_NOP, n = 0;
++        if (dvdnav_get_next_block(dvdnav, buf, &event, &n) != DVDNAV_STATUS_OK)
++            return false;
++        mp_mutex_lock(&priv->lock);
++        int r = process_event(stream, event, buf, n);
++        mp_mutex_unlock(&priv->lock);
++        if (event == DVDNAV_NAV_PACKET) {
++            MP_VERBOSE(stream, "back in title %d, part %d\n", title, part);
++            return true;
++        }
++        if (r >= 0)
++            break;
++    }
++    return false;
++}
++
+ // A seek into a slideshow title lands in a VOBU without video, and nothing
+ // would show until the next picture, minutes later. Move back to the VOBU
+ // holding the picture valid at the landing. The demuxer drops the audio in
+@@ -1119,7 +1239,7 @@ static int control(stream_t *stream, int cmd, void *arg)
+ 
+     switch (cmd) {
+     case STREAM_CTRL_GET_NUM_CHAPTERS: {
+-        if (dvdnav_current_title_info(dvdnav, &tit, &part) != DVDNAV_STATUS_OK)
++        if (!title_shown(priv, &tit, &part))
+             break;
+         if (dvdnav_get_number_of_parts(dvdnav, tit, &part) != DVDNAV_STATUS_OK)
+             break;
+@@ -1131,7 +1251,7 @@ static int control(stream_t *stream, int cmd, void *arg)
+     case STREAM_CTRL_GET_CHAPTER_TIME: {
+         double *ch = arg;
+         int chapter = *ch;
+-        if (dvdnav_current_title_info(dvdnav, &tit, &part) != DVDNAV_STATUS_OK)
++        if (!title_shown(priv, &tit, &part))
+             break;
+         uint64_t *parts = NULL, duration = 0;
+         int n = dvdnav_describe_title_chapters(dvdnav, tit, &parts, &duration);
+@@ -1189,7 +1309,7 @@ static int control(stream_t *stream, int cmd, void *arg)
+         return STREAM_OK;
+     }
+     case STREAM_CTRL_GET_CURRENT_TITLE: {
+-        if (dvdnav_current_title_info(dvdnav, &tit, &part) != DVDNAV_STATUS_OK)
++        if (!title_shown(priv, &tit, &part))
+             break;
+         *((unsigned int *) arg) = tit - 1;
+         return STREAM_OK;
+@@ -1213,6 +1333,9 @@ static int control(stream_t *stream, int cmd, void *arg)
+         mp_mutex_lock(&priv->lock);
+         release_still(priv);
+         priv->pci_valid = false;
++        priv->asked = ASKED_BLOCKS;
++        priv->ended = false;
++        priv->menus |= title == num_titles;
+         bump_discontinuity(priv, true);
+         mp_mutex_unlock(&priv->lock);
+         return STREAM_OK;
+@@ -1222,6 +1345,8 @@ static int control(stream_t *stream, int cmd, void *arg)
+         double d = req->target;
+         int flags = req->flags;
+         req->skip_until = MP_NOPTS_VALUE;
++        if (!return_to_shown(stream))
++            break;
+         if (in_menu_domain(dvdnav)) {
+             // The menu subpicture (buttons, highlight) is a one-shot packet
+             // at its cell start, and dvdnav's time search lands mid-cell,
+@@ -1391,6 +1516,12 @@ static int control(stream_t *stream, int cmd, void *arg)
+         MP_DBG(stream, "jump boundary drain enabled\n");
+         return STREAM_OK;
+     }
++    case STREAM_CTRL_NAV_JUMP_REACHED: {
++        mp_mutex_lock(&priv->lock);
++        priv->jump_due = true;
++        mp_mutex_unlock(&priv->lock);
++        return STREAM_OK;
++    }
+     case STREAM_CTRL_NAV_DRAIN_ACK: {
+         mp_mutex_lock(&priv->lock);
+         MP_DBG(stream, "jump boundary drain acked (was %d)\n",
+@@ -1422,6 +1553,8 @@ static int control(stream_t *stream, int cmd, void *arg)
+             .change_id = priv->nav_change_id,
+             .discontinuity_id = priv->discontinuity_id,
+             .drain_pending = priv->pending_drain,
++            .jump_waits = priv->pending_drain && !priv->jump_due,
++            .can_return = priv->shown_title > 0,
+             .active_audio_id = dvd_physical_audio_to_substream(priv, priv->audio_physical),
+             .active_sub_id = priv->sub_physical >= 0 ? 0x20 + priv->sub_physical : -1,
+             .sub_visible = priv->sub_visible,
+@@ -1665,6 +1798,7 @@ static int open_s_internal(stream_t *stream)
+     if (p->track >= num_titles)
+         p->track = TITLE_MENU;
+ 
++    priv->menus = p->track < 0;
+     if (p->track >= 0) {
+         priv->title = p->track;
+         if (dvdnav_title_play(priv->dvdnav, p->track + 1) != DVDNAV_STATUS_OK) {
+-- 
+2.54.0
+

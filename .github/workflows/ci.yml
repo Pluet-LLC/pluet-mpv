@@ -64,7 +64,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config ffmpeg \
             libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev \
             libswscale-dev libswresample-dev zlib1g-dev autoconf automake libtool \
-            libfreetype-dev libfribidi-dev libharfbuzz-dev libfontconfig-dev libssl-dev libxml2-dev
+            libfreetype-dev libfribidi-dev libharfbuzz-dev libfontconfig-dev libssl-dev libxml2-dev \
+            dvdauthor genisoimage
           python3 scripts/patches.py fetch-pinned libass linux "$RUNNER_TEMP/libass-src"
           (cd "$RUNNER_TEMP/libass-src" && ./autogen.sh && \
             ./configure --prefix="$RUNNER_TEMP/deps" --libdir="$RUNNER_TEMP/deps/lib" --disable-static \
@@ -77,9 +78,20 @@ jobs:
             -Dvulkan=disabled -Dopengl=disabled -Dd3d11=disabled -Ddemos=false -Dtests=false
           ninja -C "$RUNNER_TEMP/libplacebo-build" install
           export PKG_CONFIG_PATH="$RUNNER_TEMP/deps/lib/pkgconfig"
+          # DVDs (0315, 0429, 0440), with the pins and the patch every engine has.
+          for lib in libdvdread libdvdnav; do
+            python3 scripts/patches.py fetch-pinned "$lib" apple "$RUNNER_TEMP/$lib-src"
+          done
+          meson setup "$RUNNER_TEMP/libdvdread-build" "$RUNNER_TEMP/libdvdread-src" --prefix="$RUNNER_TEMP/deps" \
+            --libdir=lib --default-library=static --buildtype=release -Dlibdvdcss=disabled -Denable_docs=false
+          ninja -C "$RUNNER_TEMP/libdvdread-build" install
+          meson setup "$RUNNER_TEMP/libdvdnav-build" "$RUNNER_TEMP/libdvdnav-src" --prefix="$RUNNER_TEMP/deps" \
+            --libdir=lib --default-library=static --buildtype=release -Denable_docs=false -Denable_examples=false
+          ninja -C "$RUNNER_TEMP/libdvdnav-build" install
           python3 scripts/patches.py fetch-pinned mpv linux "$RUNNER_TEMP/libmpv-src"
           meson setup "$RUNNER_TEMP/libmpv-build" "$RUNNER_TEMP/libmpv-src" \
-            --buildtype=release --auto-features=disabled -Dgl=disabled -Dlibmpv=true -Dcplayer=false
+            --buildtype=release --auto-features=disabled -Dgl=disabled -Dgpl=true -Ddvdnav=enabled \
+            -Dlibmpv=true -Dcplayer=false
           ninja -C "$RUNNER_TEMP/libmpv-build"
 
       - name: Test the demux cache writer with that libmpv
@@ -104,6 +116,13 @@ jobs:
           export MPV_LIBS="-L$RUNNER_TEMP/libmpv-build -lmpv -Wl,-rpath,$RUNNER_TEMP/libmpv-build -Wl,-rpath,$RUNNER_TEMP/deps/lib"
           bash scripts/test_disc_image_network.sh "$RUNNER_TEMP/libmpv-src"
           bash scripts/test_http_end_seek.sh "$RUNNER_TEMP/libmpv-src"
+
+      # 0440: a DVD whose end is read ahead plays to its last frame.
+      - name: Test a disc's end with that libmpv
+        run: |
+          export MPV_CFLAGS="-I$RUNNER_TEMP/libmpv-src/include"
+          export MPV_LIBS="-L$RUNNER_TEMP/libmpv-build -lmpv -Wl,-rpath,$RUNNER_TEMP/libmpv-build -Wl,-rpath,$RUNNER_TEMP/deps/lib"
+          bash scripts/test_disc_end.sh
 
       # Every nonempty (component, group) series must still apply cleanly to
       # the exact source tree versions.json pins for it, otherwise the next
