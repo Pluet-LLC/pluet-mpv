@@ -64,72 +64,72 @@
         "FFmpeg": {
           "frameworks": {
             "Libavcodec": {
-              "asset": "Libavcodec-24eb1de92b17.xcframework.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "a7c7342325826acf4cb8b8a647de9ca07443cb3b57989f4e660a5e884404ffc2"
+              "asset": "Libavcodec-e16ff3c56bfe.xcframework.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "7bdfe1fa8a8b1a37f2baffc2ec7ac2bb931d94803900895a1fbc975bd27a577d"
             },
             "Libavdevice": {
-              "asset": "Libavdevice-24eb1de92b17.xcframework.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "9b4babf9a3e7d573415b4044d9c1715ac276ca8655dc011101c2b25375976824"
+              "asset": "Libavdevice-e16ff3c56bfe.xcframework.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "2dd0062c0f79d9c3e5c5667f5364fba5dd7277fc9171c9947305e6a7450c9f67"
             },
             "Libavfilter": {
-              "asset": "Libavfilter-24eb1de92b17.xcframework.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "6974c3056540ae344584031dc620a338abc81ea78f8bc838582f61532b10eae8"
+              "asset": "Libavfilter-e16ff3c56bfe.xcframework.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "831c3973643a17bb534aaecac2b39a37ef043be96e6761132dd5d05fbb1b9dc1"
             },
             "Libavformat": {
-              "asset": "Libavformat-24eb1de92b17.xcframework.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "404699539a4e033795c098f00f518172a1aa8d4b6948f55e51003cb383ebf64b"
+              "asset": "Libavformat-e16ff3c56bfe.xcframework.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "b4fd2c812535c52f766a574730789b7d17cc8a47ca24a609833be08335a79b09"
             },
             "Libavutil": {
-              "asset": "Libavutil-24eb1de92b17.xcframework.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "c3e27d05b01afda6803228d38fd9fadad9a0aecbd09da0e074a5e4053e251e96"
+              "asset": "Libavutil-e16ff3c56bfe.xcframework.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "d4629b80a40baf43ebe5ab551d0af9b37244b0f5bfed5d1ef906f730f2218763"
             },
             "Libswresample": {
-              "asset": "Libswresample-24eb1de92b17.xcframework.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "3c645c4fd61acdcbbb521b557fc8a2b85a5202084eca6a389539800788796c2a"
+              "asset": "Libswresample-e16ff3c56bfe.xcframework.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "a444db93429235ce98e9116b0a5933b2a572b904fb4a1c68043b29fe1445684c"
             },
             "Libswscale": {
-              "asset": "Libswscale-24eb1de92b17.xcframework.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "a783c63a8c417194fd81541cce7e7d5c802d74afcd3f4863f1fd60543bf401c2"
+              "asset": "Libswscale-e16ff3c56bfe.xcframework.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "b2b6291740bbeef6eec0f6eb635bb6cec575665c81746bbfb47a902a21415885"
             }
           },
-          "key": "24eb1de92b17",
+          "key": "e16ff3c56bfe",
           "prebuilt": {
             "ios": {
-              "asset": "FFmpeg-all-24eb1de92b17-ios.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "d2c67b74a20fc58d3e3cf39dcbd231117e64bc1dc4c5dfa47544ed10e0de1a94"
+              "asset": "FFmpeg-all-e16ff3c56bfe-ios.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "ee7037a736821ad75987243ece95503c85f34d84b5603612b7d3e440b661fa5d"
             },
             "isimulator": {
-              "asset": "FFmpeg-all-24eb1de92b17-isimulator.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "74bbe99ace4b31ae92d026d288ce0af253d8be09e66378b0f558c889e4194a6e"
+              "asset": "FFmpeg-all-e16ff3c56bfe-isimulator.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "ec108a5b5ae967666f0d04b2ea1d18b01aa07e1197660313ec16769c59b1e3b4"
             },
             "maccatalyst": {
-              "asset": "FFmpeg-all-24eb1de92b17-maccatalyst.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "4021e7e4f49b689d82e5a93f2cb5273282bbd5bd8df83c316cd47844fdcfda3f"
+              "asset": "FFmpeg-all-e16ff3c56bfe-maccatalyst.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "ccee1217108b2ffcc2b5387b13bf7e18483f8f7ec6d266c07cd3c46738c4eb11"
             },
             "macos": {
-              "asset": "FFmpeg-all-24eb1de92b17-macos.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "a21ffb7d4d2c40cf2ba5c1f872f9140ca5e3d40276735f22f3145516f6580679"
+              "asset": "FFmpeg-all-e16ff3c56bfe-macos.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "aeb36122a220c92aa99b8895fcb83ee0d8361cd288da1db8fc66f0816305fa12"
             },
             "tvos": {
-              "asset": "FFmpeg-all-24eb1de92b17-tvos.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "8763b62d728cc6c5c9ebc15b6e1dc0a53ebf38000c7bc5c3e77c4a8934276116"
+              "asset": "FFmpeg-all-e16ff3c56bfe-tvos.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "79fe1406438c1034a93392ef947ef3075cf325b6e737110febcb838b271d8d54"
             },
             "tvsimulator": {
-              "asset": "FFmpeg-all-24eb1de92b17-tvsimulator.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-bd38c5d1d152",
-              "checksum": "7865207cb57703089df57f9735ebe2d7678869a45e4921e026693adc580bbcff"
+              "asset": "FFmpeg-all-e16ff3c56bfe-tvsimulator.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "e480368ecc09550a7793040eb868bc0a4f4ee68da72c8f1211ea53b1bf0d073f"
             }
           }
         },
@@ -178,42 +178,42 @@
         "libmpv": {
           "frameworks": {
             "Libmpv": {
-              "asset": "Libmpv-75ff9306d6b6.xcframework.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-dbb030f5e69f",
-              "checksum": "4501989f7f268771a8da1703244ca1b12f2dfe56ab3b170bd06d6f14cb7c43af"
+              "asset": "Libmpv-e9bea0eae9b0.xcframework.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "af22976406db15111418cd97811d7a6257c6929b906084608e3703cf41bd97e9"
             }
           },
-          "key": "75ff9306d6b6",
+          "key": "e9bea0eae9b0",
           "prebuilt": {
             "ios": {
-              "asset": "libmpv-all-75ff9306d6b6-ios.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-dbb030f5e69f",
-              "checksum": "6e0cfd0063fcaff3db7e218e00990d2f2c5d6e5896da509663d41f5837186215"
+              "asset": "libmpv-all-e9bea0eae9b0-ios.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "c1ea4871e4d6dc9da47b44a2b5852440c37544b5eb4053cce927c3701b0eb0d5"
             },
             "isimulator": {
-              "asset": "libmpv-all-75ff9306d6b6-isimulator.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-dbb030f5e69f",
-              "checksum": "8396dfc538809dbd3f58edb7048545f13df26ff64c87089d1ad18ac4c5142c26"
+              "asset": "libmpv-all-e9bea0eae9b0-isimulator.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "f637905238a90468bb5970937ff530d8b5560b4ae0278054d30c51323f5fa0b9"
             },
             "maccatalyst": {
-              "asset": "libmpv-all-75ff9306d6b6-maccatalyst.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-dbb030f5e69f",
-              "checksum": "3528a32537ebc7a2750d3eb13c15ebb44294d27d4468fc86f95591bd7a7584dd"
+              "asset": "libmpv-all-e9bea0eae9b0-maccatalyst.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "e344417964de3a3c836620914a992a338c34d2a0651981201946e86d3656a0e0"
             },
             "macos": {
-              "asset": "libmpv-all-75ff9306d6b6-macos.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-dbb030f5e69f",
-              "checksum": "f8271122c37aa48398955514ff3cb2d7e310b9d529576018033775a0d57834f5"
+              "asset": "libmpv-all-e9bea0eae9b0-macos.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "b316fafd693ef7d9345ec422055b568607193d9bf25048716535b86324373270"
             },
             "tvos": {
-              "asset": "libmpv-all-75ff9306d6b6-tvos.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-dbb030f5e69f",
-              "checksum": "37a3f0c2e0fa36498a03d0da09426f81e36e3dbdbf0a6f7a233b9b08c1781544"
+              "asset": "libmpv-all-e9bea0eae9b0-tvos.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "bb6c436a853c5e62969e6fa3fc490a16b7ebc14389fa52137d879126a9c79ce4"
             },
             "tvsimulator": {
-              "asset": "libmpv-all-75ff9306d6b6-tvsimulator.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-dbb030f5e69f",
-              "checksum": "16e72edbd75473140afaad3ddea90aba24a14eeb7bbb90053bc195f7ba04819f"
+              "asset": "libmpv-all-e9bea0eae9b0-tvsimulator.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
+              "checksum": "6807f60cd9a6f82d79af9d159c6cf9c7c1a08050568cb993a89181a5fd1623e4"
             }
           }
         }
