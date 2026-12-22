@@ -264,3 +264,6 @@
 # The track says that it has no audio objects (0336, 0435), so an app can tell
 # an output that turned it down on purpose from one that failed.
 0437-command-no-audio-objects-of-a-track.patch
+# A subtitle handed to its layer after its time is shown all the same, the
+# first after a start or a skip too (test_avf_osd_late.sh).
+0441-avfoundation-a-subtitle-handed-over-late-is-shown.patch

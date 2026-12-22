@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:00:00 +0000
+Subject: [PATCH] avfoundation: a subtitle handed over late is shown
+
+The first subtitle after a start or a skip could stay away for as long as it
+was meant to be on screen, picture subtitles above all; a pause showed it, and
+the next line was there.
+
+The layer the subtitles are on drops a sample stamped before the one it shows.
+Mostly that is the subtitle before, so a line handed over after its time (a
+large picture took long to draw, the machine was busy, the frame was late)
+still shows. But a clear picture shown at once goes before the first line
+(0309) and after a skip, stamped with the clock of that moment; a late line
+after it was the older of the two and was dropped, and nothing handed it over
+again until something changed.
+
+A sample whose time has passed is now marked to be shown at once, which is
+what its time asks for. The first line needs no clear before it then.
+
+Test: scripts/test_avf_osd_late.sh (new).
+---
+ video/out/vo_avfoundation.m | 48 +++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 38 insertions(+), 10 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 9a285bb..aa32d83 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -8584,6 +8584,18 @@ static CVPixelBufferRef render_subtitle_list_pixel_buffer(struct vo *vo,
+ // Wrap the overlay buffer pixbuf (not consumed) in a sample buffer, in the
+ // OSD's colour (osd_color). An immediate sample is shown as soon as it
+ // arrives instead of at pts on the layer's timebase.
++// The layer shows buf as soon as it has it, whatever its time.
++static void mark_show_at_once(CMSampleBufferRef buf)
++{
++    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(buf, true);
++    if (attachments && CFArrayGetCount(attachments) > 0) {
++        CFMutableDictionaryRef dict =
++            (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
++        CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately,
++                             kCFBooleanTrue);
++    }
++}
++
+ static CMSampleBufferRef create_image_sample_buffer(struct vo *vo,
+                                                     CVPixelBufferRef pixbuf,
+                                                     int64_t pts_ns,
+@@ -8612,15 +8624,8 @@ static CMSampleBufferRef create_image_sample_buffer(struct vo *vo,
+         return NULL;
+     }
+ 
+-    if (immediate) {
+-        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(buf, true);
+-        if (attachments && CFArrayGetCount(attachments) > 0) {
+-            CFMutableDictionaryRef dict =
+-                (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+-            CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately,
+-                                 kCFBooleanTrue);
+-        }
+-    }
++    if (immediate)
++        mark_show_at_once(buf);
+ 
+     return buf;
+ }
+@@ -10929,11 +10934,34 @@ static void report_osd_perf(struct vo *vo)
+ }
+ 
+ // Hand the frame's OSD sample to its layer, with the window's counts.
++// Whether the OSD sample's time is over already (the layers' clock has passed
++// it), as when a large picture subtitle took long to draw or the frame was
++// late: then it is marked to be shown at once.
++//
++// A layer drops a sample stamped before the one it shows. Mostly that is the
++// subtitle before, and a late one still shows, late. But a clear shown at once
++// (before the first subtitle, prime_osd_layer(); after a seek,
++// clear_osd_layer()) is stamped with the clock of its moment: the first
++// subtitle after it, handed over late, was older than the clear and was never
++// shown, until a pause drew it again or the next line came.
++static bool osd_sample_due(struct priv *p, CMSampleBufferRef buf)
++{
++    if (!buf || !p->timebase)
++        return false;
++    if (cm_time_to_ns(CMSampleBufferGetPresentationTimeStamp(buf)) > layer_time_ns(p))
++        return false;
++    mark_show_at_once(buf);
++    return true;
++}
++
+ static bool flip_enqueue_osd(struct vo *vo, CMSampleBufferRef osd_buf,
+                              bool osd_buf_has_subtitle)
+ {
+     struct priv *p = vo->priv;
+-    if (osd_buf_has_subtitle)
++    bool due = osd_sample_due(p, osd_buf);
++    // (One that is due needs no clear before it: a layer's first image shows
++    // at once, which is its time.)
++    if (osd_buf_has_subtitle && !due)
+         prime_osd_layer(vo);
+     int64_t t = mp_time_ns();
+     bool osd_enqueued = enqueue_osd_sample(vo, osd_buf);
+-- 
+2.54.0
+
