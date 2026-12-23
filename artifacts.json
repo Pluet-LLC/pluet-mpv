@@ -178,42 +178,42 @@
         "libmpv": {
           "frameworks": {
             "Libmpv": {
-              "asset": "Libmpv-e9bea0eae9b0.xcframework.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
-              "checksum": "af22976406db15111418cd97811d7a6257c6929b906084608e3703cf41bd97e9"
+              "asset": "Libmpv-d1b17161dc68.xcframework.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d6120981ecfe",
+              "checksum": "4025e05f84f0736255c19c8bf250a16c752f631e5225da65699f918fa83c2ef8"
             }
           },
-          "key": "e9bea0eae9b0",
+          "key": "d1b17161dc68",
           "prebuilt": {
             "ios": {
-              "asset": "libmpv-all-e9bea0eae9b0-ios.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
-              "checksum": "c1ea4871e4d6dc9da47b44a2b5852440c37544b5eb4053cce927c3701b0eb0d5"
+              "asset": "libmpv-all-d1b17161dc68-ios.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d6120981ecfe",
+              "checksum": "28bd1a60e458b04b9ce72f09d5f7cd189efcde1da349f54aaec25943f0b9988b"
             },
             "isimulator": {
-              "asset": "libmpv-all-e9bea0eae9b0-isimulator.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
-              "checksum": "f637905238a90468bb5970937ff530d8b5560b4ae0278054d30c51323f5fa0b9"
+              "asset": "libmpv-all-d1b17161dc68-isimulator.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d6120981ecfe",
+              "checksum": "251f4c80feb8ad87eb2e27b6f4a127511631f1125c822c3a82d2b38c194d5e63"
             },
             "maccatalyst": {
-              "asset": "libmpv-all-e9bea0eae9b0-maccatalyst.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
-              "checksum": "e344417964de3a3c836620914a992a338c34d2a0651981201946e86d3656a0e0"
+              "asset": "libmpv-all-d1b17161dc68-maccatalyst.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d6120981ecfe",
+              "checksum": "47035df384bb8169a7a8cb5ca12c43ff44fe151bcf481fd0af576cae9eb295ee"
             },
             "macos": {
-              "asset": "libmpv-all-e9bea0eae9b0-macos.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
-              "checksum": "b316fafd693ef7d9345ec422055b568607193d9bf25048716535b86324373270"
+              "asset": "libmpv-all-d1b17161dc68-macos.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d6120981ecfe",
+              "checksum": "0721d40a3d77696fd2d1d57aabf2cce9d85f3d107720348af93011c7f838ced4"
             },
             "tvos": {
-              "asset": "libmpv-all-e9bea0eae9b0-tvos.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
-              "checksum": "bb6c436a853c5e62969e6fa3fc490a16b7ebc14389fa52137d879126a9c79ce4"
+              "asset": "libmpv-all-d1b17161dc68-tvos.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d6120981ecfe",
+              "checksum": "7012f707b4ce1fbea5204f2171f587f8cb2d07bec05e7b54d250fbc031ae4660"
             },
             "tvsimulator": {
-              "asset": "libmpv-all-e9bea0eae9b0-tvsimulator.zip",
-              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-6b0c24f74313",
-              "checksum": "6807f60cd9a6f82d79af9d159c6cf9c7c1a08050568cb993a89181a5fd1623e4"
+              "asset": "libmpv-all-d1b17161dc68-tvsimulator.zip",
+              "assetBase": "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d6120981ecfe",
+              "checksum": "f309734d23351fec78221a162aae017f457510bb46783ca25d47298110ae8638"
             }
           }
         }
