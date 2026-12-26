@@ -213,8 +213,8 @@ let package = Package(
 
         .binaryTarget(
             name: "Libmpv",
-            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-d6120981ecfe/Libmpv-d1b17161dc68.xcframework.zip",
-            checksum: "4025e05f84f0736255c19c8bf250a16c752f631e5225da65699f918fa83c2ef8"
+            url: "https://github.com/Pluet-LLC/pluet-mpv/releases/download/binaries-e9f548c113fa/Libmpv-05bf3ca9ee96.xcframework.zip",
+            checksum: "e37cfbf41506975b46c73c076b90b3bd814737c9a17d1de679296b8af0171c78"
         ),
 
         .binaryTarget(
