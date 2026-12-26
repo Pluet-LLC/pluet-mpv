@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 19:00:00 +0000
+Subject: [PATCH] avfoundation: subtitles move for as long as a pause lasts
+
+In host mode (Apple TV), a subtitle moved, resized or changed while paused
+could stay as it was: moved up for the controls it did not come down again and
+lay over whatever was shown there.
+
+A paused redraw handed the picture on screen over again, together with its
+subtitles. A layer whose clock stands lets go of nothing, so after a few of
+those it takes no more; the redraw was then given up as a dropped frame, its
+subtitles with it, and each one waited 100 ms for it first.
+
+The picture on screen is no longer handed over again when only the subtitles
+are redrawn: it stays, unless the layer was flushed or failed, how pictures
+are made changed, or they are made for each redraw (zoom, shaders, the OSD in
+the video). And where the layer does not take a picture, the subtitles go to
+their own layer all the same, which is emptied first when it is full (it keeps
+what it shows).
+
+A redraw's subtitles that were drawn too late for it were also stamped after
+the frames queued behind the pause and so not seen before the resume. They are
+for the picture on screen and are shown there; a queued frame's own still come
+with that frame.
+
+Test: scripts/test_avf_paused_osd.sh, scripts/test_avf_host_clock.sh.
+---
+ video/out/vo_avfoundation.m | 73 +++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 68 insertions(+), 5 deletions(-)
+
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 2d77a02..95904ba 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -2647,6 +2647,19 @@ static int avf_host_frame_picture(enum avf_host_frame kind, bool replay, bool le
+     return left_out && have_sent ? AVF_HOST_PICTURE_SENT : AVF_HOST_PICTURE_OWN;
+ }
+ 
++// Whether a frame goes without its picture: a redraw while the clock stands,
++// of the picture that is on screen (picture: avf_host_frame_picture()'s) with
++// nothing about it to change (due: the layer was flushed, or how pictures are
++// made changed, since the last one was handed over; made: pictures are not
++// handed over as they come, but zoomed, shaded or with the OSD in them). The
++// subtitles are all there is to show then. A layer whose clock stands lets go
++// of nothing it was given, and after a few of the same picture again it takes
++// no more.
++static bool avf_host_picture_stays(bool stopped, int picture, bool due, bool made)
++{
++    return stopped && picture == AVF_HOST_PICTURE_SHOWN && !due && !made;
++}
++
+ // A frame shown at once (a seek or a frame step while paused, a redraw) has
+ // no time to be ready by. A flush leaves a layer refusing samples for a
+ // moment, and such a frame was given up 4 ms before a time it does not have:
+@@ -3037,6 +3050,13 @@ @implementation AVFOsdLook
+     // It is a redraw while the media clock stands: its subtitles go to the
+     // OSD layer at once (flip_paused_osd()).
+     bool next_osd_at_once;
++    // Host mode, a redraw while the clock stands: its subtitles go to the OSD
++    // layer whether or not the video layer takes the picture, which is left
++    // out where it would be the one on screen (avf_host_picture_stays()).
++    bool next_osd_alone;
++    bool next_picture_stays;
++    // The picture on screen has to be handed over again.
++    bool picture_due;
+     // The last frame drawn was a frame step's: a pause shows it.
+     bool host_step_pending;
+     // The frame a skip left out last (vo_frame.frame_id; 0: none).
+@@ -3195,6 +3215,7 @@ @implementation AVFOsdLook
+     // result that arrived after it (ahead_present_late).
+     struct mp_image *ahead_shown_image;      // VO thread
+     bool ahead_replay;                       // VO thread: redraw, no request
++    bool ahead_replay_frame;                 // ... of a frame's own subtitles
+     atomic_bool ahead_paused;                // mirrors ahead.paused
+     atomic_bool ahead_late_result;           // render thread -> VO thread
+     struct {
+@@ -6023,6 +6044,7 @@ static void recover_display_layer(struct vo *vo, const char *reason, bool force)
+     rate_switch_cancel(p);
+     p->timebase_anchor_valid = false;
+     p->osd_change_id = 0;
++    p->picture_due = true;
+     // The flush took the frames that were queued, and a layer that came back
+     // from a failure (or from the background) may show nothing: while playing
+     // the next frame fills it, while paused nothing would until the viewer
+@@ -6456,6 +6478,7 @@ static void update_avfoundation_options(struct vo *vo)
+         return;
+ 
+     if (composite_changed) {
++        p->picture_due = true;
+         MP_VERBOSE(vo, "OSD compositing updated: composite_osd: %s, "
+                    "pip_composite_osd: %s\n",
+                    p->opts->composite_osd ? "yes" : "no",
+@@ -6493,6 +6516,7 @@ static void update_shader_options(struct vo *vo)
+ 
+     p->shaders_dirty = true;
+     p->shaders_failed = false;
++    p->picture_due = true;
+     if (p->shaders_loaded || shaders_configured(p))
+         vo->want_redraw = true;
+ }
+@@ -9911,6 +9935,9 @@ static void ahead_present_late(struct vo *vo)
+     mp_mutex_lock(&s->lock);
+     struct osd_result *head = osd_result_head(&s->results);
+     bool ready = s->paused && head && (!head->seq || head->release.seq == head->seq);
++    // A redraw's own (no frame's) are for the picture on screen: put after the
++    // frames that are queued behind it they were not seen before the resume.
++    bool of_frame = head && head->seq;
+     mp_mutex_unlock(&s->lock);
+     if (!ready)
+         return;
+@@ -9924,9 +9951,10 @@ static void ahead_present_late(struct vo *vo)
+         .frames = {p->ahead_shown_image},
+     };
+     p->ahead_replay = true;
++    p->ahead_replay_frame = of_frame;
+     if (draw_frame(vo, &frame))
+         flip_page(vo);
+-    p->ahead_replay = false;
++    p->ahead_replay = p->ahead_replay_frame = false;
+ }
+ 
+ static void report_ahead_perf(struct vo *vo)
+@@ -10904,6 +10932,7 @@ static bool enqueue_video_sample(struct vo *vo, CMSampleBufferRef buf)
+ 
+     sample_buffer_renderer_enqueue(p->displayLayer, buf);
+     p->last_video_enqueue_ns = mp_time_ns();
++    p->picture_due = false;
+     if (p->presentation_host) {
+         host_ring_push(p, p->next_image,
+                        cm_time_to_ns(CMSampleBufferGetPresentationTimeStamp(buf)), buf);
+@@ -11121,6 +11150,23 @@ static bool flip_enqueue_osd(struct vo *vo, CMSampleBufferRef osd_buf,
+     return osd_enqueued;
+ }
+ 
++// The subtitles of a redraw while host mode's clock stands, stamped where it
++// stands. An OSD layer that takes no more is emptied first (it keeps the
++// image it shows). A subtitle change it had queued, for a frame behind the one
++// on screen, comes again with the first frame after the resume: what was
++// rendered last is this redraw's.
++static bool flip_stopped_osd(struct vo *vo, CMSampleBufferRef osd_buf,
++                             bool osd_buf_has_subtitle)
++{
++    struct priv *p = vo->priv;
++    if (p->osdLayer && !sample_buffer_renderer_is_ready(p->osdLayer)) {
++        sample_buffer_renderer_flush(p->osdLayer);
++        if (!sample_buffer_renderer_is_ready(p->osdLayer))
++            wait_for_renderer_ready(p, p->osdLayer, mp_time_ns() + MP_TIME_MS_TO_NS(4));
++    }
++    return flip_enqueue_osd(vo, osd_buf, osd_buf_has_subtitle);
++}
++
+ static void flip_page(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+@@ -11180,7 +11226,8 @@ static void flip_page(struct vo *vo)
+         // (update_osd_color; upstream 0052); the order they are enqueued in
+         // is unchanged.
+         int64_t t = mp_time_ns();
+-        CMSampleBufferRef video_buf = create_video_sample_buffer(vo, p->next_image);
++        CMSampleBufferRef video_buf = p->next_picture_stays
++            ? NULL : create_video_sample_buffer(vo, p->next_image);
+         p->perf.video_sample_ns += mp_time_ns() - t;
+         if (p->rec_cur)
+             p->rec_cur->make_us = (int32_t)((mp_time_ns() - t) / 1000);
+@@ -11242,6 +11289,10 @@ static void flip_page(struct vo *vo)
+             handed = true;
+         }
+         sent = handed;
++        // The picture stays, or the layer did not take it: the subtitles are
++        // shown over the one on screen all the same.
++        if (!handed && osd_buf && !osd_sent_ahead && p->next_osd_alone)
++            osd_enqueued = flip_stopped_osd(vo, osd_buf, osd_buf_has_subtitle);
+         if (p->rec_cur && snapped) {
+             if (p->vsync_pace_until_ns) {
+                 p->rec_cur->wait_ms = (p->vsync_pace_until_ns - p->vsync_pace_planned_at_ns) / 1e6;
+@@ -11311,6 +11362,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+     p->next_host_stamp_valid = false;
+     p->next_untimed = false;
+     p->next_osd_at_once = false;
++    p->next_osd_alone = false;
++    p->next_picture_stays = false;
+     if (!frame->current || (frame->repeat && !frame->redraw)) {
+         p->next_pts = MP_NOPTS_VALUE;
+         p->next_present_host_ns = mp_time_ns();
+@@ -11335,10 +11388,19 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+         }
+         host_kind = avf_host_frame_kind(&p->host_clock, host_frame.pts > 0,
+                                         host_frame.redraw, host_frame.still,
+-                                        p->ahead_replay);
++                                        p->ahead_replay_frame);
+         int shown = host_ring_shown(p);
+-        switch (avf_host_frame_picture(host_kind, p->ahead_replay, left_out, shown >= 0,
+-                                       p->host_ring_n > 0)) {
++        int picture = avf_host_frame_picture(host_kind, p->ahead_replay_frame, left_out,
++                                             shown >= 0, p->host_ring_n > 0);
++        bool made = !should_use_inline_osd_layer(p) || should_apply_video_geometry(vo) ||
++                    p->applied_geometry_last_frame || p->shaders_loaded ||
++                    shaders_configured(p);
++        p->next_osd_alone = p->host_clock.stopped && host_kind == AVF_HOST_SCREEN;
++        // (A layer that failed is only looked after as a picture goes to it.)
++        bool due = p->picture_due || display_layer_needs_recovery(p->displayLayer);
++        p->next_picture_stays = avf_host_picture_stays(p->host_clock.stopped, picture,
++                                                       due, made);
++        switch (picture) {
+         case AVF_HOST_PICTURE_SHOWN:
+             host_frame.current = p->host_ring[shown].img;
+             break;
+@@ -11710,6 +11772,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
+             ahead_present_late(vo);
+         return VO_TRUE;
+     case VOCTRL_VO_OPTS_CHANGED:
++        p->picture_due = true;
+         update_avfoundation_options(vo);
+         clear_subtitle_cache(p);
+         sync_osd_layer_frame(vo);

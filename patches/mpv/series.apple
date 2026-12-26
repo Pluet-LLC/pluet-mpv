@@ -268,3 +268,7 @@
 # first after a start or a skip too, which is looked for on the layer
 # (test_avf_osd_late.sh).
 0441-avfoundation-a-subtitle-handed-over-late-is-shown.patch
+# Subtitles changed while paused in host mode: the picture on screen is not
+# handed over again, and a full layer loses no change
+# (test_avf_paused_osd.sh, test_avf_host_clock.sh).
+0442-avfoundation-subtitles-move-for-as-long-as-a-pause-lasts.patch

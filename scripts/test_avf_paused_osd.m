@@ -5,7 +5,9 @@
 // whose clock stands at T does not show a second sample stamped T, so a
 // paused redraw's subtitles must replace what the layer holds and be shown at
 // once, also when the layer is slow to take samples after the flush; when
-// nothing changed, the layer must be left alone.
+// nothing changed, the layer must be left alone. And host mode's
+// flip_stopped_osd() (0442): a layer whose clock stands keeps every sample it
+// was given and at some point takes no more; the subtitles must still arrive.
 #import <Foundation/Foundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -16,6 +18,7 @@
 @public
     int queued[16], n, flushes, refuse, waits;
     bool not_ready_after_flush, not_ready;
+    int room;   // host mode: what it still takes before it is full (0: any)
 }
 @end
 @implementation AVSampleBufferDisplayLayer
@@ -52,7 +55,14 @@ static bool enqueue_osd_sample(struct vo *vo, CMSampleBufferRef b)
         return false;
     }
     l->queued[l->n++] = (int)(intptr_t)b;
+    if (l->room && l->n >= l->room)
+        l->not_ready = true;
     return true;
+}
+static bool flip_enqueue_osd(struct vo *vo, CMSampleBufferRef b, bool has_subtitle)
+{
+    (void)has_subtitle;
+    return !vo->priv->osdLayer->not_ready && enqueue_osd_sample(vo, b);
 }
 #define CVPixelBufferRetain(b) (b)
 #define CVPixelBufferRelease(b) ((void)0)
@@ -133,6 +143,23 @@ int main(void)
         flushes = l->flushes;
         clear_osd_layer(&vo);
         check(l->flushes == flushes + 1 && l->n == 0, "a clean layer is only flushed");
+
+        // Host mode, the clock standing: more changes than the layer has room for.
+        l->room = 4;
+        flushes = l->flushes;
+        int shown = 0;
+        for (int line = 1; line <= 40; line++) {
+            if (flip_stopped_osd(&vo, (CMSampleBufferRef)(intptr_t)line, true) &&
+                l->queued[l->n - 1] == line)
+                shown++;
+            if (line == 3)
+                check(l->flushes == flushes, "a layer with room is not emptied");
+        }
+        check(shown == 40, "every change of a long pause reaches the OSD layer");
+        l->not_ready_after_flush = true;
+        l->waits = 0;
+        check(flip_stopped_osd(&vo, (CMSampleBufferRef)(intptr_t)41, true) && l->waits == 1,
+              "also when it is slow after it was emptied");
     }
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);

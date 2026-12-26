@@ -885,6 +885,16 @@ int main(void)
               avf_host_frame_picture(AVF_HOST_SCREEN, false, false, false, false) ==
                   AVF_HOST_PICTURE_OWN,
               "with nothing sent yet a frame is drawn as itself");
+        // The picture on screen is not handed over again (patch 0442).
+        check(avf_host_picture_stays(true, AVF_HOST_PICTURE_SHOWN, false, false),
+              "a redraw while the clock stands leaves the picture where it is");
+        check(!avf_host_picture_stays(false, AVF_HOST_PICTURE_SHOWN, false, false) &&
+              !avf_host_picture_stays(true, AVF_HOST_PICTURE_OWN, false, false) &&
+              !avf_host_picture_stays(true, AVF_HOST_PICTURE_SENT, false, false),
+              "any other picture is handed over");
+        check(!avf_host_picture_stays(true, AVF_HOST_PICTURE_SHOWN, true, false) &&
+              !avf_host_picture_stays(true, AVF_HOST_PICTURE_SHOWN, false, true),
+              "and one the layer lost, or that is made for each redraw");
     }
 
     // The frame on screen among those handed over.

@@ -27,7 +27,7 @@ static void __attribute__((format(printf, 2, 3))) MP_WARN(struct vo *vo, const c
 struct priv {
     AVSampleBufferDisplayLayer *displayLayer, *osdLayer;
     int64_t last_display_recovery_ns, last_not_ready_drop_ns, last_video_enqueue_ns, osd_change_id;
-    bool monotonic_told, timebase_anchor_valid, osd_needs_enqueue, osd_layer_dirty, presentation_host,
+    bool monotonic_told, timebase_anchor_valid, picture_due, osd_needs_enqueue, osd_layer_dirty, presentation_host,
          playback_paused;
     int not_ready_drop_count;
     CMTimebaseRef timebase;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compile vo_avfoundation's hand-over of a paused redraw's subtitles (patch
-# 0424) VERBATIM from the final Apple series, with the OSD layer replaced by a
+# 0424, media mode; 0442, host mode) VERBATIM from the final Apple series, with the OSD layer replaced by a
 # queue (see test_avf_paused_osd.m). Needs macOS. Pass an already-patched mpv
 # tree for offline use; otherwise fetch and patch the pinned source.
 set -euo pipefail
@@ -17,7 +17,7 @@ if [[ -z "$source_dir" ]]; then
 fi
 
 vo="$source_dir/video/out/vo_avfoundation.m"
-for fn in osd_layer_take_at_once clear_osd_layer flip_paused_osd; do
+for fn in osd_layer_take_at_once clear_osd_layer flip_paused_osd flip_stopped_osd; do
     python3 "$root/scripts/extract.py" symbol "$vo" "$workdir/avf_paused_osd.inc" --append --fn "$fn"
 done
 
