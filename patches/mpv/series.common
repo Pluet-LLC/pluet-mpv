@@ -266,3 +266,8 @@
 # A disc's title ends when its picture does, not when the reader is through
 # it; a menu after the film is its end (test_disc_end.sh).
 0440-player-a-disc-s-title-ends-when-its-picture-does.patch
+# Packets that follow one another in the cache file are one entry in memory, so
+# TrueHD's 1200 a second no longer fill the limits long before the file is
+# full; the file's limit can change, and keeps a share for seeking back
+# (test_demux_runs.sh).
+0449-demux-packets-in-the-cache-file-are-kept-together.patch

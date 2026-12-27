@@ -18,7 +18,8 @@ fi
 E="$root/scripts/extract.py"
 demux="$source_dir/demux/demux.c"
 python3 "$E" type "$demux" "$workdir/demux_refresh_types.inc" --name demux_queue --name demux_stream
-python3 "$E" symbol "$demux" "$workdir/demux_refresh.inc" --fn clear_queue --return void
+python3 "$E" symbol "$demux" "$workdir/demux_refresh.inc" --fn set_reader_head --return void
+python3 "$E" symbol "$demux" "$workdir/demux_refresh.inc" --append --fn clear_queue --return void
 python3 "$E" symbol "$demux" "$workdir/demux_refresh.inc" --append --fn add_packet_locked --return void
 # mpv builds its own sources without -Wsign-compare.
 cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function \

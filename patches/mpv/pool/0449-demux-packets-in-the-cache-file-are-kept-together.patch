@@ -1,0 +1,918 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 04:00:00 +0000
+Subject: [PATCH] demux: packets in the cache file are kept together
+
+With --cache-on-disk what is left in memory is a demux_packet for each packet,
+some 300 bytes. TrueHD has 1200 packets a second, so a minute of it took 20 MiB:
+the limits on memory were reached after some minutes and the file, however large
+it might get, stayed mostly empty.
+
+Packets that follow one another in a stream and are in the file are now one
+entry of its queue: the first one's demux_packet, and 8 bytes for each of the
+rest (where it is and its size). Their attributes are in the file with them. At
+most 256 are kept together, of sound no more than a quarter second and of a
+picture nothing past the next keyframe, so what is pruned, and where a seek in
+the cache begins, stays as fine as it was. The reader takes them one by one. A
+minute of TrueHD: 0.8 MiB (20.2 before). Backward playback goes packet by packet
+and reads what was kept together again.
+
+--cache-on-disk-back-bytes is what of the file is for seeking back when it is
+full (0426 pruned all that had played before it stopped reading, or nothing).
+--cache-on-disk-max-bytes can be changed while the file is in use: a file whose
+storage gets full stops growing where it is.
+
+The demuxer thread sleeps when it has read all it may, and saw a change of its
+options only when a packet was taken next: paused, neither a longer read-ahead
+nor lower limits did anything. It is woken for them, and prunes at once.
+
+A packet that can't be read back from the file is skipped, not waited for.
+
+Test: scripts/test_demux_runs.sh (new), test_demux_cache_writer.sh,
+test_demux_rewind.sh, test_demux_refresh.sh, test_demux_stream_rewind.sh.
+---
+ DOCS/man/options.rst |  16 +-
+ demux/cache.c        |  63 +++++++-
+ demux/cache.h        |   3 +
+ demux/demux.c        | 415 ++++++++++++++++++++++++++++++++++++++++++++++-----
+ demux/demux.h        |   1 +
+ demux/packet.h       |   1 +
+ player/command.c     |   5 +-
+ 7 files changed, 462 insertions(+), 42 deletions(-)
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index e59d6d2..811141d 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -5797,7 +5797,8 @@ Cache
+ 
+     Note that packet metadata is still kept in memory. ``--demuxer-max-bytes``
+     and related options are applied to metadata *only*. The size of this
+-    metadata  varies, but 50 MB per hour of media is typical. The cache
++    metadata varies, but 5 MB per hour of media is typical (packets of a stream
++    that follow one another in the file are kept together). The cache
+     statistics will report this metadats size, instead of the size of the cache
+     file. If the metadata hits the size limits, the metadata is pruned (but not
+     the cache file).
+@@ -5854,8 +5855,17 @@ Cache
+     played is pruned to make room for the new, and with nothing behind left
+     nothing more is read ahead until some of it has played. ``--demuxer-max-bytes``
+     and related options still apply to what is in memory: the metadata of what
+-    is in the file, and the packets that could not be written to it. Read when
+-    the cache file is created. At least 4 MiB.
++    is in the file, and the packets that could not be written to it. At least
++    4 MiB.
++
++    Changed during playback, the file may grow to more, or stops growing at the
++    size it has if that is more than the new limit; it does not get smaller. A
++    file that was created without a limit stays without one.
++
++``--cache-on-disk-back-bytes=<bytesize>``
++    With ``--cache-on-disk-max-bytes``: how much of what has played is kept when
++    the file is full (default: 0), for seeking back. The rest is for what is
++    ahead. No more than half of the file.
+ 
+ ``--demuxer-cache-unlink-files=<immediate|whendone|no>``
+     Whether or when to unlink cache files (default: immediate). This affects
+diff --git a/demux/cache.c b/demux/cache.c
+index 75fd2a6..cd55879 100644
+--- a/demux/cache.c
++++ b/demux/cache.c
+@@ -42,6 +42,7 @@ struct demux_cache_opts {
+     char *cache_dir;
+     int unlink_files;
+     int64_t max_bytes;
++    int64_t back_bytes;
+ };
+ 
+ #define OPT_BASE_STRUCT struct demux_cache_opts
+@@ -54,6 +55,8 @@ const struct m_sub_options demux_cache_conf = {
+         },
+         {"cache-on-disk-max-bytes", OPT_BYTE_SIZE(max_bytes),
+             M_RANGE(0, 1LL << 50)},
++        {"cache-on-disk-back-bytes", OPT_BYTE_SIZE(back_bytes),
++            M_RANGE(0, 1LL << 50)},
+         {0}
+     },
+     .size = sizeof(struct demux_cache_opts),
+@@ -85,6 +88,7 @@ struct cache_seg {
+ struct demux_cache {
+     struct mp_log *log;
+     struct demux_packet_pool *packet_pool;
++    struct m_config_cache *opts_cache;
+     struct demux_cache_opts *opts;
+ 
+     char *filename;
+@@ -116,6 +120,11 @@ struct pkt_header {
+     uint32_t data_len;
+     uint32_t av_flags;
+     uint32_t num_sd;
++    // Pluet: the packet's own attributes, for one that is kept without a
++    // demux_packet of its own (demux.c, struct demux_packet_run).
++    uint32_t keyframe;
++    int64_t pos;
++    double pts, dts, duration;
+ };
+ 
+ struct sd_header {
+@@ -147,7 +156,8 @@ struct demux_cache *demux_cache_create(struct mpv_global *global,
+     struct demux_cache *cache = talloc_zero(NULL, struct demux_cache);
+     mp_mutex_init(&cache->lock);
+     talloc_set_destructor(cache, cache_destroy);
+-    cache->opts = mp_get_config_group(cache, global, &demux_cache_conf);
++    cache->opts_cache = m_config_cache_alloc(cache, global, &demux_cache_conf);
++    cache->opts = cache->opts_cache->opts;
+     cache->log = log;
+     cache->packet_pool = demux_packet_pool_get(global);
+     cache->fd = -1;
+@@ -299,6 +309,30 @@ void demux_cache_release(struct demux_cache *cache, uint64_t pos, size_t size)
+     mp_mutex_unlock(&cache->lock);
+ }
+ 
++// Pluet: --cache-on-disk-max-bytes changed while the file is in use. It can
++// grow to more, or stop growing at what it is; it never gets smaller.
++static void update_max(struct demux_cache *cache)
++{
++    if (!m_config_cache_update(cache->opts_cache) || !cache->max_slots)
++        return;
++    if (cache->opts->max_bytes > 0) {
++        int64_t slots = MPCLAMP(cache->opts->max_bytes / SEG_SIZE, 4, INT_MAX / 2);
++        cache->max_slots = MPMAX(slots, cache->num_slots);
++    }
++}
++
++// How much of what has played the file keeps when it is full
++// (--cache-on-disk-back-bytes), never more than half of it.
++uint64_t demux_cache_back_bytes(struct demux_cache *cache)
++{
++    mp_mutex_lock(&cache->lock);
++    uint64_t res = 0;
++    if (cache->max_slots)
++        res = MPMIN((uint64_t)cache->opts->back_bytes, cache->max_slots * SEG_SIZE / 2);
++    mp_mutex_unlock(&cache->lock);
++    return res;
++}
++
+ // With --cache-on-disk-max-bytes: whether packets have to be let go before
+ // the next ones can be written.
+ bool demux_cache_wants_room(struct demux_cache *cache)
+@@ -306,6 +340,7 @@ bool demux_cache_wants_room(struct demux_cache *cache)
+     if (!cache->max_slots)
+         return false;
+     mp_mutex_lock(&cache->lock);
++    update_max(cache);
+     uint64_t room = slots_left(cache) * SEG_SIZE;
+     if (open_seg(cache) < cache->segs_base + cache->num_segs)
+         room += SEG_SIZE - cache->write_pos % SEG_SIZE;
+@@ -441,6 +476,11 @@ int64_t demux_cache_write(struct demux_cache *cache, struct demux_packet *dp,
+         .data_len  = dp->len,
+         .av_flags = dp->avpacket->flags,
+         .num_sd = dp->avpacket->side_data_elems,
++        .keyframe = dp->keyframe,
++        .pos = dp->pos,
++        .pts = dp->pts,
++        .dts = dp->dts,
++        .duration = dp->duration,
+     };
+ 
+     if (!pos_io(cache, &hd, sizeof(hd), at, true))
+@@ -518,6 +558,26 @@ fail:
+     return -1;
+ }
+ 
++static void set_attribs(struct demux_packet *dp, struct pkt_header *hd)
++{
++    dp->keyframe = hd->keyframe;
++    dp->pos = hd->pos;
++    dp->pts = hd->pts;
++    dp->dts = hd->dts;
++    dp->duration = hd->duration;
++}
++
++// Only the attributes of the packet at [pos], as they were when it was written.
++bool demux_cache_read_attribs(struct demux_cache *cache, uint64_t pos,
++                              struct demux_packet *dp)
++{
++    struct pkt_header hd;
++    if (!pos_io(cache, &hd, sizeof(hd), pos, false))
++        return false;
++    set_attribs(dp, &hd);
++    return true;
++}
++
+ struct demux_packet *demux_cache_read(struct demux_cache *cache, uint64_t pos)
+ {
+     struct pkt_header hd;
+@@ -535,6 +595,7 @@ struct demux_packet *demux_cache_read(struct demux_cache *cache, uint64_t pos)
+     pos += dp->len;
+ 
+     dp->avpacket->flags = hd.av_flags;
++    set_attribs(dp, &hd);
+ 
+     for (uint32_t n = 0; n < hd.num_sd; n++) {
+         struct sd_header sd_hd;
+diff --git a/demux/cache.h b/demux/cache.h
+index a6e0ca3..0e7db5a 100644
+--- a/demux/cache.h
++++ b/demux/cache.h
+@@ -18,5 +18,8 @@ int64_t demux_cache_write(struct demux_cache *cache, struct demux_packet *pkt,
+ void demux_cache_hold(struct demux_cache *cache, uint64_t pos, size_t size);
+ void demux_cache_release(struct demux_cache *cache, uint64_t pos, size_t size);
+ bool demux_cache_wants_room(struct demux_cache *cache);
++uint64_t demux_cache_back_bytes(struct demux_cache *cache);
+ struct demux_packet *demux_cache_read(struct demux_cache *cache, uint64_t pos);
++bool demux_cache_read_attribs(struct demux_cache *cache, uint64_t pos,
++                              struct demux_packet *dp);
+ uint64_t demux_cache_get_size(struct demux_cache *cache);
+diff --git a/demux/demux.c b/demux/demux.c
+index 27a271a..cf49c6c 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -227,6 +227,8 @@ struct demux_internal {
+     struct demux_packet *cache_written;
+     int64_t cache_written_pos;
+     size_t cache_written_size;
++    int64_t cache_written_src_pos;  // its demux_packet.pos as written
++    bool has_runs;          // some packets are in a demux_packet_run
+ 
+     bool seek_forced;           // seekable only by --force-seekable
+ 
+@@ -462,6 +464,9 @@ struct demux_stream {
+     size_t last_br_bytes;   // summed packet sizes since last bitrate calculation
+     double bitrate;
+     struct demux_packet *reader_head;   // points at current decoder position
++                            // (set with set_reader_head())
++    int reader_sub;         // which packet of reader_head's run is next, 0:
++                            // reader_head itself
+     bool skip_to_keyframe;
+     bool attached_picture_added;
+     bool lazy_eof;          // last EOF returned to the reader was not the
+@@ -547,10 +552,106 @@ static uint64_t get_forward_file_bytes(struct demux_internal *in)
+     return bytes;
+ }
+ 
++// Pluet: packets in the cache file that follow one another in a stream are kept
++// as one queue entry: the first one's demux_packet, and this for the rest. What
++// is kept per packet is all the memory --cache-on-disk needs, and a demux_packet
++// of its own is about 300 bytes: with TrueHD's 1200 packets a second that filled
++// the memory's limits after minutes, long before the file was full.
++// The packets' attributes are in the file with them. Only a whole run can be
++// pruned, or be where a seek inside the cache begins, so sound's are short, and
++// a video's go no further than the next keyframe.
++struct run_packet {
++    uint32_t offset;        // in the cache file, from the first packet's
++    uint32_t size;
++};
++
++struct demux_packet_run {
++    int num, size;          // used and allocated in packets[]
++    // the last packet's
++    int64_t last_pos;
++    double last_pts, last_dts;
++    double min_ts, max_ts;  // of all in here
++    struct run_packet packets[];
++};
++
++#define RUN_MAX_PACKETS 256
++#define RUN_MAX_AUDIO_SECS 0.25
++
++static size_t run_alloc_size(int size)
++{
++    return sizeof(struct demux_packet_run) + size * sizeof(struct run_packet);
++}
++
++// How many packets the queue entry stands for.
++static int entry_packets(struct demux_packet *dp)
++{
++    return 1 + (dp->run ? dp->run->num : 0);
++}
++
++// The place in the cache file of the entry's packet number [n].
++static uint64_t entry_file_pos(struct demux_packet *dp, int n, size_t *size)
++{
++    mp_assert(dp->is_cached);
++    *size = n ? dp->run->packets[n - 1].size : dp->cached_data.size;
++    return dp->cached_data.pos + (n ? dp->run->packets[n - 1].offset : 0);
++}
++
++// What the entry takes in the cache file.
++static uint64_t entry_file_bytes(struct demux_packet *dp)
++{
++    if (!dp->is_cached)
++        return 0;
++    uint64_t bytes = 0;
++    for (int n = 0; n < entry_packets(dp); n++) {
++        size_t size;
++        entry_file_pos(dp, n, &size);
++        bytes += size;
++    }
++    return bytes;
++}
++
++// Of the entry's last packet.
++static int64_t entry_last_pos(struct demux_packet *dp)
++{
++    return dp->run ? dp->run->last_pos : dp->pos;
++}
++
++static double entry_last_dts(struct demux_packet *dp)
++{
++    return dp->run ? dp->run->last_dts : dp->dts;
++}
++
++static double entry_last_pts(struct demux_packet *dp)
++{
++    return dp->run ? dp->run->last_pts : dp->pts;
++}
++
++// The packet is one of an entry's run: what the file doesn't say, or says as it was
++// before add_packet_locked().
++static void set_run_attribs(struct demux_stream *ds, struct demux_packet *dp)
++{
++    if (ds->type != STREAM_VIDEO && dp->pts == MP_NOPTS_VALUE)
++        dp->pts = dp->dts;
++    dp->stream = ds->index;
++}
++
++static void set_reader_head(struct demux_stream *ds, struct demux_packet *dp)
++{
++    ds->reader_head = dp;
++    ds->reader_sub = 0;
++}
++
+ // Pluet: the packet leaves its queue. What it takes in the cache file is
+ // room for later ones.
+ static void release_cached(struct demux_internal *in, struct demux_packet *dp)
+ {
++    for (int n = 1; n < entry_packets(dp); n++) {
++        size_t size;
++        uint64_t pos = entry_file_pos(dp, n, &size);
++        in->total_file -= size;
++        demux_cache_release(in->cache, pos, size);
++    }
++    TA_FREEP(&dp->run);
+     if (dp->is_cached) {
+         in->total_file -= dp->cached_data.size;
+         demux_cache_release(in->cache, dp->cached_data.pos, dp->cached_data.size);
+@@ -806,6 +907,158 @@ static void remove_head_packet(struct demux_queue *queue)
+     demux_packet_pool_push(queue->ds->in->packet_pool, dp);
+ }
+ 
++// Set *out to the attributes of the queue entry's packet number [n].
++static bool get_entry_attribs(struct demux_stream *ds, struct demux_packet *dp,
++                              int n, struct demux_packet *out)
++{
++    *out = (struct demux_packet){0};
++    if (!n) {
++        demux_packet_copy_attribs(out, dp);
++        return true;
++    }
++    size_t size;
++    uint64_t pos = entry_file_pos(dp, n, &size);
++    if (!demux_cache_read_attribs(ds->in->cache, pos, out))
++        return false;
++    set_run_attribs(ds, out);
++    return true;
++}
++
++// Which of the queue entry's packets is the one at pos/dts, or -1.
++static int find_in_entry(struct demux_stream *ds, struct demux_packet *dp,
++                         int64_t pos, double dts)
++{
++    // (Most entries are not looked into: what is asked for lies past them.)
++    if (dp->run && ((ds->global_correct_dts && dp->run->last_dts < dts) ||
++                    (ds->global_correct_pos && dp->run->last_pos < pos)))
++        return -1;
++    for (int n = 0; n < entry_packets(dp); n++) {
++        struct demux_packet pkt;
++        if (!get_entry_attribs(ds, dp, n, &pkt))
++            return -1;
++        if ((ds->global_correct_dts && pkt.dts == dts) ||
++            (ds->global_correct_pos && pkt.pos == pos))
++            return n;
++    }
++    return -1;
++}
++
++// Remove the first [num] packets of queue->head's run (not all of them).
++static bool trim_head_packet(struct demux_queue *queue, int num)
++{
++    struct demux_stream *ds = queue->ds;
++    struct demux_internal *in = ds->in;
++    struct demux_packet *dp = queue->head;
++    struct demux_packet_run *run = dp->run;
++
++    mp_assert(run && num > 0 && num <= run->num && ds->reader_head != dp);
++    struct demux_packet pkt;
++    if (!get_entry_attribs(ds, dp, num, &pkt))
++        return false;
++    // (Seeks need the entry to begin with what it began with.)
++    if (pkt.keyframe != dp->keyframe)
++        return false;
++
++    size_t size;
++    uint64_t base = entry_file_pos(dp, num, &size);
++    for (int n = 0; n < num; n++) {
++        size_t old_size;
++        uint64_t old = entry_file_pos(dp, n, &old_size);
++        in->total_file -= old_size;
++        demux_cache_release(in->cache, old, old_size);
++    }
++    for (int n = num; n < run->num; n++) {
++        run->packets[n - num] = (struct run_packet){
++            .offset = dp->cached_data.pos + run->packets[n].offset - base,
++            .size = run->packets[n].size,
++        };
++    }
++    run->num -= num;
++    dp->cached_data.pos = base;
++    dp->cached_data.size = size;
++    dp->pts = pkt.pts;
++    dp->dts = pkt.dts;
++    dp->duration = pkt.duration;
++    dp->pos = pkt.pos;
++
++    if (queue->num_index && queue->index[queue->index0].pkt == dp) {
++        double ts = MP_PTS_OR_DEF(dp->pts, dp->dts);
++        if (ts != MP_NOPTS_VALUE)
++            queue->index[queue->index0].pts = ts;
++    }
++    return true;
++}
++
++// Keep the packet with queue->tail, if it can be: true if dp is no longer
++// needed. What it takes in the cache file is the queue's then.
++static bool add_to_run(struct demux_queue *queue, struct demux_packet *dp)
++{
++    struct demux_stream *ds = queue->ds;
++    struct demux_internal *in = ds->in;
++    struct demux_packet *tail = queue->tail;
++
++    // (With nothing left to read, the reader takes the packet itself; and
++    // backward playback, or a recording, goes by single packets.)
++    if (!tail || !ds->reader_head || ds->reader_head == dp ||
++        !tail->is_cached || !dp->is_cached || in->back_demuxing ||
++        tail->segmented || dp->segmented || dp->is_wrapped_avframe ||
++        dp->pos != in->cache_written_src_pos || dp->codec != tail->codec)
++        return false;
++
++    double ts = MP_PTS_OR_DEF(dp->pts, dp->dts);
++    if (ts == MP_NOPTS_VALUE)
++        return false;
++    if (ds->type == STREAM_AUDIO) {
++        // One that decoding can begin with is only kept with another.
++        double start = MP_PTS_OR_DEF(tail->pts, tail->dts);
++        if ((dp->keyframe && !tail->keyframe) || start == MP_NOPTS_VALUE ||
++            ts < start || ts - start > RUN_MAX_AUDIO_SECS)
++            return false;
++    } else if (ds->type == STREAM_VIDEO) {
++        // (compute_keyframe_times() looks at every packet otherwise.)
++        if (dp->keyframe || dp->pts == MP_NOPTS_VALUE ||
++            tail->pts == MP_NOPTS_VALUE || !queue->keyframe_latest ||
++            queue->keyframe_latest->pts == MP_NOPTS_VALUE)
++            return false;
++    } else {
++        return false;
++    }
++
++    struct demux_packet_run *run = tail->run;
++    uint64_t offset = dp->cached_data.pos - tail->cached_data.pos;
++    if (dp->cached_data.pos < tail->cached_data.pos || offset > UINT32_MAX ||
++        dp->cached_data.size > UINT32_MAX || (run && run->num >= RUN_MAX_PACKETS))
++        return false;
++
++    if (!run || run->num == run->size) {
++        int size = run ? run->size * 2 : 8;
++        size_t more = run_alloc_size(size) - (run ? run_alloc_size(run->size) : 0);
++        run = ta_realloc_size(tail, run, run_alloc_size(size));
++        if (!run)
++            return false; // (what there was is still there)
++        if (!tail->run) {
++            *run = (struct demux_packet_run){
++                .min_ts = MP_NOPTS_VALUE,
++                .max_ts = MP_NOPTS_VALUE,
++            };
++            more += 8 * sizeof(void *); // (as for a packet)
++        }
++        run->size = size;
++        tail->run = run;
++        in->total_bytes += more;
++        queue->tail_cum_pos += more;
++    }
++    run->packets[run->num++] = (struct run_packet){offset, dp->cached_data.size};
++    run->last_pos = dp->pos;
++    run->last_dts = dp->dts;
++    run->last_pts = dp->pts;
++    run->min_ts = MP_PTS_MIN(run->min_ts, ts);
++    run->max_ts = MP_PTS_MAX(run->max_ts, ts);
++    queue->tail_cum_file += dp->cached_data.size;
++    in->has_runs = true;
++    return true;
++}
++
+ static void free_index(struct demux_queue *queue)
+ {
+     struct demux_stream *ds = queue->ds;
+@@ -902,7 +1155,7 @@ static void free_empty_cached_ranges(struct demux_internal *in)
+ static void ds_clear_reader_queue_state(struct demux_stream *ds)
+ {
+     ds->reader_gen++;
+-    ds->reader_head = NULL;
++    set_reader_head(ds, NULL);
+     ds->eof = false;
+     ds->need_wakeup = true;
+ }
+@@ -1837,7 +2090,7 @@ resume_earlier:
+             compute_keyframe_times(t, &pts, NULL);
+             ds->back_seek_pos = MP_PTS_MIN(ds->back_seek_pos, pts);
+             ds_clear_reader_state(ds, false);
+-            ds->reader_head = t;
++            set_reader_head(ds, t);
+             ds->back_need_recheck = true;
+             in->back_any_need_recheck = true;
+             mp_cond_signal(&in->wakeup);
+@@ -1973,6 +2226,9 @@ static void attempt_range_joining(struct demux_internal *in)
+         struct demux_packet *end = q1->tail;
+         bool join_point_found = !end; // no packets yet -> joining will work
+         if (end) {
++            int64_t end_pos = entry_last_pos(end);
++            double end_dts = entry_last_dts(end);
++            double end_pts = entry_last_pts(end);
+             while (q2->head) {
+                 struct demux_packet *dp = q2->head;
+ 
+@@ -1983,21 +2239,26 @@ static void attempt_range_joining(struct demux_internal *in)
+                     goto failed;
+                 }
+ 
+-                if ((ds->global_correct_dts && dp->dts == end->dts) ||
+-                    (ds->global_correct_pos && dp->pos == end->pos))
+-                {
++                int at = find_in_entry(ds, dp, end_pos, end_dts);
++                if (at >= 0) {
+                     // Do some additional checks as a (imperfect) sanity check
+                     // in case pos/dts are not "correct" across the ranges (we
+                     // never actually check that).
+-                    if (dp->dts != end->dts || dp->pos != end->pos ||
+-                        dp->pts != end->pts)
++                    struct demux_packet pkt;
++                    if (!get_entry_attribs(ds, dp, at, &pkt) ||
++                        pkt.dts != end_dts || pkt.pos != end_pos ||
++                        pkt.pts != end_pts)
+                     {
+                         MP_WARN(in,
+                             "stream %d: non-repeatable demuxer behavior\n", n);
+                         goto failed;
+                     }
+ 
+-                    remove_head_packet(q2);
++                    if (at == entry_packets(dp) - 1) {
++                        remove_head_packet(q2);
++                    } else if (!trim_head_packet(q2, at + 1)) {
++                        goto failed;
++                    }
+                     join_point_found = true;
+                     break;
+                 }
+@@ -2008,8 +2269,8 @@ static void attempt_range_joining(struct demux_internal *in)
+                 // has a subtitle somewhere before the end of its range, and
+                 // next has another subtitle somewhere after the start of its
+                 // range.
+-                if ((ds->global_correct_dts && dp->dts > end->dts) ||
+-                    (ds->global_correct_pos && dp->pos > end->pos))
++                if ((ds->global_correct_dts && entry_last_dts(dp) > end_dts) ||
++                    (ds->global_correct_pos && entry_last_pos(dp) > end_pos))
+                     break;
+ 
+                 remove_head_packet(q2);
+@@ -2061,7 +2322,7 @@ static void attempt_range_joining(struct demux_internal *in)
+         q2->keyframe_latest = NULL;
+ 
+         if (ds->selected && !ds->reader_head)
+-            ds->reader_head = join_point;
++            set_reader_head(ds, join_point);
+         ds->skip_to_keyframe = false;
+ 
+         // Make the cum_pos values in all q2 packets continuous.
+@@ -2071,7 +2332,7 @@ static void attempt_range_joining(struct demux_internal *in)
+             dp->cum_pos = q1->tail_cum_pos;
+             q1->tail_cum_pos += size;
+             dp->cum_file = q1->tail_cum_file;
+-            q1->tail_cum_file += dp->is_cached ? dp->cached_data.size : 0;
++            q1->tail_cum_file += entry_file_bytes(dp);
+         }
+ 
+         // And update the index with packets from q2.
+@@ -2155,6 +2416,11 @@ static struct demux_packet *compute_keyframe_times(struct demux_packet *pkt,
+             }
+         }
+         max = MP_PTS_MAX(max, ts);
++        if (pkt->run) {
++            if (!min_is_kf)
++                min = MP_PTS_MIN(min, pkt->run->min_ts);
++            max = MP_PTS_MAX(max, pkt->run->max_ts);
++        }
+ 
+         pkt = pkt->next;
+     }
+@@ -2405,18 +2671,29 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+     // (keep in mind that even if the reader went out of data, the queue is not
+     // necessarily empty due to the backbuffer)
+     if (!ds->reader_head && (!ds->skip_to_keyframe || dp->keyframe)) {
+-        ds->reader_head = dp;
++        set_reader_head(ds, dp);
+         ds->skip_to_keyframe = false;
+     }
+ 
+-    size_t bytes = demux_packet_estimate_total_size(dp);
+-    in->total_bytes += bytes;
+-    dp->cum_pos = queue->tail_cum_pos;
+-    queue->tail_cum_pos += bytes;
+-    dp->cum_file = queue->tail_cum_file;
+-    queue->tail_cum_file += dp->is_cached ? dp->cached_data.size : 0;
++    // For video, PTS determination is not trivial, but for other media types
++    // distinguishing PTS and DTS is not useful.
++    if (stream->type != STREAM_VIDEO && dp->pts == MP_NOPTS_VALUE)
++        dp->pts = dp->dts;
++
++    bool in_run = add_to_run(queue, dp);
++
++    if (!in_run) {
++        size_t bytes = demux_packet_estimate_total_size(dp);
++        in->total_bytes += bytes;
++        dp->cum_pos = queue->tail_cum_pos;
++        queue->tail_cum_pos += bytes;
++        dp->cum_file = queue->tail_cum_file;
++        queue->tail_cum_file += dp->is_cached ? dp->cached_data.size : 0;
++    }
+ 
+-    if (queue->tail) {
++    if (in_run) {
++        // kept with the packet before it
++    } else if (queue->tail) {
+         // next packet in stream
+         queue->tail->next = dp;
+         queue->tail = dp;
+@@ -2431,11 +2708,6 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+         in->eof = false;
+     }
+ 
+-    // For video, PTS determination is not trivial, but for other media types
+-    // distinguishing PTS and DTS is not useful.
+-    if (stream->type != STREAM_VIDEO && dp->pts == MP_NOPTS_VALUE)
+-        dp->pts = dp->dts;
+-
+     if (ts != MP_NOPTS_VALUE && (ts > queue->last_ts || ts + 10 < queue->last_ts))
+         queue->last_ts = ts;
+     if (ds->base_ts == MP_NOPTS_VALUE)
+@@ -2447,7 +2719,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+              "[num=%s size=%zd]\n", stream_type_name(stream->type),
+              dp->len, dp->pts, dp->dts, dp->pos, num_pkts, (size_t)fw_bytes);
+ 
+-    adjust_seek_range_on_packet(ds, dp);
++    if (!in_run)
++        adjust_seek_range_on_packet(ds, dp);
+ 
+     // May need to reduce backward cache.
+     prune_old_packets(in);
+@@ -2468,6 +2741,13 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+         }
+     }
+ 
++    if (in_run) {
++        // (Nothing of it is needed any more.)
++        demux_packet_pool_push(in->packet_pool, dp);
++        wakeup_ds(ds);
++        return;
++    }
++
+     // Don't process the packet further if it's skipped by the previous seek
+     // (see reader_head check/assignment above).
+     if (!ds->reader_head)
+@@ -2952,6 +3232,7 @@ static bool read_packet(struct demux_internal *in)
+         in->cache_written = pkt;
+         in->cache_written_pos = cache_pos;
+         in->cache_written_size = cache_size;
++        in->cache_written_src_pos = pkt->pos;
+         add_packet_locked(in->streams[pkt->stream], pkt);
+         in->cache_written = NULL;
+         if (in->cache_written_pos >= 0)
+@@ -2998,9 +3279,11 @@ static void prune_old_packets(struct demux_internal *in)
+                                                 in->max_bytes_total, fw_bytes);
+         }
+         // The cache file's own limit (--cache-on-disk-max-bytes): as long as
+-        // something behind is in the file, it makes room there.
++        // more than --cache-on-disk-back-bytes of what is behind is in the
++        // file, it makes room there.
+         bool file_full = in->cache && demux_cache_wants_room(in->cache) &&
+-                         in->total_file > get_forward_file_bytes(in);
++                         in->total_file > get_forward_file_bytes(in) +
++                                          demux_cache_back_bytes(in->cache);
+         if (in->total_bytes - fw_bytes <= max_avail && !file_full)
+             break;
+ 
+@@ -3248,7 +3531,11 @@ static bool thread_work(struct demux_internal *in)
+         if (opts->max_bytes + opts->max_bytes_bw < old_max_bytes + old_max_bytes_bw ||
+             (opts->max_bytes_total && (!old_max_bytes_total ||
+                                        opts->max_bytes_total < old_max_bytes_total)))
++        {
++            // (Now, and not with the next packet: paused, none may come.)
++            prune_old_packets(in);
+             demux_packet_pool_clear(in->packet_pool);
++        }
+     }
+     if (in->tracks_switched) {
+         execute_trackswitch(in);
+@@ -3317,7 +3604,7 @@ static struct demux_packet *advance_reader_head(struct demux_stream *ds)
+     if (!pkt)
+         return NULL;
+ 
+-    ds->reader_head = pkt->next;
++    set_reader_head(ds, pkt->next);
+ 
+     ds->last_ret_pos = pkt->pos;
+     ds->last_ret_dts = pkt->dts;
+@@ -3450,7 +3737,7 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
+         return eof ? -1 : 0;
+     }
+ 
+-    struct demux_packet *pkt = advance_reader_head(ds);
++    struct demux_packet *pkt = ds->reader_head;
+     mp_assert(pkt);
+     if (pkt->is_cached && !in->back_demuxing) {
+         // Pluet: a packet in the cache file is read with the lock let go,
+@@ -3466,11 +3753,17 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
+         // goes.
+         struct demux_packet meta = {0};
+         demux_packet_copy_attribs(&meta, pkt);
+-        uint64_t pos = pkt->cached_data.pos;
+-        size_t size = pkt->cached_data.size;
++        int sub = ds->reader_sub;
++        size_t size;
++        uint64_t pos = entry_file_pos(pkt, sub, &size);
+         uint64_t gen = ds->reader_gen;
+         struct demux_cache *cache = in->cache;
+         mp_assert(cache);
++        if (sub + 1 < entry_packets(pkt)) {
++            ds->reader_sub += 1;
++        } else {
++            set_reader_head(ds, pkt->next);
++        }
+         demux_cache_hold(cache, pos, size);
+         mp_mutex_unlock(&in->lock);
+         struct demux_packet *read = demux_cache_read(cache, pos);
+@@ -3481,12 +3774,22 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
+             return 0;
+         }
+         if (!read) {
++            // It is lost; the reader goes on with the next.
+             MP_ERR(in, "Failed to retrieve packet from cache.\n");
++            ds->need_wakeup = true;
++            wakeup_ds(ds);
+             return 0;
+         }
+-        demux_packet_copy_attribs(read, &meta);
++        if (sub) {
++            set_run_attribs(ds, read); // (the rest was in the file)
++        } else {
++            demux_packet_copy_attribs(read, &meta);
++        }
+         pkt = read;
++        ds->last_ret_pos = pkt->pos;
++        ds->last_ret_dts = pkt->dts;
+     } else {
++        advance_reader_head(ds);
+         pkt = read_packet_from_cache(in, pkt);
+     }
+     if (!pkt)
+@@ -4673,7 +4976,7 @@ static void execute_cache_seek(struct demux_internal *in,
+         struct demux_packet *target = find_seek_target(queue, pts, flags);
+         target = sub_preroll_cache_target(in, queue, pts, flags, target);
+         ds->reader_gen++;
+-        ds->reader_head = target;
++        set_reader_head(ds, target);
+         ds->skip_to_keyframe = !target;
+         if (ds->reader_head)
+             ds->base_ts = MP_PTS_OR_DEF(ds->reader_head->pts, ds->reader_head->dts);
+@@ -4769,6 +5072,14 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
+ 
+     seek_pts = clamp_forced_seek(in, seek_pts, flags);
+ 
++    if (set_backwards && in->has_runs && in->d_thread->seekable) {
++        // Backward playback goes packet by packet; it reads everything again.
++        clear_reader_state(in, false);
++        for (int n = 0; n < in->num_ranges; n++)
++            clear_cached_range(in, in->ranges[n]);
++        in->has_runs = false;
++    }
++
+     struct demux_cached_range *cache_target =
+         find_cache_seek_range(in, seek_pts, flags);
+ 
+@@ -5092,9 +5403,9 @@ bool demux_stream_rewind(struct demuxer *demuxer, struct sh_stream *stream,
+             for (struct demux_packet *dp = queue->head; dp && dp != target;
+                  dp = dp->next)
+                 prev = dp;
+-            ds->last_ret_pos = prev ? prev->pos : -1;
+-            ds->last_ret_dts = prev ? prev->dts : MP_NOPTS_VALUE;
+-            ds->reader_head = target;
++            ds->last_ret_pos = prev ? entry_last_pos(prev) : -1;
++            ds->last_ret_dts = prev ? entry_last_dts(prev) : MP_NOPTS_VALUE;
++            set_reader_head(ds, target);
+             ds->skip_to_keyframe = false;
+             ds->base_ts = MP_PTS_OR_DEF(target->pts, target->dts);
+             ds->last_br_ts = MP_NOPTS_VALUE;
+@@ -5239,6 +5550,22 @@ void demux_block_reading(struct demuxer *demuxer, bool block)
+     mp_mutex_unlock(&in->lock);
+ }
+ 
++// Pluet: the demuxer's options changed. Its thread sleeps when it has read all
++// it may, for as long as nothing takes a packet: paused, it saw neither a longer
++// read-ahead nor lower limits until playback went on.
++void demux_options_changed(struct demuxer *demuxer)
++{
++    struct demux_internal *in = demuxer->in;
++    mp_mutex_lock(&in->lock);
++    for (int n = 0; n < in->num_streams; n++) {
++        // (Not before the first packet: nothing has asked for any yet.)
++        if (in->streams[n]->ds->reader_head && !in->eof)
++            in->reading = true;
++    }
++    mp_cond_signal(&in->wakeup);
++    mp_mutex_unlock(&in->lock);
++}
++
+ static void update_bytes_read(struct demux_internal *in)
+ {
+     struct demuxer *demuxer = in->d_thread;
+@@ -5413,6 +5740,19 @@ static void dump_cache(struct demux_internal *in, double start, double end)
+             write_dump_packet(in, dp);
+ 
+             talloc_free(dp);
++
++            for (int i = 1; i < entry_packets(next); i++) {
++                size_t size;
++                uint64_t pos = entry_file_pos(next, i, &size);
++                dp = demux_cache_read(in->cache, pos);
++                if (!dp) {
++                    in->dumper_status = CONTROL_ERROR;
++                    break;
++                }
++                set_run_attribs(ds, dp);
++                write_dump_packet(in, dp);
++                talloc_free(dp);
++            }
+         }
+ 
+         if (in->dumper_status != CONTROL_OK)
+@@ -5530,6 +5870,7 @@ double demux_probe_cache_dump_target(struct demuxer *demuxer, double pts,
+                         if (pdts != MP_NOPTS_VALUE && pdts >= pts && dp->keyframe)
+                             break;
+ 
++                        pdts = MP_PTS_OR_DEF(entry_last_dts(dp), entry_last_pts(dp));
+                         t[ds->type] = MP_PTS_MAX(t[ds->type], pdts);
+ 
+                         dp = dp->next;
+diff --git a/demux/demux.h b/demux/demux.h
+index 2ec3631..38ce30b 100644
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -360,6 +360,7 @@ void demux_get_bitrate_stats(struct demuxer *demuxer, double *rates);
+ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *r);
+ 
+ void demux_block_reading(struct demuxer *demuxer, bool block);
++void demux_options_changed(struct demuxer *demuxer);
+ 
+ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
+                           double ref_pts, bool selected);
+diff --git a/demux/packet.h b/demux/packet.h
+index 79899ae..91b1a04 100644
+--- a/demux/packet.h
++++ b/demux/packet.h
+@@ -73,6 +73,7 @@ typedef struct demux_packet {
+     struct AVPacket *avpacket;   // keep the buffer allocation and sidedata
+     uint64_t cum_pos; // demux.c internal: cumulative size until _start_ of pkt
+     uint64_t cum_file; // the same of the bytes in the cache file
++    struct demux_packet_run *run; // demux.c internal: packets kept with this one
+ } demux_packet_t;
+ 
+ struct AVBufferRef;
+diff --git a/player/command.c b/player/command.c
+index 6a1ad46..b408e27 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -8703,8 +8703,11 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+             mpctx->stop_play = PT_CURRENT_ENTRY;
+     }
+ 
+-    if (flags & UPDATE_DEMUXER)
++    if (flags & UPDATE_DEMUXER) {
+         mpctx->demuxer_changed = true;
++        if (mpctx->demuxer)
++            demux_options_changed(mpctx->demuxer);
++    }
+ 
+     // A speed change: the sound the output holds was made by the speed filter
+     // as it was. With a deep output (AVSampleBufferAudioRenderer keeps some
+-- 
+2.54.0

@@ -65,6 +65,7 @@ static struct demux_packet *find_seek_target(struct demux_queue *queue, double p
     return target;
 }
 
+#include "rewind_entry.inc" // 0449: a queue entry may stand for several packets
 #include "rewind.inc"
 
 static int failures;
