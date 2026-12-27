@@ -1,0 +1,252 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:00:00 +0000
+Subject: [PATCH] http: headers that belong to certain origins
+
+The "headers" option goes out with every request, whatever it is for: a
+redirect to another server gets them too (only the authentication state is
+dropped there), and hls and dash copy the option to every playlist, segment,
+key and init part, on whatever server the playlist puts them. A header that is
+somebody's key to one server then reaches others.
+
+"origin_headers" lists headers with the origin (scheme, host, port) they
+belong to. Each request takes those whose origin is its own, chosen in
+http_open_cnx_internal() from the very address it connects by: after a
+redirect, on a kept connection, on a reconnect, for a segment. The host's case
+is ignored, the scheme's own port filled in, a user name is no host, and https
+and http are two origins. Several origins may be listed. hls, dash and imf
+copy the option as they do "headers".
+
+They are left out of the "request:" line of the log, and are not limited by
+the request's buffer. A header given this way takes the place of the one http.c
+would have sent (User-Agent, Accept, Referer, Cookie). Without the option the
+requests are the same bytes as before.
+
+mpv 0448 gives it (--http-origin-headers); scripts/test_origin_headers.sh.
+
+diff --git a/libavformat/aviobuf.c b/libavformat/aviobuf.c
+index f44aa27..d134a1d 100644
+--- a/libavformat/aviobuf.c
++++ b/libavformat/aviobuf.c
+@@ -1009,7 +1009,7 @@ void ffio_write_lines(AVIOContext *s, const unsigned char *buf, int size,
+ int ffio_copy_url_options(AVIOContext* pb, AVDictionary** avio_opts)
+ {
+     const char *opts[] = {
+-        "headers", "user_agent", "cookies", "http_proxy", "referer", "rw_timeout", "icy", NULL };
++        "headers", "origin_headers", "user_agent", "cookies", "http_proxy", "referer", "rw_timeout", "icy", NULL };
+     const char **opt = opts;
+     uint8_t *buf = NULL;
+     int ret = 0;
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 788ec9b..74d33ee 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -88,6 +88,11 @@ typedef struct HTTPContext {
+     HTTPAuthState proxy_auth_state;
+     char *http_proxy;
+     char *headers;
++    /* Header lines that belong to certain origins only ("origin_headers"),
++     * and those of the origin the next request goes to, chosen for each
++     * request from the address it is made for. */
++    char *origin_headers;
++    char *own_headers;
+     char *mime_type;
+     char *http_version;
+     char *user_agent;
+@@ -190,6 +195,7 @@ static const AVOption http_options[] = {
+     { "chunked_post", "use chunked transfer-encoding for posts", OFFSET(chunked_post), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, E },
+     { "http_proxy", "set HTTP proxy to tunnel through", OFFSET(http_proxy), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "headers", "set custom HTTP headers, can override built in default headers", OFFSET(headers), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
++    { "origin_headers", "HTTP headers sent only to the origin (scheme, host and port) they are listed for, and never logged: blocks of \"scheme://host[:port]\" and \"Name: value\" lines, each line ending in CRLF and each block in an empty line", OFFSET(origin_headers), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "content_type", "set a specific content type for the POST messages", OFFSET(content_type), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D | E },
+     { "user_agent", "override User-Agent header", OFFSET(user_agent), AV_OPT_TYPE_STRING, { .str = DEFAULT_USER_AGENT }, 0, 0, D },
+     { "referer", "override referer header", OFFSET(referer), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D },
+@@ -248,6 +254,68 @@ void ff_http_init_auth_state(URLContext *dest, const URLContext *src)
+            sizeof(HTTPAuthState));
+ }
+ 
++/*
++ * Sets s->own_headers to the lines of "origin_headers" for the origin a
++ * request goes to: the scheme, the host (its case ignored) and the port
++ * (the scheme's own filled in) taken from the address of this very request,
++ * as they are used to connect. So a redirect, a playlist's segment or an
++ * address with a user name made to look like a host gets none.
++ */
++static int choose_own_headers(HTTPContext *s, const char *proto,
++                              const char *hostname, int port)
++{
++    const char *p = s->origin_headers;
++    AVBPrint own;
++    int ret;
++
++    av_freep(&s->own_headers);
++    if (!p)
++        return 0;
++
++    av_bprint_init(&own, 0, AV_BPRINT_SIZE_UNLIMITED);
++    while (*p) {
++        char origin[MAX_URL_SIZE], o_proto[10], o_host[1024];
++        int o_port, ours;
++        size_t len = strcspn(p, "\r\n");
++
++        if (len >= sizeof(origin)) {
++            av_bprint_finalize(&own, NULL);
++            return AVERROR(EINVAL);
++        }
++        memcpy(origin, p, len);
++        origin[len] = '\0';
++        p += len;
++        p += *p == '\r';
++        p += *p == '\n';
++
++        av_url_split(o_proto, sizeof(o_proto), NULL, 0, o_host, sizeof(o_host),
++                     &o_port, NULL, 0, origin);
++        if (o_port < 0)
++            o_port = !av_strcasecmp(o_proto, "https") ? 443 : 80;
++        ours = !av_strcasecmp(o_proto, proto) && o_host[0] &&
++               !av_strcasecmp(o_host, hostname) && o_port == port;
++
++        /* the header lines, up to the empty one */
++        while (*p && (len = strcspn(p, "\r\n"))) {
++            if (ours) {
++                av_bprint_append_data(&own, p, len);
++                av_bprintf(&own, "\r\n");
++            }
++            p += len;
++            p += *p == '\r';
++            p += *p == '\n';
++        }
++        p += *p == '\r';
++        p += *p == '\n';
++    }
++    if (!av_bprint_is_complete(&own)) {
++        av_bprint_finalize(&own, NULL);
++        return AVERROR(ENOMEM);
++    }
++    ret = av_bprint_finalize(&own, own.len ? &s->own_headers : NULL);
++    return ret;
++}
++
+ static int http_open_cnx_internal(URLContext *h, AVDictionary **options)
+ {
+     const char *path, *proxy_path, *lower_proto = "tcp", *local_path;
+@@ -316,6 +384,9 @@ static int http_open_cnx_internal(URLContext *h, AVDictionary **options)
+     if (port < 0)
+         port = 80;
+ 
++    if ((err = choose_own_headers(s, proto, hostname, port)) < 0)
++        goto end;
++
+     hashmark = strchr(path1, '#');
+     if (hashmark)
+         *hashmark = '\0';
+@@ -921,6 +992,7 @@ bail_out:
+         av_freep(&s->new_location);
+         av_freep(&s->uri);
+         av_freep(&s->host);
++        av_freep(&s->own_headers);
+     }
+     return ret;
+ }
+@@ -1743,6 +1815,12 @@ static inline int has_header(const char *str, const char *header)
+     return av_stristart(str, header + 2, NULL) || av_stristr(str, header);
+ }
+ 
++/* Whether the caller gave this header, for every address or for this one. */
++static int given_header(const HTTPContext *s, const char *header)
++{
++    return has_header(s->headers, header) || has_header(s->own_headers, header);
++}
++
+ /*
+  * Where the bytes of a 206 end. HTTP/1.1 frames a body by its Content-Length
+  * or its chunks (RFC 9112 6.3), not by Content-Range, so the body decides:
+@@ -1901,7 +1979,7 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+     HTTPContext *s = h->priv_data;
+     int post, err;
+     AVBPrint request;
+-    char *authstr = NULL, *proxyauthstr = NULL;
++    char *authstr = NULL, *proxyauthstr = NULL, *whole = NULL;
+     uint64_t off = s->off;
+     const char *method;
+     int send_expect_100 = 0;
+@@ -1951,14 +2029,14 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+     if (post && s->chunked_post)
+         av_bprintf(&request, "Transfer-Encoding: chunked\r\n");
+     /* set default headers if needed */
+-    if (!has_header(s->headers, "\r\nUser-Agent: "))
++    if (!given_header(s, "\r\nUser-Agent: "))
+         av_bprintf(&request, "User-Agent: %s\r\n", s->user_agent);
+     if (s->referer) {
+         /* set default headers if needed */
+-        if (!has_header(s->headers, "\r\nReferer: "))
++        if (!given_header(s, "\r\nReferer: "))
+             av_bprintf(&request, "Referer: %s\r\n", s->referer);
+     }
+-    if (!has_header(s->headers, "\r\nAccept: "))
++    if (!given_header(s, "\r\nAccept: "))
+         av_bprintf(&request, "Accept: */*\r\n");
+     // Note: we send the Range header on purpose, even when we're probing,
+     // since it allows us to detect more reliably if a (non-conforming)
+@@ -1996,16 +2074,16 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+     if (!has_header(s->headers, "\r\nContent-Length: ") && s->post_data)
+         av_bprintf(&request, "Content-Length: %d\r\n", s->post_datalen);
+ 
+-    if (!has_header(s->headers, "\r\nContent-Type: ") && s->content_type)
++    if (!given_header(s, "\r\nContent-Type: ") && s->content_type)
+         av_bprintf(&request, "Content-Type: %s\r\n", s->content_type);
+-    if (!has_header(s->headers, "\r\nCookie: ") && s->cookies) {
++    if (!given_header(s, "\r\nCookie: ") && s->cookies) {
+         char *cookies = NULL;
+         if (!get_cookies(s, &cookies, local_path) && cookies) {
+             av_bprintf(&request, "Cookie: %s\r\n", cookies);
+             av_free(cookies);
+         }
+     }
+-    if (!has_header(s->headers, "\r\nIcy-MetaData: ") && s->icy)
++    if (!given_header(s, "\r\nIcy-MetaData: ") && s->icy)
+         av_bprintf(&request, "Icy-MetaData: 1\r\n");
+ 
+     /* now add in custom headers */
+@@ -2018,6 +2096,7 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+         av_bprintf(&request, "Proxy-%s", proxyauthstr);
+     av_bprintf(&request, "\r\n");
+ 
++    /* without this origin's own headers: those are not for the log */
+     av_log(h, AV_LOG_DEBUG, "request: %s\n", request.str);
+ 
+     if (!av_bprint_is_complete(&request)) {
+@@ -2026,7 +2105,17 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+         goto done;
+     }
+ 
+-    if ((err = ffurl_write(s->hd, request.str, request.len)) < 0)
++    if (s->own_headers) {
++        /* before the empty line that ends the request, in one write */
++        err = AVERROR(ENOMEM);
++        whole = av_asprintf("%.*s%s\r\n", (int)request.len - 2, request.str,
++                            s->own_headers);
++        if (whole)
++            err = ffurl_write(s->hd, whole, strlen(whole));
++    } else {
++        err = ffurl_write(s->hd, request.str, request.len);
++    }
++    if (err < 0)
+         goto done;
+ 
+     if (s->post_data)
+@@ -2087,6 +2176,7 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+ done:
+     av_freep(&authstr);
+     av_freep(&proxyauthstr);
++    av_freep(&whole);
+     return err;
+ }
+ 
+@@ -2563,6 +2653,7 @@ static int http_close(URLContext *h)
+     av_freep(&s->new_location);
+     av_freep(&s->uri);
+     av_freep(&s->host);
++    av_freep(&s->own_headers);
+ 
+     av_log(h, AV_LOG_DEBUG, "Statistics: %d connection%s, %d request%s, %d retr%s, %d reconnection%s, %d redirect%s\n",
+            s->nb_connections, s->nb_connections == 1 ? ""  : "s",

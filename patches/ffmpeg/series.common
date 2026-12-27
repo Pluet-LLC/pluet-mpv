@@ -118,3 +118,6 @@
 # HLS keeps its connections although mpv reads the playlist through its own
 # I/O; n8.0.2 and later end that (test test_hls_connections.sh). After 0391.
 0418-hls-a-player-s-own-i-o-for-the-playlist-keeps-its-connections.patch
+# Headers that belong to certain origins, sent with no other request and never
+# logged (test_origin_headers.sh); mpv 0448 gives them.
+0419-http-headers-that-belong-to-certain-origins.patch

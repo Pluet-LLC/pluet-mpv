@@ -1,0 +1,505 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:00:00 +0000
+Subject: [PATCH] stream: HTTP headers for certain servers only
+
+--http-header-fields goes to every address: a redirect's, an external file's,
+a segment's. --http-origin-headers lists "scheme://host[:port] Name: value"
+items, given to FFmpeg as "origin_headers" (FFmpeg 0419), which sends a header
+only with a request to exactly that scheme, host and port. It is a network
+option like the others, so it holds for the file, external files, disc images,
+every connection of http_parallel.c, a reopened file and what hls and dash
+open, and it can be set for one file (loadfile's options).
+
+The values are secrets. M_OPT_SECRET marks the option: its value is left out
+where options, properties and commands are logged, and where a bad one is
+reported. An item that is not of that form is refused, as is a header a request
+is framed or routed by.
+
+libcurl sends headers on to wherever a redirect leads: with the option set, the
+curl backend leaves the address to FFmpeg's http. (Pluet's engines are built
+without it.)
+
+scripts/test_origin_headers.sh runs a libmpv against servers that keep what
+they were sent.
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index ca60ad9..2b01567 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -6000,6 +6000,26 @@ Network
+             Field2: value2
+             Connection: close
+ 
++``--http-origin-headers=<item1,item2>``
++    Set custom HTTP fields for certain servers only. Each item is
++    ``scheme://host[:port] Name: value``; the field is sent with the requests
++    whose own address has exactly that scheme, host and port (80 and 443 where
++    none is given), and with no other: not after a redirect to another server,
++    not to one a playlist names, not to one an external file is on. Several
++    servers and several fields per server may be listed.
++
++    The values are never logged. Fields a request is framed or routed by
++    (``Host``, ``Connection``, ``Content-Length``, ``Range`` and the like) are
++    refused.
++
++    This is a string list option. See `List Options`_ for details.
++
++    .. admonition:: Example
++
++        ::
++
++            mpv --http-origin-headers='https://media.example.com X-Key: value'
++
+ ``--http-proxy=<proxy>``
+     URL of the HTTP/HTTPS proxy. If this is set, the ``http_proxy`` environment
+     is ignored. The ``no_proxy`` environment variable is still respected. This
+diff --git a/common/av_common.c b/common/av_common.c
+index defb1c6..9b9eb0b 100644
+--- a/common/av_common.c
++++ b/common/av_common.c
+@@ -328,7 +328,14 @@ void mp_avdict_print_unset(struct mp_log *log, int msgl, AVDictionary *dict)
+ {
+     AVDictionaryEntry *t = NULL;
+     while ((t = av_dict_get(dict, "", t, AV_DICT_IGNORE_SUFFIX)))
+-        mp_msg(log, msgl, "Could not set AVOption %s='%s'\n", t->key, t->value);
++        mp_msg(log, msgl, "Could not set AVOption %s='%s'\n", t->key,
++               mp_avdict_shown(t));
++}
++
++// The value of an entry as a log may have it.
++const char *mp_avdict_shown(const AVDictionaryEntry *t)
++{
++    return strcmp(t->key, "origin_headers") ? t->value : "(hidden)";
+ }
+ 
+ // If the name starts with "@", try to interpret it as a number, and set *name
+diff --git a/common/av_common.h b/common/av_common.h
+index f723496..0a87f82 100644
+--- a/common/av_common.h
++++ b/common/av_common.h
+@@ -48,6 +48,7 @@ const char *mp_codec_from_av_codec_id(int codec_id);
+ bool mp_codec_is_lossless(const char *codec);
+ void mp_set_avdict(struct AVDictionary **dict, char **kv);
+ void mp_avdict_print_unset(struct mp_log *log, int msgl, struct AVDictionary *d);
++const char *mp_avdict_shown(const struct AVDictionaryEntry *t);
+ int mp_set_avopts(struct mp_log *log, void *avobj, char **kv);
+ int mp_set_avopts_pos(struct mp_log *log, void *avobj, void *posargs, char **kv);
+ void mp_free_av_packet(AVPacket **pkt);
+diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
+index 46f5f9f..b0455d2 100644
+--- a/demux/demux_lavf.c
++++ b/demux/demux_lavf.c
+@@ -1053,7 +1053,7 @@ static int nested_io_open(struct AVFormatContext *s, AVIOContext **pb,
+         {
+             if (!*options || !av_dict_get(*options, cur->key, NULL, 0)) {
+                 MP_TRACE(demuxer, "Nested option: '%s'='%s'\n",
+-                         cur->key, cur->value);
++                         cur->key, mp_avdict_shown(cur));
+                 av_dict_set(options, cur->key, cur->value, 0);
+             } else {
+                 MP_TRACE(demuxer, "Skipping nested option: '%s'\n", cur->key);
+diff --git a/input/cmd.c b/input/cmd.c
+index a9ca48f..beeffbf 100644
+--- a/input/cmd.c
++++ b/input/cmd.c
+@@ -327,6 +327,13 @@ struct parse_ctx {
+     bstr start, str;
+ };
+ 
++// Part of the command for an error, unless the command names an option whose
++// value is not for the log.
++static bstr pctx_shown(struct parse_ctx *ctx, bstr part)
++{
++    return m_option_text_has_secret(ctx->start) ? bstr0("(hidden)") : part;
++}
++
+ static int pctx_read_token(struct parse_ctx *ctx, bstr *out)
+ {
+     *out = (bstr){0};
+@@ -334,11 +341,11 @@ static int pctx_read_token(struct parse_ctx *ctx, bstr *out)
+     bstr start = ctx->str;
+     if (bstr_eatstart0(&ctx->str, "\"")) {
+         if (!mp_append_escaped_string_noalloc(ctx->tmp, out, &ctx->str)) {
+-            MP_ERR(ctx, "Broken string escapes: ...>%.*s<.\n", BSTR_P(start));
++            MP_ERR(ctx, "Broken string escapes: ...>%.*s<.\n", BSTR_P(pctx_shown(ctx, start)));
+             return -1;
+         }
+         if (!bstr_eatstart0(&ctx->str, "\"")) {
+-            MP_ERR(ctx, "Unterminated double quote: ...>%.*s<.\n", BSTR_P(start));
++            MP_ERR(ctx, "Unterminated double quote: ...>%.*s<.\n", BSTR_P(pctx_shown(ctx, start)));
+             return -1;
+         }
+         return 1;
+@@ -346,7 +353,7 @@ static int pctx_read_token(struct parse_ctx *ctx, bstr *out)
+     if (bstr_eatstart0(&ctx->str, "'")) {
+         int next = bstrchr(ctx->str, '\'');
+         if (next < 0) {
+-            MP_ERR(ctx, "Unterminated single quote: ...>%.*s<.\n", BSTR_P(start));
++            MP_ERR(ctx, "Unterminated single quote: ...>%.*s<.\n", BSTR_P(pctx_shown(ctx, start)));
+             return -1;
+         }
+         *out = bstr_splice(ctx->str, 0, next);
+@@ -358,7 +365,7 @@ static int pctx_read_token(struct parse_ctx *ctx, bstr *out)
+         ctx->str = bstr_cut(ctx->str, 1);
+         int next = bstr_find(ctx->str, (bstr){endquote, 2});
+         if (next < 0) {
+-            MP_ERR(ctx, "Unterminated custom quote: ...>%.*s<.\n", BSTR_P(start));
++            MP_ERR(ctx, "Unterminated custom quote: ...>%.*s<.\n", BSTR_P(pctx_shown(ctx, start)));
+             return -1;
+         }
+         *out = bstr_splice(ctx->str, 0, next);
+@@ -433,7 +440,7 @@ static struct mp_cmd *parse_cmd_str(struct mp_log *log, void *tmp,
+     bstr dummy;
+     if (read_token(ctx->str, &dummy, &dummy) && ctx->str.len) {
+         MP_ERR(ctx, "Command %s has trailing unused arguments: '%.*s'.\n",
+-               cmd->name, BSTR_P(ctx->str));
++               cmd->name, BSTR_P(pctx_shown(ctx, ctx->str)));
+         // Better make it fatal to make it clear something is wrong.
+         goto error;
+     }
+@@ -590,9 +597,17 @@ void mp_cmd_dump(struct mp_log *log, int msgl, char *header, struct mp_cmd *cmd)
+     }
+     mp_msg(log, msgl, "%s, flags=%d, args=[", cmd->name, cmd->flags);
+     int argc = get_arg_count(cmd->def);
++    // From the argument that names an option with M_OPT_SECRET on: the value
++    // is in it (loadfile's options) or follows it (set, change-list).
++    bool secret = false;
+     for (int n = 0; n < cmd->nargs; n++) {
+         const char *argname = cmd->def->args[MPMIN(n, argc - 1)].name;
+         char *s = m_option_print(cmd->args[n].type, &cmd->args[n].v);
++        secret |= s && m_option_text_has_secret(bstr0(s));
++        if (secret) {
++            talloc_free(s);
++            s = talloc_strdup(NULL, "(hidden)");
++        }
+         if (n)
+             mp_msg(log, msgl, ", ");
+         struct mpv_node node = {
+diff --git a/options/m_config_core.c b/options/m_config_core.c
+index 069d8e9..a62a94e 100644
+--- a/options/m_config_core.c
++++ b/options/m_config_core.c
+@@ -667,7 +667,7 @@ static void update_next_option(struct m_config_cache *cache, void **p_opt)
+                         uint64_t ch = get_opt_change_mask(dst->shadow,
+                                         in->upd_group, dst->group_index, opt);
+ 
+-                        if (cache->debug && !opt_equal) {
++                        if (cache->debug && !opt_equal && !(opt->flags & M_OPT_SECRET)) {
+                             char *vdst = m_option_print(opt, ddst);
+                             char *vsrc = m_option_print(opt, dsrc);
+                             mp_warn(cache->debug, "Option '%s' changed from "
+diff --git a/options/m_config_frontend.c b/options/m_config_frontend.c
+index 3e71d16..084afec 100644
+--- a/options/m_config_frontend.c
++++ b/options/m_config_frontend.c
+@@ -770,7 +770,9 @@ int m_config_set_option_cli(struct m_config *config, struct bstr name,
+ 
+     if (r == 2) {
+         MP_VERBOSE(config, "Setting option '%.*s' = '%.*s' (flags = %d)\n",
+-                   BSTR_P(name), BSTR_P(param), flags);
++                   BSTR_P(name),
++                   BSTR_P((co->opt->flags & M_OPT_SECRET) ? bstr0("(hidden)") : param),
++                   flags);
+     }
+ 
+     union m_option_value val = m_option_value_default;
+@@ -814,7 +816,9 @@ int m_config_set_option_node(struct m_config *config, bstr name,
+         r = m_config_set_option_raw(config, co, &val, flags);
+ 
+     if (mp_msg_test(config->log, MSGL_V)) {
+-        char *s = m_option_type_node.print(NULL, data);
++        char *s = (co->opt->flags & M_OPT_SECRET)
++            ? talloc_strdup(NULL, "(hidden)")
++            : m_option_type_node.print(NULL, data);
+         MP_DBG(config, "Setting option '%.*s' = %s (flags = %d) -> %d\n",
+                BSTR_P(name), s ? s : "?", flags, r);
+         talloc_free(s);
+diff --git a/options/m_option.c b/options/m_option.c
+index 70818c6..51711ca 100644
+--- a/options/m_option.c
++++ b/options/m_option.c
+@@ -125,10 +125,21 @@ int m_option_set_node_or_string(struct mp_log *log, const m_option_t *opt,
+     if (src->format == MPV_FORMAT_STRING) {
+         return m_option_parse(log, opt, name, bstr0(src->u.string), dst);
+     } else {
+-        return m_option_set_node(opt, dst, src);
++        int r = m_option_set_node(opt, dst, src);
++        if (r >= 0 && opt->validate && (opt->flags & M_OPT_SECRET)) {
++            r = opt->validate(log, opt, name, dst);
++            if (r < 0 && opt->type->free)
++                opt->type->free(dst);
++        }
++        return r;
+     }
+ }
+ 
++bool m_option_text_has_secret(struct bstr text)
++{
++    return bstr_find0(text, "http-origin-headers") >= 0;
++}
++
+ // Default function that just does a memcpy
+ 
+ static void copy_opt(const m_option_t *opt, void *dst, const void *src)
+@@ -1845,6 +1856,7 @@ static int parse_keyvalue_list(struct mp_log *log, const m_option_t *opt,
+             num++;
+     }
+ 
++    const bstr whole = param;
+     while (param.len) {
+         bstr key, val;
+         r = read_subparam(log, name, "=", &param, &key);
+@@ -1880,8 +1892,12 @@ static int parse_keyvalue_list(struct mp_log *log, const m_option_t *opt,
+     }
+ 
+     if (param.len) {
+-        mp_err(log, "Unparsable garbage at end of option value: '%.*s'\n",
+-               BSTR_P(param));
++        if (m_option_text_has_secret(whole)) {
++            mp_err(log, "Unparsable garbage at end of option value.\n");
++        } else {
++            mp_err(log, "Unparsable garbage at end of option value: '%.*s'\n",
++                   BSTR_P(param));
++        }
+         r = M_OPT_INVALID;
+     }
+ 
+diff --git a/options/m_option.h b/options/m_option.h
+index 93ad9b0..ff77efe 100644
+--- a/options/m_option.h
++++ b/options/m_option.h
+@@ -496,7 +496,10 @@ char *format_file_size(int64_t size);
+ // Like M_OPT_TYPE_OPTIONAL_PARAM.
+ #define M_OPT_OPTIONAL_PARAM    (UINT64_C(1) << 54)
+ 
+-static_assert(!(UPDATE_OPTS_MASK & M_OPT_OPTIONAL_PARAM), "");
++// The value is somebody's secret: it is never written to a log.
++#define M_OPT_SECRET            (UINT64_C(1) << 53)
++
++static_assert(!(UPDATE_OPTS_MASK & M_OPT_SECRET), "");
+ 
+ // These flags are used to describe special parser capabilities or behavior.
+ 
+@@ -600,6 +603,10 @@ static inline int m_option_set_node(const m_option_t *opt, void *dst,
+     return M_OPT_UNKNOWN;
+ }
+ 
++// Whether a piece of text (a command, an option string) names an option with
++// M_OPT_SECRET: it may carry the value too, so it is not for a log.
++bool m_option_text_has_secret(struct bstr text);
++
+ // Call m_option_parse for strings, m_option_set_node otherwise.
+ int m_option_set_node_or_string(struct mp_log *log, const m_option_t *opt,
+                                 struct bstr name, void *dst, struct mpv_node *src);
+diff --git a/options/parse_configfile.c b/options/parse_configfile.c
+index fef03c9..2949bfc 100644
+--- a/options/parse_configfile.c
++++ b/options/parse_configfile.c
+@@ -120,16 +120,18 @@ int m_config_parse(m_config_t *config, const char *location, bstr data,
+                 line.len = 0;
+             }
+         }
++        const bstr hidden = bstr0("(hidden)");
++        bool secret = m_option_text_has_secret(option);
+         if (skip_ws(&line)) {
+             MP_ERR(config, "%s unparsable extra characters: '%.*s'\n",
+-                   loc, BSTR_P(line));
++                   loc, BSTR_P(secret ? hidden : line));
+             goto error;
+         }
+ 
+         int res = m_config_set_profile_option(config, profile, option, value);
+         if (res < 0) {
+             MP_ERR(config, "%s setting option %.*s='%.*s' failed.\n",
+-                   loc, BSTR_P(option), BSTR_P(value));
++                   loc, BSTR_P(option), BSTR_P(secret ? hidden : value));
+             goto error;
+         }
+ 
+diff --git a/player/command.c b/player/command.c
+index 6a1ad46..b68016c 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -5150,6 +5150,10 @@ int mp_property_do(const char *name, int action, void *val,
+             break;
+         }
+         char *t = option_type.type ? m_option_print(&option_type, data) : NULL;
++        if (t && m_option_text_has_secret(bstr0(name))) {
++            talloc_free(t);
++            t = talloc_strdup(NULL, "(hidden)");
++        }
+         MP_VERBOSE(ctx, "Set property: %s%s%s -> %d\n",
+                    name, t ? "=" : "", t ? t : "", r);
+         talloc_free(t);
+diff --git a/stream/network.c b/stream/network.c
+index 0087d38..f23f534 100644
+--- a/stream/network.c
++++ b/stream/network.c
+@@ -30,11 +30,91 @@
+ #include "options/m_option.h"
+ #include "stream.h"
+ 
++// An item of --http-origin-headers: "scheme://host[:port] Name: value".
++static bool split_origin_header(bstr item, bstr *origin, bstr *name, bstr *value)
++{
++    int space = bstrchr(item, ' ');
++    if (space < 0)
++        return false;
++    *origin = bstr_splice(item, 0, space);
++    if (!bstr_split_tok(bstr_lstrip(bstr_cut(item, space)), ":", name, value))
++        return false;
++    *value = bstr_strip(*value);
++
++    // The origin alone: no user name, no path (a "/" at its end is fine).
++    bstr host = *origin;
++    if (!bstr_eatstart0(&host, "https://") && !bstr_eatstart0(&host, "http://"))
++        return false;
++    if (bstr_endswith0(host, "/")) {
++        host.len--;
++        origin->len--;
++    }
++    if (!host.len || bstrcspn(host, "/\\?#@") != host.len)
++        return false;
++    for (int n = 0; n < host.len; n++) {
++        if (host.start[n] <= ' ' || host.start[n] >= 0x7f)
++            return false;
++    }
++
++    // One header line, and not one a request is framed or routed by.
++    if (!name->len || !value->len)
++        return false;
++    for (int n = 0; n < name->len; n++) {
++        unsigned char c = name->start[n];
++        if (!(mp_isalnum(c) || (c && strchr("!#$%&'*+-.^_`|~", c))))
++            return false;
++    }
++    for (int n = 0; n < value->len; n++) {
++        unsigned char c = value->start[n];
++        if ((c < ' ' && c != '\t') || c == 0x7f)
++            return false;
++    }
++    static const char *const refused[] = {
++        "Host", "Connection", "Content-Length", "Transfer-Encoding", "Range",
++        "Expect", "TE", "Trailer", "Upgrade", "Keep-Alive", NULL
++    };
++    for (int n = 0; refused[n]; n++) {
++        if (bstrcasecmp0(*name, refused[n]) == 0)
++            return false;
++    }
++    return true;
++}
++
++static int validate_origin_headers(struct mp_log *log, const m_option_t *opt,
++                                   struct bstr name, void *value)
++{
++    char **items = *(char ***)value;
++    for (int n = 0; items && items[n]; n++) {
++        if (!split_origin_header(bstr0(items[n]), &(bstr){0}, &(bstr){0}, &(bstr){0})) {
++            // (Not the item: it may be a secret.)
++            mp_err(log, "Option %.*s: item %d is not "
++                   "'http[s]://host[:port] Name: value'.\n", BSTR_P(name), n + 1);
++            return M_OPT_INVALID;
++        }
++    }
++    return 0;
++}
++
++char *mp_network_origin_headers(void *ta_parent, char **items)
++{
++    char *res = NULL;
++    for (int n = 0; items && items[n]; n++) {
++        bstr origin, name, value;
++        if (split_origin_header(bstr0(items[n]), &origin, &name, &value)) {
++            res = talloc_asprintf_append(res, "%.*s\r\n%.*s: %.*s\r\n\r\n",
++                                         BSTR_P(origin), BSTR_P(name), BSTR_P(value));
++        }
++    }
++    return talloc_steal(ta_parent, res);
++}
++
+ #define OPT_BASE_STRUCT struct mp_network_opts
+ 
+ const struct m_sub_options mp_network_conf = {
+     .opts = (const m_option_t[]) {
+         {"http-header-fields", OPT_STRINGLIST(http_header_fields)},
++        {"http-origin-headers", OPT_STRINGLIST(http_origin_headers),
++            .flags = M_OPT_SECRET, .validate = validate_origin_headers},
+         {"user-agent", OPT_STRING(useragent)},
+         {"referrer", OPT_STRING(referrer)},
+         {"cookies", OPT_BOOL(cookies_enabled)},
+diff --git a/stream/network.h b/stream/network.h
+index ce5c998..807a773 100644
+--- a/stream/network.h
++++ b/stream/network.h
+@@ -30,6 +30,7 @@ struct mp_network_opts {
+     char *useragent;
+     char *referrer;
+     char **http_header_fields;
++    char **http_origin_headers;
+     bool tls_verify;
+     char *tls_ca_file;
+     char *tls_cert_file;
+@@ -40,6 +41,10 @@ struct mp_network_opts {
+ 
+ extern const struct m_sub_options mp_network_conf;
+ 
++// --http-origin-headers as FFmpeg's http takes them ("origin_headers"), or
++// NULL if there are none.
++char *mp_network_origin_headers(void *ta_parent, char **items);
++
+ // Build mp_tags from accumulated ICY metadata. `headers` is a buffer of
+ // "Icy-*: value\n" lines collected from the response. `packet` is the most
+ // recent in-band metadata payload. Returns NULL when both are empty.
+diff --git a/stream/stream_curl.c b/stream/stream_curl.c
+index d1a9370..dd45f53 100644
+--- a/stream/stream_curl.c
++++ b/stream/stream_curl.c
+@@ -1132,6 +1132,16 @@ static void curl_close(struct stream *s)
+     }
+ }
+ 
++// --http-origin-headers: libcurl sends the headers it is given on to
++// wherever a redirect leads, so FFmpeg's http opens these.
++static bool needs_origin_headers(struct mpv_global *global)
++{
++    struct mp_network_opts *opts = mp_get_config_group(NULL, global, &mp_network_conf);
++    bool any = opts->http_origin_headers && opts->http_origin_headers[0];
++    talloc_free(opts);
++    return any;
++}
++
+ static int curl_open(stream_t *s, const struct stream_open_args *args)
+ {
+     if (s->mode != STREAM_READ)
+@@ -1142,7 +1152,7 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
+     }
+ 
+     struct curl_opts *opts = mp_get_config_group(s, s->global, &curl_conf);
+-    if (!opts->enabled)
++    if (!opts->enabled || needs_origin_headers(s->global))
+         return STREAM_NO_MATCH;
+     if (curl_failed(s->global->curl, s->log, MSGL_ERR))
+         return STREAM_NO_MATCH;
+@@ -1358,7 +1368,7 @@ static int open_curl_transport(struct demuxer *demuxer, AVIOContext **pb_out,
+         return AVERROR(ENOSYS);
+ 
+     struct curl_opts *opts = mp_get_config_group(NULL, demuxer->global, &curl_conf);
+-    bool enabled = opts->enabled;
++    bool enabled = opts->enabled && !needs_origin_headers(demuxer->global);
+     talloc_free(opts);
+     if (!enabled)
+         return AVERROR(ENOSYS);
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+index c063923..681f7c7 100644
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -478,6 +478,9 @@ void mp_setup_av_network_options(AVDictionary **dict, const char *target_fmt,
+     }
+     if (strlen(cust_headers))
+         av_dict_set(dict, "headers", cust_headers, 0);
++    char *origin_headers = mp_network_origin_headers(temp, opts->http_origin_headers);
++    if (origin_headers)
++        av_dict_set(dict, "origin_headers", origin_headers, 0);
+     av_dict_set(dict, "icy", "1", 0);
+     // So far, every known protocol uses microseconds for this
+     // Except rtsp.

@@ -125,6 +125,15 @@ jobs:
           export MPV_LIBS="-L$RUNNER_TEMP/libmpv-build -lmpv -Wl,-rpath,$RUNNER_TEMP/libmpv-build -Wl,-rpath,$RUNNER_TEMP/deps/lib"
           bash scripts/test_disc_end.sh
 
+      # mpv 0448 and FFmpeg 0419: headers that belong to certain servers, sent
+      # to those only and never logged. Builds its own libmpv, on the patched
+      # FFmpeg, with the libass and libplacebo built above.
+      - name: Test headers for certain servers only
+        run: |
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/deps/lib/pkgconfig"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/deps/lib"
+          REQUIRE=1 bash scripts/test_origin_headers.sh "$RUNNER_TEMP/libmpv-src"
+
       # Every nonempty (component, group) series must still apply cleanly to
       # the exact source tree versions.json pins for it, otherwise the next
       # publish run breaks. `apply --check` lands the whole stack and unwinds

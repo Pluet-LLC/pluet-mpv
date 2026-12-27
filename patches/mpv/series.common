@@ -269,3 +269,6 @@
 # Two subtitles at once: the secondary one's own color and alignment, and
 # never over the primary one (test_secondary_sub_clear.sh).
 0447-sub-a-secondary-subtitle-of-its-own-kept-clear.patch
+# --http-origin-headers: HTTP headers for certain servers only, through FFmpeg
+# 0419 (test_origin_headers.sh).
+0448-stream-http-headers-for-certain-servers-only.patch
