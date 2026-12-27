@@ -1,0 +1,333 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:00:00 +0000
+Subject: [PATCH] sub: a secondary subtitle with its own color and place, kept
+ clear of the primary one
+
+Two subtitles at once: the secondary one shared --sub-color and --sub-align-y
+with the primary, and nothing kept the two from covering each other: both
+positions are fixed, while a line may have one row or three, and a picture
+subtitle or an ASS line stands where its file put it.
+
+--secondary-sub-color, --secondary-sub-align-y: its own (default: the
+primary's, as before).
+
+--secondary-sub-keep-clear (default no): osd_render() moves the secondary's
+bitmaps off the primary's in the frame it draws them for, so no frame shows
+them over each other, whatever the primary is. It moves by whole lines of the
+primary's text, so its lines keep their baselines (by less where that
+much room is not there); up where it is the higher of the two, else down. Its change id counts the move.
+
+scripts/test_secondary_sub_clear.sh compiles the functions verbatim.
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index e59d6d2..ca60ad9 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -2744,6 +2744,20 @@ Subtitles
+     Specify the position of secondary subtitles on the screen. This is similar
+     to ``--sub-pos`` but for secondary subtitles.
+ 
++``--secondary-sub-color=<color>``
++    The secondary subtitle's own color, where ``--sub-color`` would apply to
++    it. Fully transparent (default): as ``--sub-color``.
++
++``--secondary-sub-align-y=<auto|top|center|bottom>``
++    The secondary subtitle's own ``--sub-align-y`` (default: auto, the same).
++
++``--secondary-sub-keep-clear=<yes|no>``
++    Move the secondary subtitle off the primary one wherever they would cover
++    each other: by whole lines of the primary's text, up where it is the higher
++    of the two, else down. It is decided on what is drawn, for each frame, so
++    it also holds for picture subtitles and for lines a file places itself
++    (default: no).
++
+ ``--sub-speed=<0.1-10.0>``
+     Multiply the subtitle event timestamps with the given value. Can be used
+     to fix the playback speed for frame-based subtitle formats. Affects text
+diff --git a/options/options.c b/options/options.c
+index c211455..374b069 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -414,10 +414,15 @@ const struct m_sub_options mp_subtitle_shared_sub_opts = {
+             {"force", ASS_STYLE_OVERRIDE_FORCE},
+             {"strip", ASS_STYLE_OVERRIDE_STRIP}),
+             .flags = UPDATE_SUB_HARD},
++        {"secondary-sub-color", OPT_COLOR(secondary_color)},
++        {"secondary-sub-align-y", OPT_CHOICE(secondary_align_y,
++            {"auto", 2}, {"top", -1}, {"center", 0}, {"bottom", +1})},
++        {"secondary-sub-keep-clear", OPT_BOOL(secondary_keep_clear)},
+         {0}
+     },
+     .size = sizeof(OPT_BASE_STRUCT),
+     .defaults = &(OPT_BASE_STRUCT){
++        .secondary_align_y = 2,
+         .sub_visibility[0] = true,
+         .sub_visibility[1] = true,
+         .sub_pos[0] = 100,
+diff --git a/options/options.h b/options/options.h
+index 1b19504..c46841b 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -150,6 +150,12 @@ struct mp_subtitle_shared_opts {
+     float sub_scale[2];
+     bool sub_visibility[2];
+     int ass_style_override[2];
++    // Pluet: the secondary subtitle's own color (alpha 0: as --sub-color),
++    // vertical alignment (2: as --sub-align-y), and whether it's moved off
++    // the primary one (sub/osd.c).
++    struct m_color secondary_color;
++    int secondary_align_y;
++    bool secondary_keep_clear;
+ };
+ 
+ struct mp_osd_render_opts {
+diff --git a/sub/dec_sub.c b/sub/dec_sub.c
+index b9f0eb2..a5fd34a 100644
+--- a/sub/dec_sub.c
++++ b/sub/dec_sub.c
+@@ -773,6 +773,22 @@ bool sub_is_secondary_visible(struct dec_sub *sub)
+     return ret;
+ }
+ 
++// --secondary-sub-keep-clear: what a secondary subtitle is moved by, as a part
++// of the screen's height: one line of the primary's text, so that its own
++// lines keep their places as the primary's change. 0: it stays where it is.
++double sub_get_clear_step(struct dec_sub *sub)
++{
++    mp_mutex_lock(&sub->lock);
++    double step = 0;
++    if (sub->shared_opts->secondary_keep_clear) {
++        // libass: a line is as tall as its font size.
++        step = sub->opts->sub_style->font_size * sub->shared_opts->sub_scale[0] / 720;
++        step = MPCLAMP(step, 0.005, 0.25);
++    }
++    mp_mutex_unlock(&sub->lock);
++    return step;
++}
++
+ static int sub_line_cmp(const void *a, const void *b)
+ {
+     const struct sub_line *la = a, *lb = b;
+diff --git a/sub/dec_sub.h b/sub/dec_sub.h
+index 6fe868e..527d2c2 100644
+--- a/sub/dec_sub.h
++++ b/sub/dec_sub.h
+@@ -88,6 +88,7 @@ void sub_set_recorder_sink(struct dec_sub *sub, struct mp_recorder_sink *sink);
+ void sub_set_play_dir(struct dec_sub *sub, int dir);
+ bool sub_is_primary_visible(struct dec_sub *sub);
+ bool sub_is_secondary_visible(struct dec_sub *sub);
++double sub_get_clear_step(struct dec_sub *sub);
+ 
+ int sub_control(struct dec_sub *sub, enum sd_ctrl cmd, void *arg);
+ 
+diff --git a/sub/osd.c b/sub/osd.c
+index e0a65eb..65f24fd 100644
+--- a/sub/osd.c
++++ b/sub/osd.c
+@@ -475,6 +475,117 @@ static struct sub_bitmaps *render_object(struct osd_state *osd,
+     return res;
+ }
+ 
++static bool ink_row(const struct sub_bitmaps *imgs, const struct sub_bitmap *p, int y)
++{
++    const uint8_t *row = (const uint8_t *)p->bitmap + (ptrdiff_t)y * p->stride;
++    bool bgra = imgs->format == SUBBITMAP_BGRA;
++    for (int x = 0; x < p->w; x++) {
++        if (bgra ? row[x * 4 + 3] : row[x])
++            return true;
++    }
++    return false;
++}
++
++// Where a part is on the screen, without the empty rows over and under what is
++// drawn: libass' bitmaps are whole tiles, up to 32 rows more on either side.
++static bool part_box(const struct sub_bitmaps *imgs, const struct sub_bitmap *p,
++                     struct mp_rect *rc)
++{
++    *rc = (struct mp_rect){p->x, p->y, p->x + p->dw, p->y + p->dh};
++    if (p->dw <= 0 || p->dh <= 0)
++        return false;
++    if (!p->bitmap || p->h <= 0 ||
++        (imgs->format != SUBBITMAP_LIBASS && imgs->format != SUBBITMAP_BGRA))
++        return true;
++    int top = 0, end = p->h;
++    while (top < end && !ink_row(imgs, p, top))
++        top++;
++    while (end > top && !ink_row(imgs, p, end - 1))
++        end--;
++    rc->y0 = p->y + (int)((int64_t)top * p->dh / p->h);
++    rc->y1 = p->y + (int)(((int64_t)end * p->dh + p->h - 1) / p->h);
++    return end > top;
++}
++
++static bool sub_box(const struct sub_bitmaps *imgs, struct mp_rect *box)
++{
++    bool any = false;
++    for (int n = 0; n < imgs->num_parts; n++) {
++        struct mp_rect rc;
++        if (!part_box(imgs, &imgs->parts[n], &rc))
++            continue;
++        if (any) {
++            mp_rect_union(box, &rc);
++        } else {
++            *box = rc;
++        }
++        any = true;
++    }
++    return any;
++}
++
++// Where box goes, up (dir -1) or down (dir 1) in whole steps, to be off every
++// part of imgs. Parts beside it (a sign in a corner) aren't in its way.
++static int clear_of(const struct sub_bitmaps *imgs, struct mp_rect box,
++                    double step, int gap, int dir)
++{
++    int steps = 0, shift = 0;
++    for (int n = 0; n < imgs->num_parts; n++) {
++        const struct sub_bitmap *p = &imgs->parts[n];
++        struct mp_rect rc;
++        if (p->x >= box.x1 || p->x + p->dw <= box.x0)
++            continue;
++        if (p->y - gap >= box.y1 + shift || p->y + p->dh + gap <= box.y0 + shift)
++            continue;
++        if (!part_box(imgs, p, &rc) ||
++            rc.y0 - gap >= box.y1 + shift || rc.y1 + gap <= box.y0 + shift)
++            continue;
++        int need = dir < 0 ? box.y1 - (rc.y0 - gap) : rc.y1 + gap - box.y0;
++        steps = MPMAX(steps + 1, (int)ceil(need / step));
++        shift = dir * (int)lrint(steps * step);
++        n = -1; // may be over another part there
++    }
++    return shift;
++}
++
++// --secondary-sub-keep-clear: a secondary subtitle over the primary one makes
++// room for it, in this very frame: it's moved off it, up where it's the higher
++// of the two, else down (and the other way where there's no room).
++static void keep_clear(struct osd_object *obj, const struct sub_bitmaps *primary,
++                       struct sub_bitmaps *imgs, struct mp_osd_res res, double part)
++{
++    struct mp_rect box, other;
++    int shift = 0;
++    if (primary && sub_box(imgs, &box) && sub_box(primary, &other)) {
++        double step = MPMAX(part * res.h, 1);
++        int gap = MPMAX(res.h / 360, 1), edge = lrint(res.h * 0.03);
++        int up = clear_of(primary, box, step, gap, -1);
++        int down = clear_of(primary, box, step, gap, 1);
++        bool can_up = box.y0 + up >= edge;
++        bool can_down = box.y1 + down <= res.h - edge / 2;
++        if (!can_up && !can_down) {
++            // Whole lines are too much here: just off it.
++            up = clear_of(primary, box, 1, gap, -1);
++            down = clear_of(primary, box, 1, gap, 1);
++            can_up = box.y0 + up >= 0;
++            can_down = box.y1 + down <= res.h;
++        }
++        bool higher = box.y1 <= other.y1;
++        if (up || down) {
++            // (No room at all: a sign over the whole picture.)
++            shift = !can_up && !can_down ? 0
++                  : (higher && can_up) || !can_down ? up : down;
++        }
++    }
++    for (int n = 0; shift && n < imgs->num_parts; n++)
++        imgs->parts[n].y += shift;
++    if (obj->clear_shift != shift) {
++        obj->clear_shift = shift;
++        obj->vo_change_id += 1;
++        imgs->change_id = obj->vo_change_id;
++    }
++}
++
+ // Render OSD to a list of bitmap and return it. The returned object is
+ // refcounted. Typically you should hold it only for a short time, and then
+ // release it.
+@@ -499,6 +610,8 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
+     if (draw_flags & OSD_DRAW_SUB_FILTER)
+         draw_flags |= OSD_DRAW_SUB_ONLY;
+ 
++    struct sub_bitmaps *primary = NULL;
++
+     for (int n = 0; n < MAX_OSD_PARTS; n++) {
+         struct osd_object *obj = osd->objs[n];
+ 
+@@ -520,6 +633,15 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
+ 
+         stats_time_end(osd->stats, stat_type_render);
+ 
++        if (obj->type == OSDTYPE_SUB && imgs && imgs->num_parts > 0 &&
++            formats[imgs->format])
++            primary = imgs; // the list keeps it
++        if (obj->type == OSDTYPE_SUB2 && imgs && obj->sub) {
++            double step = sub_get_clear_step(obj->sub);
++            if (step > 0)
++                keep_clear(obj, primary, imgs, res, step);
++        }
++
+         if (imgs && imgs->num_parts > 0) {
+             if (formats[imgs->format]) {
+                 talloc_steal(list, imgs);
+diff --git a/sub/osd_state.h b/sub/osd_state.h
+index 44ed1aa..a47445b 100644
+--- a/sub/osd_state.h
++++ b/sub/osd_state.h
+@@ -41,6 +41,7 @@ struct osd_object {
+ 
+     // OSDTYPE_SUB/OSDTYPE_SUB2
+     struct dec_sub *sub;
++    int clear_shift; // OSDTYPE_SUB2: how far down it was moved (keep_clear)
+ 
+     // OSDTYPE_EXTERNAL
+     struct osd_external **externals;
+diff --git a/sub/sd_ass.c b/sub/sd_ass.c
+index c1b2f8b..01bb33f 100644
+--- a/sub/sd_ass.c
++++ b/sub/sd_ass.c
+@@ -130,6 +130,21 @@ static const struct sd_filter_functions *const filters[] = {
+     NULL,
+ };
+ 
++// The --sub-* style for this subtitle: the secondary one may have a color and
++// a vertical alignment of its own.
++static struct osd_style_opts style_opts_of(struct sd *sd)
++{
++    struct osd_style_opts style = *sd->opts->sub_style;
++    if (sd->order == 1) {
++        const struct mp_subtitle_shared_opts *own = sd->shared_opts;
++        if (own->secondary_color.a)
++            style.color = own->secondary_color;
++        if (own->secondary_align_y != 2)
++            style.align_y = own->secondary_align_y;
++    }
++    return style;
++}
++
+ // Add default styles, if the track does not have any styles yet.
+ // Apply style overrides if the user provides any.
+ static void mp_ass_add_default_styles(struct sd *sd, ASS_Track *track, struct mp_subtitle_opts *opts,
+@@ -151,7 +166,8 @@ static void mp_ass_add_default_styles(struct sd *sd, ASS_Track *track, struct mp
+         track->default_style = sid;
+         ASS_Style *style = track->styles + sid;
+         style->Name = strdup("Default");
+-        mp_ass_set_style(style, track->PlayResY, opts->sub_style);
++        struct osd_style_opts own = style_opts_of(sd);
++        mp_ass_set_style(style, track->PlayResY, &own);
+     }
+ 
+     if (shared_opts->ass_style_override[sd->order])
+@@ -697,12 +713,13 @@ static void configure_ass(struct sd *sd, ASS_Renderer *priv,
+ #endif
+     ass_set_selective_style_override_enabled(priv, set_force_flags);
+     ASS_Style style = {0};
+-    mp_ass_set_style(&style, MP_ASS_FONT_PLAYRESY, opts->sub_style);
++    struct osd_style_opts own = style_opts_of(sd);
++    mp_ass_set_style(&style, MP_ASS_FONT_PLAYRESY, &own);
+     ass_set_selective_style_override(priv, &style);
+     free(style.FontName);
+     if (converted && track->default_style < track->n_styles) {
+         mp_ass_set_style(track->styles + track->default_style,
+-                         track->PlayResY, opts->sub_style);
++                         track->PlayResY, &own);
+     }
+     ass_set_font_scale(priv, set_font_scale);
+     ass_set_hinting(priv, set_hinting);

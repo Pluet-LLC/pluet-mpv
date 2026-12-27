@@ -243,6 +243,7 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_speed_splice.sh', str(dest)], check=True)
                 # The OSD's subtitle schedule query outside osd->lock (series.common).
                 subprocess.run(['bash', 'scripts/test_osd_sub_schedule_lock.sh', str(dest)], check=True)
+                subprocess.run(['bash', 'scripts/test_secondary_sub_clear.sh', str(dest)], check=True)
                 # --sub-ass-render-threads reaching ass_set_threads().
                 subprocess.run(['bash', 'scripts/test_sub_ass_render_threads.sh', str(dest)], check=True)
                 # 0367: the end of a stream told when it was heard, the core's side.

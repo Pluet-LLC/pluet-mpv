@@ -314,6 +314,7 @@ stay for reference and run only by hand.
 | `test_mediacodec_timing.sh` | vo_mediacodec cadence, vsync snapping, release timing, present stats | manual (android series, out of CI) |
 | `test_mediacodec_vsync.sh` | the Choreographer vsync sampler against Android 11's behaviour | manual (android series, out of CI) |
 | `test_osd_sub_schedule_lock.sh` | the OSD's subtitle schedule query keeps osd->lock free while a dec_sub renders, and pins the dec_subs against a swap; a stress run (patch 0304) | PR |
+| `test_secondary_sub_clear.sh` | a secondary subtitle moved off the primary one: whole lines, up or down, never off the screen, and its change id says so (patch 0447) | PR |
 | `test_sub_ass_render_threads.sh` | `--sub-ass-render-threads` reaches `ass_set_threads()`, auto by default (patch 0305) | PR |
 | `test_pgs_palette.sh` | PGS palettes start transparent after an epoch boundary | PR, main |
 | `test_player_queue_frames.sh` | frame queueing and durations under vo_mediacodec | manual (android series, out of CI) |

@@ -266,3 +266,6 @@
 # A disc's title ends when its picture does, not when the reader is through
 # it; a menu after the film is its end (test_disc_end.sh).
 0440-player-a-disc-s-title-ends-when-its-picture-does.patch
+# Two subtitles at once: the secondary one's own color and alignment, and
+# never over the primary one (test_secondary_sub_clear.sh).
+0447-sub-a-secondary-subtitle-of-its-own-kept-clear.patch
