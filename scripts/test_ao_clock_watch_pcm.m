@@ -12,6 +12,12 @@ static void stop_from_outside(struct ao *ao)
     [((struct priv *)ao->priv)->synchronizer setRate:0];
 }
 
+// Its queue has sound again: the renderer is asked, as it asks by itself.
+static void pcm_ask(struct ao *ao)
+{
+    dispatch_sync(((struct priv *)ao->priv)->queue, ^{ pcm_request_data(ao); });
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -63,6 +69,24 @@ int main(void)
         audio_out_avfoundation.set_pause(ao, false);
         sleep_ms(500);
         CHECK(look(ao).rate == 1 && look(ao).time > paused.time, "and the resume plays on");
+
+        // A server that sends nothing for longer than a clock may stand, then
+        // a seek that takes as long: neither is a stopped clock.
+        lines_before = logged("clock");
+        core_empty = true;
+        sleep_ms(5500);
+        core_empty = false;
+        pcm_ask(ao);
+        sleep_ms(500);
+        s = look(ao);
+        CHECK(s.rate == 1 && s.count && !reloads && logged("clock") == lines_before,
+              "a slow server is left alone (%d lines)", logged("clock") - lines_before);
+        audio_out_avfoundation.reset(ao);
+        sleep_ms(5500);
+        CHECK(look(ao).rate == 0 && logged("clock") == lines_before, "a seek is left alone");
+        audio_out_avfoundation.start(ao);
+        sleep_ms(1000);
+        CHECK(look(ao).rate == 1 && !reloads && logged("clock") == lines_before, "and it plays on after it");
 
         // Stopped again each time it is started: a few steps, then the output
         // is asked to be opened again, once.

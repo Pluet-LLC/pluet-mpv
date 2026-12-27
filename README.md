@@ -249,7 +249,7 @@ stay for reference and run only by hand.
 | `test_avf_shader_target.sh` | the size vo_avfoundation renders `--glsl-shaders` at, and the part of the frame that fills it, per display-layer gravity | main |
 | `test_avf_timebase_servo.sh` | the timebase servo and rate decisions | main |
 | `test_audio_passthrough_fallback.sh` | the player's AO failure handling and PCM fallback (patch 0040), and its per-codec back-off until the route changes (0303); a plain reload flushes the decoder and reads the stream again once (0376) | PR |
-| `test_audio_reload_held_frame.sh` | an AO reload with a held frame still opens the next AO (patch 0034); the reload reads the sound again from where the picture stands (0376) | PR, main |
+| `test_audio_reload_held_frame.sh` | an AO reload with a held frame still opens the next AO (patch 0034), on the Linux and Apple sources; the reload reads the sound again from where the picture stands (0376) | PR, main |
 | `test_audiotrack_timing.sh` | AudioTrack clock, writes, passthrough, recreate retry, stream silence, pause, the passthrough resume and the core's resume clock (patch 0144), and a track whose core has no audio waiting instead of writing nothing (0150) | manual (android series, out of CI) |
 | `test_audiotrack_truehd.sh [media]` | raw TrueHD reassembly from IEC 61937 MAT bursts (needs host ffmpeg) | manual (android series, out of CI) |
 | `test_speed_refeed.sh` | a speed or pitch change with more than 0.25 s of sound queued makes that sound again at the new speed (0353's refeed), and not with passthrough, while paused or starting, with little queued, or for other options (patch 0361) | PR |
@@ -266,7 +266,7 @@ stay for reference and run only by hand.
 | `test_demux_stream_rewind.sh` | one stream's reader set back inside the demuxer's cache, the other streams untouched (patch 0375) | PR, main |
 | `test_demux_sub_preroll.sh` | an exact seek or a start with a subtitle on reads back for the subtitle shown at the target: it is handed on first, the picture and sound from the last keyframe at or before the target, nothing twice and nothing lost; without a keyframe in the stretch the plain exact seek; a seek queued meanwhile; Matroska, MP4, keyframe and the demuxer's own seeks left alone (patch 0425) | PR, main |
 | `test_ao_hold.sh` | `--ao-hold`: the output stays closed while the chain decodes, opens once when cleared; `ao-reload` while held (patches 0376, 0377) | PR, main |
-| `test_avf_osd_late.sh` | a subtitle handed to its layer after its time is shown, the first after a start or a skip too, and none is early; a real layer in a window (patch 0441; macOS with a screen) | PR |
+| `test_avf_osd_late.sh` | a subtitle handed to its layer after its time is shown, the first after a start or a skip too, and none is early; a real layer in a window (patch 0441; macOS with a screen, else a warning on the run) | PR |
 | `test_disc_end.sh` | a DVD image over http plays to its last frame though its end is read ahead, from the start, after skips near the end and back; then the next title or the end, once (patch 0440; needs a libmpv, ffmpeg, dvdauthor) | PR |
 | `test_disc_image_type.sh` | a `disc://` image is a Blu-ray or DVD to the demuxers and the player (patch 0378) | PR, main |
 | `test_gpu_emulated16_antiring.sh` | anti-ringing and polar scalers over emulated 16-bit planes (patches 0203, 0379) | PR, main |

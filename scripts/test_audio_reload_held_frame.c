@@ -182,6 +182,22 @@ static bool spdif_backed_off(struct MPContext *mpctx, struct track *t)
 }
 #endif
 
+#ifdef HAVE_SPEED_SPLICE
+// The Apple series (0362): no speed change is being cut in here, and none of
+// its sound is held. What it would call says so if it is called after all.
+#include "reload_held_frame_splice.inc"
+static int splices;
+static void splice_process(struct ao_chain *ao_c, struct mp_filter *f)
+{
+    (void)ao_c;
+    (void)f;
+    splices++;
+}
+static double ao_get_delay(struct ao *ao) { (void)ao; return 0; }
+static bool mp_pin_in_needs_data(struct mp_pin *p) { (void)p; return true; }
+#define MP_TARRAY_REMOVE_AT(p, num, at) (splices++, (void)(p), (num)--)
+#endif
+
 static void ao_process(struct mp_filter *f);
 void reload_audio_output(struct MPContext *mpctx);
 
@@ -280,6 +296,10 @@ int main(void)
     reload_audio_output(&r.mpctx);
     CHECK(r.ao_filter.wakeups == 0 && unrefs == 0,
           "no chain: the reload reached an ao filter that is not in use");
+
+#ifdef HAVE_SPEED_SPLICE
+    CHECK(!splices, "the reload cut in a speed change that was not asked for");
+#endif
 
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);

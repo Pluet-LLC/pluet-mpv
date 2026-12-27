@@ -24,6 +24,9 @@ for kind in PCM COMPRESSED; do
         "$root/scripts/test_ao_chosen_device.m" \
         -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework Foundation \
         -o "$workdir/$kind"
-    "$workdir/$kind" || status=1
+    "$workdir/$kind" | tee "$workdir/said" || status=1
+    # No failure, and not a pass either: CI shows this on the run's page.
+    ! grep -q '^skipped' "$workdir/said" \
+        || echo "::warning title=test_ao_chosen_device::skipped, nothing was checked: no second sound output here"
 done
 exit $status

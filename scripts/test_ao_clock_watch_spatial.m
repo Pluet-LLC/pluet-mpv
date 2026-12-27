@@ -65,6 +65,17 @@ int main(void)
         play(ao, 500, false);
         CHECK(now_of(ao) > at, "and the resume plays on");
 
+        // A server that sends nothing for longer than a clock may stand: the
+        // output holds the clock itself, and goes on when there is sound.
+        for (int n = 0; n < 44; n++) {
+            state_of(ao);
+            usleep(125 * 1000);
+        }
+        CHECK(!reloads && p->synchronizer.rate == 0, "a slow server is left alone");
+        at = now_of(ao);
+        play(ao, 1000, false);
+        CHECK(!reloads && now_of(ao) > at, "and it plays on after it");
+
         play(ao, 4000, true);
         CHECK(reloads == 1 && !fallbacks, "stopped each time: opened again, once (%d)", reloads);
         uninit(ao);

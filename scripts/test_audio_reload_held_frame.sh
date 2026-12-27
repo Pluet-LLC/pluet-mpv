@@ -10,11 +10,13 @@ source_dir="${1:-}"
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 if [[ -z "$source_dir" ]]; then
-    source_dir="$workdir/source"
-    # 0034 sits in series.common, so any group carries it. The linux tree:
-    # the apple one splices a speed change into ao_process (0362), which
-    # this harness does not stub; the android one is no longer tested.
-    (cd "$root" && python3 scripts/patches.py fetch-pinned mpv linux "$source_dir")
+    # 0034 sits in series.common, so any group carries it. Apple's ao_process
+    # also has the splice of a speed change (0362): both are run.
+    for group in linux apple; do
+        (cd "$root" && python3 scripts/patches.py fetch-pinned mpv "$group" "$workdir/$group")
+        bash "${BASH_SOURCE[0]}" "$workdir/$group"
+    done
+    exit 0
 fi
 E="$root/scripts/extract.py"
 audio="$source_dir/player/audio.c"
@@ -26,6 +28,11 @@ python3 "$E" symbol "$audio" "$workdir/reload_held_frame.inc" --append --fn relo
 defs=()
 if grep -q 'spdif_backed_off(mpctx, ao_c->track)' "$audio"; then
     defs+=(-DHAVE_SPDIF_BACKOFF)
+fi
+# The Apple series' ao_process() also has a speed change cut in (0362).
+if grep -q 'ao_c->splice_pending' "$audio"; then
+    defs+=(-DHAVE_SPEED_SPLICE)
+    grep '^#define SPLICE_REFILL_' "$audio" > "$workdir/reload_held_frame_splice.inc"
 fi
 # mpv builds its own sources without -Wsign-compare.
 cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function \

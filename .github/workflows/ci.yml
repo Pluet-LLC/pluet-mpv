@@ -281,7 +281,7 @@ jobs:
                 # series.common patches whose harnesses ran on the android tree
                 # until it left CI: 0208, 0240, 0209/0233, and 0204 with the
                 # oracle decoders of the ffmpeg/apple tree checked above
-                # ('ffmpeg' sorts before 'mpv'). 0034: the linux tree, below.
+                # ('ffmpeg' sorts before 'mpv').
                 subprocess.run(['bash', 'scripts/test_demux_refresh.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_demux_mkv_defer_tags.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_av_log_routing.sh', str(dest)], check=True)
@@ -289,10 +289,9 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_sd_lavc_picture_text.sh', str(dest)], check=True)
                 subprocess.run(['bash', 'scripts/test_demux_codec_profile.sh', str(dest),
                                 str(work / 'ffmpeg-apple')], check=True)
-              if component == 'mpv' and group == 'linux':
-                # 0034 (series.common), on the tree whose ao_process has no
-                # speed-change splice (apple's 0362), which the harness does
-                # not stub; it ran on the android tree until that left CI.
+              if component == 'mpv' and group in ('linux', 'apple'):
+                # 0034 (series.common), also on the tree whose ao_process()
+                # cuts in a speed change (apple's 0362).
                 subprocess.run(['bash', 'scripts/test_audio_reload_held_frame.sh', str(dest)], check=True)
               if component == 'ffmpeg' and group == 'apple':
                 # VideoToolbox's Dolby Vision profile 7 mode: plain C, stub types.

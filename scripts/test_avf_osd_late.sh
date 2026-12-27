@@ -2,7 +2,8 @@
 # A subtitle handed to the OSD layer after its time is shown all the same
 # (patch 0441), the first after a start or a skip too: vo_avfoundation's own
 # hand-over with a real layer in a window (test_avf_osd_late.m). Needs macOS
-# 14.4 and a screen that shows windows; without one it says "skipped". Pass an
+# 14.4 and a screen that shows windows; without one it says "skipped",
+# in CI as a warning on the run. Pass an
 # already-patched mpv tree for offline use; otherwise fetch and patch the
 # pinned source.
 set -euo pipefail
@@ -36,4 +37,11 @@ fi
 clang ${confirm[@]+"${confirm[@]}"} -O1 -fno-objc-arc -Wall -Wextra -Werror -Wno-unused-function -mmacosx-version-min=14.4 -I"$workdir" \
     -framework Cocoa -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework QuartzCore \
     -o "$workdir/test" "$root/scripts/test_avf_osd_late.m"
-"$workdir/test" || { code=$?; [ $code = 77 ] || exit $code; }
+code=0
+"$workdir/test" || code=$?
+if [[ $code == 77 ]]; then
+    # No failure, and not a pass either: CI shows this on the run's page.
+    echo "::warning title=test_avf_osd_late::skipped, nothing was checked: no screen here shows a layer"
+    exit 0
+fi
+exit $code
