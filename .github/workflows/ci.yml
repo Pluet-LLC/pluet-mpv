@@ -372,9 +372,10 @@ jobs:
       - name: Check the Apple licence texts
         run: python3 scripts/licenses.py apple --check
 
-  spatial:
-    name: Spatial audio
-    # The harnesses compile Objective-C and Swift against Apple's frameworks.
+  # On its own: it takes 20 minutes, and what it finds must not keep the
+  # sound's harnesses below from running.
+  late-subtitles:
+    name: Late subtitles
     permissions:
       contents: read
     runs-on: macos-26
@@ -391,6 +392,15 @@ jobs:
           if bash scripts/test_avf_osd_late.sh "$RUNNER_TEMP/mpv-late" | tee "$RUNNER_TEMP/late.txt"; then
             grep skipped "$RUNNER_TEMP/late.txt"
           fi
+
+  spatial:
+    name: Spatial audio
+    # The harnesses compile Objective-C and Swift against Apple's frameworks.
+    permissions:
+      contents: read
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Test spatial audio output
         run: bash scripts/test_ao_spatial.sh
