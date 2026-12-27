@@ -437,6 +437,9 @@ jobs:
       - name: Test the sound's clock stopped by the system
         run: bash scripts/test_ao_clock_watch.sh
 
+      - name: Test an audio session interruption without an end
+        run: bash scripts/test_ao_session_interruption.sh
+
       - name: Test AVFoundation passthrough resume at a time
         run: bash scripts/test_ao_avfoundation_resume_at.sh
 

@@ -276,3 +276,7 @@
 # app), goes on by itself, in the PCM sink and the spatial output
 # (test_ao_clock_watch.sh).
 0443-avfoundation-a-clock-the-system-stopped-goes-on.patch
+# An audio session interruption whose end is never told is over when the
+# session is given again, so a compressed stream is looked after again
+# (test_ao_session_interruption.sh). After 0443.
+0444-avfoundation-an-interruption-without-an-end.patch

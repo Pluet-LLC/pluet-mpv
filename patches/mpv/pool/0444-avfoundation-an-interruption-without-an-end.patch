@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 05:04:42 +0000
+Subject: [PATCH] avfoundation: an interruption without an end
+
+An interruption of the audio session holds off every check of a compressed
+stream's playhead: the resume, the start, the watchdog and the end. The system
+does not promise to tell of its end, and only an end, a pause and a resume, or
+a new start took the note back: a missed one left a stream that stood still
+unwatched for as long as nobody pressed anything.
+
+While the core has the stream playing, the session is now asked for again 5 s
+after the interruption began, every 5 s after that, and at once when the route
+changes. A call or an alarm that still has the sound refuses it. When it is
+given, the interruption is over: the player the system paused goes on, with a
+fresh window for the watchdog. Nothing is asked while paused.
+
+The notices are those of iOS and tvOS 27 there (ao_avf_watch.h), as for the
+PCM sink.
+
+Test: scripts/test_ao_session_interruption.sh, scripts/test_ao_clock_watch.sh.
+---
+ audio/out/ao_avfoundation.m | 89 +++++++++++++++++++++++++++----------
+ 1 file changed, 65 insertions(+), 24 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 7bbff29..1338898 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -356,8 +356,7 @@ @interface AVPSessionObserver : NSObject {
+     struct ao *ao;              // p->queue only
+     dispatch_queue_t queue;     // retained
+ }
+-- (void)handleInterruption:(NSNotification *)notification;
+-- (void)handleRouteChange:(NSNotification *)notification;
++- (void)handleSession:(NSNotification *)notification;
+ @end
+ #endif
+ 
+@@ -505,6 +504,7 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     bool avp_rebuilt;            // the item was made by avp_rebuild_item()
+     int avp_rebuilds;            // how many of them since the core's start
+     bool avp_interrupted;        // an audio session interruption is ongoing
++    struct avf_interruption avp_interruption; // when to ask whether it still is
+ #if TARGET_OS_IPHONE
+     AVPSessionObserver *session_observer;
+     // The output channels this output wanted of the route when it opened
+@@ -1371,6 +1371,45 @@ static void avp_update_transport(struct ao *ao)
+     spdif_reload(ao);
+ }
+ 
++// The player goes on after what the session or the route did to it: one the
++// core has playing is started if it was paused, and the watchdog gives it a
++// fresh window (if it does not move, it is restarted once and then gets a new
++// item).
++static void avp_go_on(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    avp_stall_hold(&p->avp_stall);
++    if (p->item && p->avp_playing && p->avp_rate_applied && p->player.rate == 0) {
++        MP_VERBOSE(ao, "resuming the player the session stopped\n");
++        [p->player setRate:1];
++    }
++}
++
++// An interruption holds every check of the playhead off, and the system need
++// not tell of its end: while the core has the stream playing, the session is
++// asked for again ("avf interruption"). Given, it is over.
++static void avp_check_interruption(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    struct avf_interruption *i = &p->avp_interruption;
++    int64_t now = mp_time_ns();
++
++    if (!p->avp_interrupted) {
++        avf_interruption_end(i);
++        return;
++    }
++    if (!i->on)
++        avf_interruption_begin(i, now);
++    if (!p->avp_playing || !avf_interruption_ask(i, now) || !avf_session_given())
++        return;
++    MP_WARN(ao, "the end of an audio session interruption was not told; the "
++            "session is given again, playing on\n");
++    p->avp_interrupted = false;
++    avf_interruption_end(i);
++    avp_go_on(ao);
++}
++
+ #if TARGET_OS_IPHONE
+ // Activate the audio session again, logging what refuses.
+ static void avp_activate_session(struct ao *ao, const char *why)
+@@ -1467,6 +1506,7 @@ static void feed_avp(struct ao *ao)
+     avp_apply_volume(ao);
+ #endif
+     sink_notes_due(ao);
++    avp_check_interruption(ao);
+     // How long the player took to go on after a resume: the picture's clock
+     // (vo_avfoundation's host clock) starts by what the core was told of
+     // that, which is only known ahead for a resume set for a time
+@@ -2901,20 +2941,22 @@ static void avp_session_event(struct ao *ao, NSString *name, NSDictionary *info)
+ 
+     if (!p->spdif || p->spdif_reload_requested)
+         return;
+-    if ([name isEqualToString:AVAudioSessionInterruptionNotification]) {
+-        NSUInteger type = [info[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+-        if (type == AVAudioSessionInterruptionTypeBegan) {
++    if (![name isEqualToString:AVAudioSessionRouteChangeNotification]) {
++        enum avf_session_event event = avf_session_event(name, info);
++        if (event == AVF_SESSION_INTERRUPTED) {
+             MP_VERBOSE(ao, "audio session interrupted\n");
+             p->avp_interrupted = true;
++            avf_interruption_begin(&p->avp_interruption, mp_time_ns());
+             avp_stall_hold(&p->avp_stall);
+-            return;
+         }
+-        NSUInteger options = [info[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
+-        MP_VERBOSE(ao, "audio session interruption ended%s\n",
+-                   options & AVAudioSessionInterruptionOptionShouldResume ?
+-                   " (should resume)" : "");
++        // (That the session is active is told of the output's own doing too.)
++        if (event != AVF_SESSION_RETURNED &&
++            (event != AVF_SESSION_ACTIVE || !p->avp_interrupted))
++            return;
++        MP_VERBOSE(ao, "audio session interruption ended\n");
+         p->avp_interrupted = false;
+-        avp_activate_session(ao, "interruption end");
++        if (event == AVF_SESSION_RETURNED)
++            avp_activate_session(ao, "interruption end");
+     } else {
+         NSUInteger reason = [info[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+         AVAudioSessionPortDescription *port =
+@@ -2924,12 +2966,13 @@ static void avp_session_event(struct ao *ao, NSString *name, NSDictionary *info)
+                    port ? port.portType.UTF8String : "none",
+                    (long)AVAudioSession.sharedInstance.maximumOutputNumberOfChannels);
+         route_changed(ao);
++        // An interruption may have ended with it.
++        avf_interruption_route_changed(&p->avp_interruption, mp_time_ns());
++        avp_check_interruption(ao);
++        if (p->avp_interrupted)
++            return;
+     }
+-    avp_stall_hold(&p->avp_stall);
+-    if (p->item && p->avp_playing && p->avp_rate_applied && p->player.rate == 0) {
+-        MP_VERBOSE(ao, "resuming the player the session stopped\n");
+-        [p->player setRate:1];
+-    }
++    avp_go_on(ao);
+ }
+ 
+ @implementation AVPSessionObserver
+@@ -2943,10 +2986,7 @@ - (void)deliver:(NSNotification *)notification {
+         [info release];
+     });
+ }
+-- (void)handleInterruption:(NSNotification *)notification {
+-    [self deliver:notification];
+-}
+-- (void)handleRouteChange:(NSNotification *)notification {
++- (void)handleSession:(NSNotification *)notification {
+     [self deliver:notification];
+ }
+ - (void)dealloc {
+@@ -3265,10 +3305,11 @@ static int init(struct ao *ao)
+         p->session_observer->queue = p->queue;
+         dispatch_retain(p->queue);
+         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+-        [nc addObserver:p->session_observer selector:@selector(handleInterruption:)
+-                   name:AVAudioSessionInterruptionNotification
+-                 object:AVAudioSession.sharedInstance];
+-        [nc addObserver:p->session_observer selector:@selector(handleRouteChange:)
++        for (NSNotificationName name in avf_session_notices()) {
++            [nc addObserver:p->session_observer selector:@selector(handleSession:)
++                       name:name object:AVAudioSession.sharedInstance];
++        }
++        [nc addObserver:p->session_observer selector:@selector(handleSession:)
+                    name:AVAudioSessionRouteChangeNotification
+                  object:AVAudioSession.sharedInstance];
+ #endif
