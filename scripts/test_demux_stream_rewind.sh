@@ -20,6 +20,10 @@ fi
 E="$root/scripts/extract.py"
 demux="$source_dir/demux/demux.c"
 python3 "$E" type "$demux" "$workdir/rewind_types.inc" --name demux_queue --name demux_stream
+python3 "$E" type "$demux" "$workdir/rewind_types.inc" --append --name run_packet --name demux_packet_run
+python3 "$E" symbol "$demux" "$workdir/rewind_entry.inc" --fn entry_last_pos --return int64_t
+python3 "$E" symbol "$demux" "$workdir/rewind_entry.inc" --append --fn entry_last_dts --return double
+python3 "$E" symbol "$demux" "$workdir/rewind_entry.inc" --append --fn set_reader_head --return void
 python3 "$E" range "$demux" "$workdir/rewind.inc" \
     --first 'bool demux_stream_rewind(struct demuxer *demuxer, struct sh_stream *stream,' \
     --last '// This is for demuxer implementations only. demuxer_select_track() sets the'

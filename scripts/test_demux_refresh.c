@@ -131,6 +131,13 @@ static void adjust_seek_range_on_packet(struct demux_stream *ds, struct demux_pa
 static void prune_old_packets(struct demux_internal *in) { (void)in; }
 // 0426: what a packet took in the cache file; none here has any.
 static void release_cached(struct demux_internal *in, struct demux_packet *dp) { (void)in; assert(!dp->is_cached); }
+// 0449: with no cache file, no packet is kept with another.
+static bool add_to_run(struct demux_queue *queue, struct demux_packet *dp)
+{
+    assert(!dp->is_cached);
+    (void)queue;
+    return false;
+}
 static void back_demux_see_packets(struct demux_stream *ds) { (void)ds; }
 static void wakeup_ds(struct demux_stream *ds) { (void)ds; }
 

@@ -109,6 +109,13 @@ jobs:
           export MPV_LIBS="-L$RUNNER_TEMP/libmpv-build -lmpv -Wl,-rpath,$RUNNER_TEMP/libmpv-build -Wl,-rpath,$RUNNER_TEMP/deps/lib"
           bash scripts/test_demux_rewind.sh soak
 
+      # 0449: packets kept together in the cache file come out as they went in.
+      - name: Test the packets kept together with that libmpv
+        run: |
+          export MPV_CFLAGS="-I$RUNNER_TEMP/libmpv-src/include"
+          export MPV_LIBS="-L$RUNNER_TEMP/libmpv-build -lmpv -Wl,-rpath,$RUNNER_TEMP/libmpv-build -Wl,-rpath,$RUNNER_TEMP/deps/lib"
+          bash scripts/test_demux_runs.sh
+
       # 0429: a disc image from a server waits out an outage; 0430: a seek to
       # a file's end is no failed read.
       - name: Test files from a server with that libmpv
