@@ -9,6 +9,7 @@
 # elsewhere, a host hidden in a user name, http for https), its value is in no
 # log line at any level nor in an error, a bad one is refused, and without the
 # option the requests are the same bytes as before.
+# (The disc image needs libdvdnav; without it that part is left out.)
 # Needs pkg-config to find libass and libplacebo as mpv wants them (else it is
 # skipped, or fails with REQUIRE=1), openssl (the command and the library),
 # libxml2, meson, ninja and python3.
@@ -50,13 +51,15 @@ mkdir -p "$workdir/ffmpeg-build"
     --enable-protocol=file,http,https,httpproxy,tcp,udp,tls,crypto \
     --enable-demuxer=hls,dash,mpegts,mov,aac,wav,srt --enable-muxer=hls,mpegts,mp4,dash \
     --enable-decoder=aac,pcm_s16le,subrip --enable-encoder=aac --enable-parser=aac \
-    --enable-indev=lavfi --enable-filter=sine,aresample,aformat,anull,abuffer,abuffersink \
+    --enable-filter=aresample,aformat,anull,abuffer,abuffersink \
     --enable-bsf=aac_adtstoasc >"$workdir/configure.log" 2>&1) || { tail -30 "$workdir/configure.log"; exit 1; }
 make -C "$workdir/ffmpeg-build" -j"$jobs" install >"$workdir/make.log" 2>&1 || { tail -50 "$workdir/make.log"; exit 1; }
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$PKG_CONFIG_PATH"
 export LD_LIBRARY_PATH="$prefix/lib:${LD_LIBRARY_PATH:-}"
+discs=disabled
+pkg-config --exists "dvdnav >= 4.2.0" "dvdread >= 4.1.0" && discs=enabled      # the disc image reader comes with it
 meson setup "$workdir/mpv-build" "$mpv_dir" --buildtype=release --auto-features=disabled -Dgl=disabled -Dgpl=true \
-    -Dlibmpv=true -Dcplayer=false >"$workdir/meson.log" 2>&1 || { tail -30 "$workdir/meson.log"; exit 1; }
+    -Dlibmpv=true -Dcplayer=false -Ddvdnav=$discs >"$workdir/meson.log" 2>&1 || { tail -30 "$workdir/meson.log"; exit 1; }
 ninja -C "$workdir/mpv-build" -j"$jobs" >"$workdir/ninja.log" 2>&1 || { tail -50 "$workdir/ninja.log"; exit 1; }
 libmpv="$(find "$workdir/mpv-build" -maxdepth 1 \( -name 'libmpv.so' -o -name 'libmpv.dylib' \) | head -1)"
 if [[ -n "${KEEP:-}" ]]; then cp -R "$prefix" "$KEEP/"; cp "$libmpv" "$KEEP/"; fi

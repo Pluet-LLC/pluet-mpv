@@ -202,7 +202,7 @@ class LogMessage(C.Structure):
 for f in ("mpv_create", "mpv_wait_event", "mpv_get_property_string", "mpv_error_string"):
     getattr(lib, f).restype = {"mpv_create": C.c_void_p, "mpv_wait_event": C.POINTER(Event),
                                "mpv_get_property_string": C.c_void_p, "mpv_error_string": C.c_char_p}[f]
-EV_SHUTDOWN, EV_LOG, EV_END, EV_LOADED, EV_RESTART = 1, 2, 7, 8, 21
+EV_LOG, EV_START, EV_END, EV_RESTART = 2, 6, 7, 21
 FMT_STRING, FMT_NODE, FMT_ARRAY, FMT_MAP = 1, 6, 7, 8
 
 
@@ -231,17 +231,14 @@ class Mpv:
         # Every line there is, from before the first option.
         lib.mpv_request_log_messages(self.h, b"trace")
         self.logfile = WORK / f"mpv{len(ALL_LOGS)}.log"
-        self.ended = self.loaded = False
+        self.started = self.ended = self.loaded = False
         self.log = []
         ALL_LOGS.append(self)
         self.opt("log-file", str(self.logfile))
         self.opt("msg-level", "all=trace")
         for k, v in {"vo": "null", "ao": "null", "config": "no", "idle": "yes", "pause": "yes",
-                     "osc": "no", "audio-client-name": "t", "tls-verify": "no",
-                     "load-scripts": "no", **options}.items():
-            r = self.opt(k.replace("_", "-"), v)
-            if k not in ("osc", "load_scripts"):
-                check(r >= 0, f"option {k}")
+                     "tls-verify": "no", **options}.items():
+            check(self.opt(k.replace("_", "-"), v) >= 0, f"option {k}")
         if headers:
             check(self.set_list("http-origin-headers", headers) >= 0, "the option is taken")
         check(lib.mpv_initialize(self.h) >= 0, "mpv_initialize")
@@ -279,23 +276,28 @@ class Mpv:
             if e.event_id == EV_LOG:
                 m = C.cast(e.data, C.POINTER(LogMessage)).contents
                 self.log.append(m.text.decode("utf-8", "replace"))
+            elif e.event_id == EV_START:
+                self.started, self.ended, self.loaded = True, False, False
             elif e.event_id == EV_END:
-                self.ended = True
+                self.ended = self.started
             elif e.event_id == EV_RESTART:
                 self.loaded = True
             if until():
                 return True
         return False
 
+    def opened(self, secs=15):
+        """The file just asked for plays (the end of the one before it is none of its own)."""
+        return self.pump(lambda: self.started and (self.loaded or self.ended), secs) and self.loaded
+
     def load(self, url, options=None):
-        self.ended = self.loaded = False
+        self.started = False
         if options is None:
             r = self.cmd("loadfile", url, "replace")
         else:
             r = self.cmd_node(["loadfile", url, "replace", "-1", options])
         check(r >= 0, f"loadfile: {lib.mpv_error_string(r).decode()}")
-        ok = self.pump(lambda: self.loaded or self.ended)
-        return ok and self.loaded
+        return self.opened()
 
     def seek(self, to):
         self.loaded = False
@@ -336,8 +338,9 @@ def made(args, folder):
     return {p.name: p.read_bytes() for p in d.iterdir()}
 
 
-SOUND = ["-f", "lavfi", "-i", "sine=duration=12:sample_rate=48000"]
 SMALL, LARGE = wav(60), wav(240)     # 11 MB, 46 MB (several connections from 32 MB)
+(WORK / "sound.wav").write_bytes(wav(12))
+SOUND = ["-i", WORK / "sound.wav"]
 SRT = b"1\n00:00:00,000 --> 00:00:50,000\nhello\n\n"
 key = WORK / "key.bin"
 key.write_bytes(bytes(range(16)))
@@ -405,7 +408,6 @@ def direct():
     check(m.seek(50) and m.seek(5) and m.seek(40), "seeks in it")
     got = take_all()
     check(len(got["a"]) >= 3, "seeks ask the server again")
-    check(len({r.conn for r in got["a"]}) < len(got["a"]), "on a kept connection")
     check(mine(got["a"], VALUE), "every request, after a seek too, has the header")
     check(all(r.get("X-Odd") == [ODD] and r.get("X-Big") == [BIG] for r in got["a"]),
           "values arrive as they are, whatever is in them and however long")
@@ -421,14 +423,14 @@ def direct():
     got = take_all()
     check(len(got["a"]) >= 2 and mine(got["a"], VALUE), "a subtitle and a sound file of the server have it")
     check(len(got["b"]) >= 2 and none(got["b"]), "those of another server don't")
-    m.cmd("loadfile", "disc://" + A.url("/disc.iso"), "replace")
-    m.pump(lambda: m.ended, 10)
-    m.cmd("loadfile", "disc://" + B.url("/disc.iso"), "replace")
-    m.ended = False
-    m.pump(lambda: m.ended, 10)
-    got = take_all()
-    check(got["a"] and mine(got["a"], VALUE), "a disc image of the server has it")
-    check(got["b"] and none(got["b"]), "one of another server doesn't")
+    if "disc" in m.get("protocol-list").split(","):
+        for s in (A, B):
+            m.load("disc://" + s.url("/disc.iso"))
+        got = take_all()
+        check(got["a"] and mine(got["a"], VALUE), "a disc image of the server has it")
+        check(got["b"] and none(got["b"]), "one of another server doesn't")
+    else:
+        print("disc images: not in this libmpv")
     m.close()
 
 
@@ -525,6 +527,7 @@ def segments():
         check(got["a"] and mine(got["a"], VALUE), f"{path}: every request here has it")
         if not there:
             check(len(got["a"]) >= 6 and not got["b"], f"{path}: all of it from here")
+            check(path != "/fmp4/a.m3u8" or len({r.conn for r in got["a"]}) < len(got["a"]), "on kept connections too")
         else:
             check(got["b"] and none(got["b"]), f"{path}: none there has it ({len(got['b'])} requests)")
     m.close()
@@ -542,8 +545,8 @@ def several_connections():
         m.cmd("stop")
         m.pump(lambda: False, 0.3)
         got = take_all()["proxy"]
-        here = [r for r in got if r.target.startswith("http://media.example.com/")]
-        there = [r for r in got if r.target.startswith("http://other.example.com/")]
+        here = [r for r in got if r.target.startswith("http://media.example.com:80/")]
+        there = [r for r in got if r.target.startswith("http://other.example.com:80/")]
         check(here and mine(here, VALUE), f"{path}: every request of the server has it")
         check(len({r.conn for r in got}) >= 3, f"{path}: several connections")
         if host == "other":
@@ -586,9 +589,9 @@ def for_one_file():
     check(got["b"] and all(r.get("X-B") == [FOR_B] and not r.get(NAME) for r in got["b"]), "each server its own (away)")
     # The app's bridges write one string for loadfile, its parts by length.
     text = f"start=1,http-origin-headers=%{len(two.encode())}%{two}"
-    m.loaded = m.ended = False
+    m.started = False
     check(m.cmd("loadfile", A.url("/small.wav"), "replace", "-1", text) >= 0, "as one string")
-    check(m.pump(lambda: m.loaded or m.ended) and m.loaded, "plays")
+    check(m.opened(), "plays")
     got = take_all()
     check(got["a"] and all(r.get("X-Odd") == [ODD] for r in got["a"]), "the same as one string")
     check(m.load(A.url("/small.wav")), "the next file")
@@ -655,12 +658,15 @@ def as_before():
     check(len(fields) == len(plain) and all(b"Origin: https://channel.example.com\r\nX-Any: 1\r\n" in r and
                                             b"Referer: https://channel.example.com/\r\n" in r for r in fields),
           "--http-header-fields: to every address, as before")
+
+    def here(raw):
+        return f"Host: 127.0.0.1:{A.port}\r\n".encode() in raw
     both = ask([item(A)], http_header_fields="X-Any: 1")
-    check(all(b"X-Any: 1\r\n" in r for r in both) and sum(NAME.encode() in r for r in both) == len(plain) - 1,
+    check(len(both) == len(plain) and all(b"X-Any: 1\r\n" in r and (NAME.encode() in r) == here(r) for r in both),
           "both: each its own way")
     agent = ask([item(A, "curl/8", "User-Agent")])
-    check(sum(b"User-Agent: curl/8\r\n" in r for r in agent) == len(plain) - 1 and
-          all(r.count(b"User-Agent: ") == 1 for r in agent), "a server's own User-Agent takes the place of mpv's")
+    check(len(agent) == len(plain) and all((b"User-Agent: curl/8\r\n" in r) == here(r) and
+                                           r.count(b"User-Agent: ") == 1 for r in agent), "a server's own User-Agent takes the place of mpv's")
 
 
 def logs():
