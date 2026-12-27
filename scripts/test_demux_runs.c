@@ -9,6 +9,7 @@
 //        <most KiB the clip may hold in memory> [whole: no seeks (TrueHD's
 //        passthrough frames after a seek depend on what came before them)]
 #include <mpv/client.h>
+#include <dirent.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -141,6 +142,21 @@ static int same_end(const char *got, const char *want, size_t *n, size_t slack)
     return ok;
 }
 
+// What the cache file in [dir] takes there.
+static double file_on_disk(const char *dir)
+{
+    double all = 0;
+    struct dirent *e;
+    DIR *d = opendir(dir);
+    while (d && (e = readdir(d))) {
+        char f[1200]; struct stat st;
+        snprintf(f, sizeof f, "%s/%s", dir, e->d_name);
+        if (strstr(e->d_name, "mpv-cache") && !stat(f, &st)) all += st.st_blocks * 512.0;
+    }
+    if (d) closedir(d);
+    return all;
+}
+
 int main(int argc, char **argv)
 {
     const char *clip = argv[1], *dir = argv[2], *spdif = argv[3];
@@ -198,6 +214,30 @@ int main(int argc, char **argv)
         expect(ok, msg);
     }
     expect(met, "two ranges met");
+
+    // All of it dropped (drop-buffers: the app is left alone): the file's
+    // space goes back to the system, and playback goes on as if it was never
+    // there, reading into the file again. While it reads and once it is done.
+    for (int i = 0; i < 6; i++) {
+        double to = dur * 0.3;
+        h = make(ref, NULL, spdif, NULL); load(h, clip); seek(h, to); play_out(h);
+        h = make(got, dir, spdif, NULL); sets(h, "demuxer-cache-unlink-files", "whendone"); load(h, clip);
+        cached_to(h, i % 2 ? dur - 1 : 3);
+        double was = file_on_disk(dir);
+        sets(h, "cache-secs", "1"); sets(h, "demuxer-readahead-secs", "1");
+        const char *drop[] = {"drop-buffers", NULL};
+        check(mpv_command(h, drop), "drop-buffers");
+        seek(h, to);
+        for (int w = 0; w < 50 && i % 2 && file_on_disk(dir) > was / 3; w++) usleep(20000);
+        double is = file_on_disk(dir);
+        sets(h, "cache-secs", "1000"); sets(h, "demuxer-readahead-secs", "1000");
+        cached_to(h, dur - 1);
+        play_out(h);
+        ok = same_end(got, ref, &n, slack);
+        snprintf(msg, sizeof msg, "dropped %s: the file %.0f KiB, then %.0f; the same after it",
+                 i % 2 ? "when all was read" : "while it reads", was / 1024, is / 1024);
+        expect(ok && was > 0 && (i % 2 == 0 || is < was / 3), msg);
+    }
 
     expect(read_errors == 0, "nothing of the file failed to be read");
     return failures != 0;
