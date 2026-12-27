@@ -293,6 +293,7 @@ stay for reference and run only by hand.
 | `test_hevc_hwaccel_tables.sh` | a frame started under a hwaccel is never decoded in software (FFmpeg 0302), and every `tab_mvf` reader is reviewed; structural | PR |
 | `test_lavc_busy_policy.sh` | decoders that wake the filter themselves are not spun | manual (android series, out of CI) |
 | `test_libass_series.sh` | the libass series: change detection, renderer handoff, shape cache, a frame's events however the track changed (event blocks), cache keys whatever their padding holds, layers a clip hides | main |
+| `test_libass_memory.sh` | the memory errors libass' master fixed after the pin (libass 0019), each made to happen under ASan and UBSan: an empty file in another code page, the bidi brackets' array, extreme numbers, failed allocations | main |
 | `test_libass_rounding.c` | ARMv7 VFP rounding; cross-compile and run on an ARMv7 device (header) | manual |
 | `test_libass_key_padding.c` | the cache key harness of `test_libass_series.sh` on the one ABI that pads those keys; cross-compile and run on an ARMv7 device (header) | manual |
 | `test_mediacodec_crop.sh` | MediaCodec output crop parsing | manual (android series, out of CI) |

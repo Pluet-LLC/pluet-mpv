@@ -72,3 +72,8 @@
 # Sizes and places from a script's values held within int's range, so their
 # arithmetic never wraps (found by scripts/test_libass_stress.sh).
 0018-ass-hold-sizes-and-places-from-a-script-s-values-within-int-s-range.patch
+# Memory errors fixed on libass' master after 0.17.5 (a heap overflow in the
+# bidi bracket array, double frees when a font can't be added, arrays believed
+# to have grown, an empty file in another code page): drop at a pin that has
+# them (scripts/test_libass_memory.sh).
+0019-ass-fix-memory-errors-that-upstream-fixed-after-0.17.5.patch

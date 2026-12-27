@@ -213,6 +213,9 @@ jobs:
       - name: Test libass series under TSan
         run: SANITIZE=thread bash ./scripts/test_libass_series.sh
 
+      - name: Test the libass memory fixes taken from upstream
+        run: bash ./scripts/test_libass_memory.sh
+
       - name: Stress libass under ASan and UBSan
         run: COUNT=80 SANITIZE=address,undefined bash ./scripts/test_libass_stress.sh
 
