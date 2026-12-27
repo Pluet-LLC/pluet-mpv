@@ -22,6 +22,17 @@ static void play(struct ao *ao, int ms, bool stop_it)
     }
 }
 
+// The clock stopped each time it runs, for `ms` or until the output asks to be
+// opened again, which the player does at once. By the clock: a slow machine
+// takes many times the sleeps' length.
+static void play_stopped(struct ao *ao, int ms)
+{
+    int before = reloads;
+    int64_t end = ns_from_time(CMClockGetTime(CMClockGetHostTimeClock())) + ms * MS;
+    while (reloads == before && ns_from_time(CMClockGetTime(CMClockGetHostTimeClock())) < end)
+        play(ao, 125, true);
+}
+
 static struct ao *open_playing(void)
 {
     sink = new_sink();
@@ -76,13 +87,14 @@ int main(void)
         play(ao, 1000, false);
         CHECK(!reloads && now_of(ao) > at, "and it plays on after it");
 
-        play(ao, 4000, true);
+        play_stopped(ao, 8000);
+        play(ao, 500, true);
         CHECK(reloads == 1 && !fallbacks, "stopped each time: opened again, once (%d)", reloads);
         uninit(ao);
         for (int n = 0; n < 3; n++) {
             int before = reloads;
             ao = open_playing();
-            play(ao, 3500, true);
+            play_stopped(ao, n < 2 ? 8000 : 3500);
             CHECK(reloads == before + (n < 2), "output %d: %d", n + 2, reloads - before);
             uninit(ao);
         }
