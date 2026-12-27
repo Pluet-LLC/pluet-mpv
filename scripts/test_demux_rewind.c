@@ -22,7 +22,8 @@
 
 #define MIB (1024.0 * 1024.0)
 #define MAXF 20000
-struct frames { int n; long long pts_ms[MAXF]; unsigned long long sum[MAXF]; };
+struct frames { int n; long long pts_ms[MAXF]; unsigned long long sum[MAXF]; char stepped[MAXF];
+                unsigned long long end; };  // the picture it ended on
 static struct frames ref, f;
 static int read_errors, stopped;
 static int failures;
@@ -183,11 +184,21 @@ static int step(mpv_handle *h, struct frames *fr, int n)
             take_log(mpv_wait_event(h, 0.002));
             int eof = 0; mpv_get_property(h, "eof-reached", MPV_FORMAT_FLAG, &eof);
             double t = getd(h, "time-pos", -1);
-            if (t != before && t >= 0) { moved = 1; break; }
-            if (eof) return 1;
+            if (eof) { fr->end = frame_hash(h); return 1; }
+            // Once the last picture has been shown mpv's time is the sound's,
+            // until that ends too: the time moves with no new picture. A step
+            // that showed one pauses again; past the last it runs on to the
+            // end.
+            int paused = 0; mpv_get_property(h, "pause", MPV_FORMAT_FLAG, &paused);
+            if (t == before || t < 0 || !paused) continue;
+            // (Paused at the end, --keep-open, not by a picture.)
+            mpv_get_property(h, "eof-reached", MPV_FORMAT_FLAG, &eof);
+            if (eof) { fr->end = frame_hash(h); return 1; }
+            moved = 1; break;
         }
-        if (!moved) return 1;
+        if (!moved) { fr->end = frame_hash(h); return 1; }
         record(h, fr);
+        if (fr->n <= MAXF) fr->stepped[fr->n - 1] = 1;
         struct state s = cache_state(h);
         most_file = fmax(most_file, s.file); most_total = fmax(most_total, s.total);
     }
@@ -221,17 +232,33 @@ static void finish(mpv_handle *h, int min_frames)
 {
     mpv_terminate_destroy(h);
     pthread_join(channel.thread, NULL);
-    int bad = 0, found = 0;
+    int bad = 0, found = 0, missing = 0, last = -1;
     for (int i = 0; i < f.n; i++) {
         int j; for (j = 0; j < ref.n; j++) if (llabs(ref.pts_ms[j] - f.pts_ms[i]) <= 1) break;
-        if (j == ref.n) continue;
+        // The last picture may be read with the sound's time (step()): it is
+        // that one by its pixels, and nothing came after it.
+        if (j == ref.n && i == f.n - 1 && f.sum[i] == ref.sum[ref.n - 1]) j = ref.n - 1;
+        if (j == ref.n) {
+            printf("  picture %d at %lld ms isn't one of the clip's\n", i, (long long)f.pts_ms[i]);
+            continue;
+        }
         found++;
+        // One step, one picture on: none left out.
+        if (f.stepped[i] && last >= 0 && j != last + 1 && !(j == last && j == ref.n - 1)) {
+            printf("  picture %d at %lld ms: %d left out before it\n", i, (long long)f.pts_ms[i], j - last - 1);
+            missing++;
+        }
+        last = j;
+        if (ref.sum[j] != f.sum[i])
+            printf("  picture %d at %lld ms isn't the clip's there\n", i, (long long)f.pts_ms[i]);
         bad += ref.sum[j] != f.sum[i];
     }
-    char what[128];
-    snprintf(what, sizeof what, "%d pictures right, %d wrong, %d unknown, %d read errors",
-             found - bad, bad, f.n - found, read_errors);
-    expect(!bad && found == f.n && found >= min_frames && !read_errors, what);
+    // (The end can come with the last picture itself, not stepped to.)
+    expect(last >= ref.n - 2 && f.end == ref.sum[ref.n - 1], "it ends on the clip's last picture");
+    char what[160];
+    snprintf(what, sizeof what, "%d pictures right, %d wrong, %d unknown, %d steps with one left out, %d read errors",
+             found - bad, bad, f.n - found, missing, read_errors);
+    expect(!bad && !missing && found == f.n && found >= min_frames && !read_errors, what);
 }
 
 static int soak(const char *dir)
@@ -272,11 +299,14 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 3) return soak(dir);
 
-    mpv_handle *h = make(NULL, NULL);
+    // Without its sound, so that every time is a picture's own.
+    const char *silent[][2] = {{"aid", "no"}, {NULL, NULL}};
+    mpv_handle *h = make(NULL, silent);
     load(h, clip); record(h, &ref); step(h, &ref, MAXF);
     mpv_terminate_destroy(h);
     double t0 = ref.pts_ms[0] / 1000.0, dur = ref.pts_ms[ref.n - 1] / 1000.0;
     printf("reference: %d frames, %.2f to %.2f s\n", ref.n, t0, dur);
+    expect(ref.n == 2500, "every picture of the clip once (100 s at 25 a second)");
     if (ref.n < 1000) return 1;
 
     {
