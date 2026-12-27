@@ -168,6 +168,10 @@ class Proxy(Server):
 
 # ---- libmpv ----
 
+if sys.platform.startswith("linux"):
+    # A static libplacebo leaves its C++ to whoever loads libmpv; a player
+    # links it, Python doesn't.
+    C.CDLL("libstdc++.so.6", mode=C.RTLD_GLOBAL)
 lib = C.CDLL(LIBMPV)
 
 
