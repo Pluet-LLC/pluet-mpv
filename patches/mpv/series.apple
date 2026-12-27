@@ -272,3 +272,7 @@
 # handed over again, and a full layer loses no change
 # (test_avf_paused_osd.sh, test_avf_host_clock.sh).
 0442-avfoundation-subtitles-move-for-as-long-as-a-pause-lasts.patch
+# The sound's clock, stopped by the system (an interruption, a route, another
+# app), goes on by itself, in the PCM sink and the spatial output
+# (test_ao_clock_watch.sh).
+0443-avfoundation-a-clock-the-system-stopped-goes-on.patch

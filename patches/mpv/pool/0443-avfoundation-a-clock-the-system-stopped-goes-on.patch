@@ -1,0 +1,811 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 05:02:57 +0000
+Subject: [PATCH] avfoundation, spatial: a clock the system stopped goes on
+
+The system can set the rate of an output's render synchronizer to 0 without
+being asked: an interruption, a route that goes away, the sound of another
+app. Both outputs went by their own note that they had started the clock, so
+nothing started it again: the sound was gone, and the picture, which follows
+that clock, stood until somebody pressed pause and play.
+
+Both now look at the clock for as long as the core has it running, by one rule
+(audio/out/ao_avf_watch.h): at every rate change the system tells of (the PCM
+sink; the spatial output is read every 125 ms anyway) and once a second
+besides. A clock whose rate has been 0 for 0.1 s is started again from where it
+stands. If that does not help, the renderer is given its sound again, and then
+the output is opened again, which goes on from the picture's place. A clock
+that is said to run and does not move is treated the same after 4 s.
+
+It is never a fight: nothing is done while paused, or while the audio session
+is interrupted; the time between two steps doubles from 0.5 to 30 s; and at
+most three outputs are opened in a row for it, counted over the outputs. A
+clock that has run well for 5 s starts the count again. A clock that runs is
+only read.
+
+The interruption is told by the notices of iOS and tvOS 27
+(AVAudioSessionDidBecomeInactive, DidBecomeActive, ResumptionRecommendation),
+and by AVAudioSessionInterruptionNotification, deprecated there, on earlier
+systems. One whose end is never told ends when the session is given again,
+which is asked every 5 s, at a route change and at a start or resume.
+
+Test: scripts/test_ao_clock_watch.sh.
+---
+ audio/out/ao_avf_watch.h    | 260 ++++++++++++++++++++++++++++++++++++
+ audio/out/ao_avfoundation.m | 192 ++++++++++++++++++++++++--
+ audio/out/ao_spatial.m      | 119 +++++++++++++++++
+ 3 files changed, 561 insertions(+), 10 deletions(-)
+ create mode 100644 audio/out/ao_avf_watch.h
+
+diff --git a/audio/out/ao_avf_watch.h b/audio/out/ao_avf_watch.h
+new file mode 100644
+index 0000000..7a94afa
+--- /dev/null
++++ b/audio/out/ao_avf_watch.h
+@@ -0,0 +1,260 @@
++// Private to the outputs that play through AVFoundation (ao_avfoundation,
++// ao_spatial). Not installed.
++//
++// The system stops an output's clock without being asked: an interruption, a
++// route that goes away, another app's sound. The film follows that clock, so
++// its picture stood with the sound for as long as nobody pressed pause and
++// play. The outputs look at the clock they started and set it going again, or
++// ask for the output to be opened again.
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++// --- avf clock watch (host-testable; keep freestanding)
++// A clock the driver started and the core wants running. `stopped`: its rate
++// is 0, which only the system does; that is acted on once it has lasted
++// AVF_CLOCK_SETTLE_NS (a change of the device stops it for a moment by
++// itself). A clock whose rate is not 0 and that stands all the same is given
++// AVF_CLOCK_STALL_NS: an output takes its time to begin.
++//
++// What is done, one step at a time, each only if the one before it did not set
++// the clock going: start it again, hand the renderer its sound again, open the
++// output again. The time between two steps doubles, and after AVF_CLOCK_REOPENS
++// outputs opened in a row the clock is only started again, every
++// AVF_CLOCK_WAIT_MAX_NS at the most: a clock the system keeps stopped is never
++// fought over. A clock that has run for AVF_CLOCK_WELL_NS ends all of it.
++#define AVF_CLOCK_SETTLE_NS     INT64_C(100000000)
++#define AVF_CLOCK_STALL_NS      INT64_C(4000000000)
++#define AVF_CLOCK_STEP_NS       INT64_C(500000000)
++#define AVF_CLOCK_WAIT_MAX_NS   INT64_C(30000000000)
++#define AVF_CLOCK_WELL_NS       INT64_C(5000000000)
++#define AVF_CLOCK_LOOK_NS       INT64_C(1000000000)
++#define AVF_CLOCK_REOPENS       3
++// An output opened within this of one that asked for it goes on from its count.
++#define AVF_CLOCK_CARRY_NS      INT64_C(10000000000)
++
++enum avf_clock_step {
++    AVF_CLOCK_NONE,
++    AVF_CLOCK_START,        // stop the clock and start it from where it stands
++    AVF_CLOCK_HAND_OVER,    // the same, with the renderer's sound given again
++    AVF_CLOCK_REOPEN,       // open the output again
++};
++
++struct avf_clock_watch {
++    int64_t pos_ns;         // the clock at the last look
++    int64_t moved_at;       // when it was last seen to move; 0: not looked at
++    int64_t stopped_at;     // since when its rate is 0; 0: it is not
++    int64_t well_since;     // since when it moves; 0: it does not
++    int64_t next_at;        // no step before this
++    int steps;              // taken since it last ran well
++    int reopens;            // outputs opened in a row for this
++};
++
++// The driver started the clock, or stopped it: what was seen is of no use.
++// The steps taken stay counted.
++static inline void avf_clock_watch_restart(struct avf_clock_watch *w)
++{
++    w->moved_at = w->stopped_at = w->well_since = 0;
++}
++
++// The system said that something changed (an interruption's end, a route): the
++// next step is not waited for.
++static inline void avf_clock_watch_changed(struct avf_clock_watch *w)
++{
++    w->next_at = 0;
++}
++
++// One look at the clock, pos_ns being its time. `held`: it cannot run now (an
++// interruption) and is left alone. `failed`: the renderer takes nothing more.
++// *again_ns: how long until the next look.
++static inline enum avf_clock_step avf_clock_watch_look(struct avf_clock_watch *w,
++                                                       int64_t now, int64_t pos_ns,
++                                                       bool stopped, bool failed,
++                                                       bool held, int64_t *again_ns)
++{
++    *again_ns = AVF_CLOCK_LOOK_NS;
++    bool moved = w->moved_at && pos_ns > w->pos_ns;
++    if (!w->moved_at || moved)
++        w->moved_at = now;
++    w->pos_ns = pos_ns;
++    if (held) {
++        // The time to start begins with the interruption's end.
++        avf_clock_watch_restart(w);
++        return AVF_CLOCK_NONE;
++    }
++    if (!stopped && !failed) {
++        w->stopped_at = 0;
++        if (moved) {
++            if (!w->well_since)
++                w->well_since = now;
++            if (now - w->well_since >= AVF_CLOCK_WELL_NS)
++                w->steps = w->reopens = 0;
++            return AVF_CLOCK_NONE;
++        }
++    }
++    int64_t due = w->moved_at + AVF_CLOCK_STALL_NS;
++    if (stopped || failed) {
++        if (!w->stopped_at)
++            w->stopped_at = now;
++        due = w->stopped_at + (failed ? 0 : AVF_CLOCK_SETTLE_NS);
++    }
++    if (due < w->next_at)
++        due = w->next_at;
++    if (now < due) {
++        if (due - now < *again_ns)
++            *again_ns = due - now;
++        return AVF_CLOCK_NONE;
++    }
++    int step = w->steps++;
++    int64_t wait = step < 6 ? AVF_CLOCK_STEP_NS << step : AVF_CLOCK_WAIT_MAX_NS;
++    w->next_at = now + wait;
++    avf_clock_watch_restart(w);
++    if (wait < *again_ns)
++        *again_ns = wait;
++    if (w->reopens < AVF_CLOCK_REOPENS && (step >= 2 || failed)) {
++        w->reopens++;
++        return AVF_CLOCK_REOPEN;
++    }
++    return failed || step == 1 ? AVF_CLOCK_HAND_OVER : AVF_CLOCK_START;
++}
++
++// The count of outputs opened in a row, from the output that asks for the next
++// one to that one: whose player's, and when.
++struct avf_clock_carry {
++    const void *owner;
++    int reopens;
++    int64_t at_ns;
++};
++
++static inline void avf_clock_carry_put(struct avf_clock_carry *c, const void *owner,
++                                       const struct avf_clock_watch *w, int64_t now)
++{
++    *c = (struct avf_clock_carry){owner, w->reopens, now};
++}
++
++static inline void avf_clock_carry_take(struct avf_clock_carry *c, const void *owner,
++                                        struct avf_clock_watch *w, int64_t now)
++{
++    if (c->reopens && c->owner == owner) {
++        if (now - c->at_ns < AVF_CLOCK_CARRY_NS)
++            w->reopens = c->reopens;
++        c->reopens = 0;
++    }
++}
++// --- end avf clock watch
++
++// --- avf interruption (host-testable; keep freestanding)
++// An interruption of the audio session. The system tells of its beginning and
++// does not promise to tell of its end. While it lasts, nothing is expected of
++// the clock and nothing tried; so while the core has the output playing, the
++// session is asked for again AVF_INTERRUPTION_ASK_NS after the beginning, that
++// long after every refusal, and at once when the route changes. A session
++// that is given is the end of the interruption (a call, Siri or an alarm that
++// still has the sound refuses it).
++#define AVF_INTERRUPTION_ASK_NS INT64_C(5000000000)
++
++struct avf_interruption {
++    bool on;
++    int64_t ask_at;
++};
++
++static inline void avf_interruption_begin(struct avf_interruption *i, int64_t now)
++{
++    i->on = true;
++    i->ask_at = now + AVF_INTERRUPTION_ASK_NS;
++}
++
++static inline void avf_interruption_end(struct avf_interruption *i)
++{
++    i->on = false;
++}
++
++static inline void avf_interruption_route_changed(struct avf_interruption *i, int64_t now)
++{
++    i->ask_at = now;
++}
++
++// Whether to ask for the session now.
++static inline bool avf_interruption_ask(struct avf_interruption *i, int64_t now)
++{
++    if (!i->on || now < i->ask_at)
++        return false;
++    i->ask_at = now + AVF_INTERRUPTION_ASK_NS;
++    return true;
++}
++// --- end avf interruption
++
++#ifdef __OBJC__
++#include <TargetConditionals.h>
++#if TARGET_OS_IPHONE
++#import <AVFoundation/AVFoundation.h>
++
++// The session's notices of an interruption: AVAudioSessionDidBecomeInactive-,
++// DidBecomeActive- and ResumptionRecommendationNotification from iOS and tvOS
++// 27, where AVAudioSessionInterruptionNotification is deprecated; that one on
++// earlier systems, and in a build against an earlier SDK.
++#if defined(__IPHONE_27_0) || defined(__TVOS_27_0)
++#define AVF_SESSION_27 1
++#else
++#define AVF_SESSION_27 0
++#endif
++
++enum avf_session_event {
++    AVF_SESSION_OTHER,
++    AVF_SESSION_INTERRUPTED,
++    AVF_SESSION_ACTIVE,         // it is active, so not interrupted (any more)
++    AVF_SESSION_RETURNED,       // the interruption is over: it can be active
++};
++
++static inline NSArray<NSNotificationName> *avf_session_notices(void)
++{
++#if AVF_SESSION_27
++    if (@available(iOS 27.0, tvOS 27.0, *)) {
++        return @[AVAudioSessionDidBecomeInactiveNotification,
++                 AVAudioSessionDidBecomeActiveNotification,
++                 AVAudioSessionResumptionRecommendationNotification];
++    }
++#endif
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    return @[AVAudioSessionInterruptionNotification];
++#pragma clang diagnostic pop
++}
++
++static inline enum avf_session_event avf_session_event(NSString *name, NSDictionary *info)
++{
++#if AVF_SESSION_27
++    if (@available(iOS 27.0, tvOS 27.0, *)) {
++        if ([name isEqualToString:AVAudioSessionDidBecomeInactiveNotification]) {
++            // (The app's own doing is no interruption.)
++            AVAudioSessionDeactivationContext *context = info[AVAudioSessionDeactivationContextKey];
++            return context.source == AVAudioSessionDeactivationSourceSystem
++                ? AVF_SESSION_INTERRUPTED : AVF_SESSION_OTHER;
++        }
++        if ([name isEqualToString:AVAudioSessionDidBecomeActiveNotification])
++            return AVF_SESSION_ACTIVE;
++        if ([name isEqualToString:AVAudioSessionResumptionRecommendationNotification])
++            return AVF_SESSION_RETURNED;
++        return AVF_SESSION_OTHER;
++    }
++#endif
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    if (![name isEqualToString:AVAudioSessionInterruptionNotification])
++        return AVF_SESSION_OTHER;
++    return [info[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] ==
++        AVAudioSessionInterruptionTypeBegan ? AVF_SESSION_INTERRUPTED : AVF_SESSION_RETURNED;
++#pragma clang diagnostic pop
++}
++#endif
++
++// Whether the system gives the app the audio session (on a Mac there is none).
++static inline bool avf_session_given(void)
++{
++#if TARGET_OS_IPHONE
++    return [AVAudioSession.sharedInstance setActive:YES error:nil];
++#else
++    return true;
++#endif
++}
++#endif
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 69db5eb..7bbff29 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -17,6 +17,7 @@
+ 
+ #include "ao.h"
+ #include "audio/format.h"
++#include "audio/out/ao_avf_watch.h"
+ #include "audio/out/ao_coreaudio_chmap.h"
+ #include "audio/out/ao_coreaudio_utils.h"
+ #include "common/common.h"
+@@ -57,11 +58,15 @@ @interface AVObserver : NSObject {
+ @public
+     struct ao *ao;              // p->queue only; NULL once the AO is closed
+     dispatch_queue_t queue;     // retained
+-    id tokens[3];               // the notification observers, retained
++    id tokens[7];               // the notification observers, retained
+ }
+ - (instancetype)initWithAO:(struct ao*)_ao;
+ - (void)handleRestartNotification:(NSNotification*)notification;
+ - (void)handleRouteChange;
++- (void)handleClock;
++#if TARGET_OS_IPHONE
++- (void)handleSession:(NSNotification*)notification;
++#endif
+ @end
+ 
+ @interface AVPLoader : NSObject <AVAssetResourceLoaderDelegate> {
+@@ -405,6 +410,14 @@ - (void)handleRouteChange:(NSNotification *)notification;
+     // and when (mp_time_ns(); 0: not looked at since it was started).
+     int64_t pcm_end_pos;
+     int64_t pcm_end_moved;
++    // The clock looked at while the driver has it started and the core gives
++    // sound (pcm_watch()): when the system says that its rate changed, and
++    // every AVF_CLOCK_LOOK_NS. The timer is one-shot, idle while the clock is
++    // stopped, left resumed for its whole life. p->queue only.
++    dispatch_source_t pcm_watch_timer;
++    struct avf_clock_watch pcm_clock_watch;
++    struct avf_interruption pcm_interruption;
++    bool pcm_reload_requested;
+ 
+     // Compressed AC3/EAC3 sink. The raw elementary stream is served to an
+     // AVPlayer through an AVAssetResourceLoader; the system's own Dolby
+@@ -1862,12 +1875,21 @@ static int64_t pcm_clock_ns(struct priv *p)
+     return CMTimeGetNanoseconds([p->synchronizer currentTime]);
+ }
+ 
++static void pcm_watch_in(struct priv *p, int64_t ns)
++{
++    dispatch_source_set_timer(p->pcm_watch_timer, dispatch_time(DISPATCH_TIME_NOW, ns),
++                              DISPATCH_TIME_FOREVER, ns / 10);
++}
++
+ // Stop the clock where it is. p->queue only.
+ static void pcm_halt(struct priv *p)
+ {
+     [p->synchronizer setRate:0];
+     p->pcm_running = false;
+     p->pcm_sched_at = 0;
++    avf_clock_watch_restart(&p->pcm_clock_watch);
++    dispatch_source_set_timer(p->pcm_watch_timer, DISPATCH_TIME_FOREVER,
++                              DISPATCH_TIME_FOREVER, 0);
+ }
+ 
+ // Start the stopped clock from where it stands, opt_start_ahead from now:
+@@ -1903,6 +1925,7 @@ static void pcm_run(struct ao *ao)
+         [p->synchronizer setRate:1];
+     p->pcm_running = true;
+     p->pcm_end_moved = 0;
++    pcm_watch_in(p, AVF_CLOCK_LOOK_NS);
+     // (Counting down, the clock can be below 0, where nothing held is -1.)
+     int64_t now = pcm_clock_ns(p);
+     if (p->pcm_held && p->end_time_av > now)
+@@ -2413,6 +2436,8 @@ static void start(struct ao *ao)
+     void (^pcm_start_block)(void) = ^{
+         p->pcm_started = true;
+         p->pcm_paused = false;
++        // (An interruption whose end was never told is asked after at once.)
++        avf_interruption_route_changed(&p->pcm_interruption, mp_time_ns());
+         // (After EOF the timer may be set for the end of what is held.)
+         if (p->pcm_eof)
+             pcm_stop_requests(p);
+@@ -2540,6 +2565,8 @@ static bool set_pause(struct ao *ao, bool paused)
+ 
+     void (^pcm_apply_pause)(void) = ^{
+         p->pcm_paused = paused;
++        if (!paused)
++            avf_interruption_route_changed(&p->pcm_interruption, mp_time_ns());
+         if (!paused && p->pcm_eof) {
+             // Only the rest of what was queued before EOF is played.
+             pcm_run(ao);
+@@ -2674,6 +2701,100 @@ static void route_changed(struct ao *ao)
+ }
+ #endif
+ 
++// The renderer is emptied and given what it has not played again, the clock
++// stopped where it stands.
++static void pcm_hand_over(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    pcm_stop_requests(p);
++    pcm_halt(p);
++    [p->renderer flush];
++    pcm_drop_played(p);
++    for (id b in p->pcm_queued)
++        [p->renderer enqueueSampleBuffer:(CMSampleBufferRef)b];
++    p->pcm_held = p->pcm_queued.count > 0;
++}
++
++// The count of outputs opened in a row for a clock that does not run
++// (avf_clock_watch), from the output that asks for the next to that one.
++static pthread_mutex_t pcm_clock_carry_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct avf_clock_carry pcm_clock_carry;
++
++// Look after the clock the driver started ("avf clock watch"): the system
++// stopped it, or it does not run, and the picture stands with it. Not after
++// EOF: what is left then is pcm_check_end()'s. p->queue only.
++static void pcm_watch(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    struct avf_clock_watch *w = &p->pcm_clock_watch;
++
++    if (!p->pcm_running || !p->pcm_started || p->pcm_paused || p->pcm_reload_requested)
++        return;
++    int64_t now = mp_time_ns();
++    if (avf_interruption_ask(&p->pcm_interruption, now) && avf_session_given()) {
++        MP_VERBOSE(ao, "the audio session is given again: its interruption is over\n");
++        avf_interruption_end(&p->pcm_interruption);
++        avf_clock_watch_changed(w);
++    }
++    // (A clock started for a time ahead stands until then.)
++    int64_t pos = pcm_clock_ns(p);
++    if (p->pcm_sched_at && p->synchronizer.rate != 0) {
++        pcm_watch_in(p, p->pcm_sched_at - now + AVF_CLOCK_LOOK_NS);
++        return;
++    }
++    bool stopped = p->synchronizer.rate == 0;
++    bool failed = p->renderer.status == AVQueuedSampleBufferRenderingStatusFailed;
++    int64_t again;
++    enum avf_clock_step step = avf_clock_watch_look(w, now, pos, stopped, failed,
++                                                    p->pcm_interruption.on, &again);
++    pcm_watch_in(p, again);
++    if (step == AVF_CLOCK_NONE)
++        return;
++    MP_WARN(ao, "the sound's clock %s at %.3f s (renderer %s); %s\n",
++            stopped ? "was stopped by the system" : "stands still", pos / 1e9,
++            sink_renderer_status(p),
++            step == AVF_CLOCK_START ? "started again" :
++            step == AVF_CLOCK_HAND_OVER ? "started again, the sound handed over again" :
++            "opening the output again");
++    if (step == AVF_CLOCK_REOPEN) {
++        pthread_mutex_lock(&pcm_clock_carry_lock);
++        avf_clock_carry_put(&pcm_clock_carry, ao->global, w, now);
++        pthread_mutex_unlock(&pcm_clock_carry_lock);
++        p->pcm_reload_requested = true;
++        ao_request_reload(ao);
++        return;
++    }
++    if (step == AVF_CLOCK_HAND_OVER) {
++        pcm_hand_over(ao);
++    } else {
++        pcm_halt(p);
++    }
++    pcm_run(ao);
++    if (step == AVF_CLOCK_HAND_OVER)
++        pcm_request_data(ao);
++    // (Not later than the next step may be due.)
++    pcm_watch_in(p, again);
++}
++
++#if TARGET_OS_IPHONE
++// A notice of the audio session's. p->queue only.
++static void pcm_session_event(struct ao *ao, enum avf_session_event event)
++{
++    struct priv *p = ao->priv;
++
++    if (event == AVF_SESSION_INTERRUPTED) {
++        MP_VERBOSE(ao, "audio session interrupted\n");
++        avf_interruption_begin(&p->pcm_interruption, mp_time_ns());
++    } else if (event != AVF_SESSION_OTHER && p->pcm_interruption.on) {
++        MP_VERBOSE(ao, "audio session interruption ended\n");
++        // Asked for at once.
++        avf_interruption_route_changed(&p->pcm_interruption, mp_time_ns());
++    }
++    pcm_watch(ao);
++}
++#endif
++
+ static void pcm_restart(struct ao *ao, NSString *notification)
+ {
+     struct priv *p = ao->priv;
+@@ -2694,13 +2815,7 @@ static void pcm_restart(struct ao *ao, NSString *notification)
+         ao_request_reload(ao);
+         return;
+     }
+-    pcm_stop_requests(p);
+-    pcm_halt(p);
+-    [p->renderer flush];
+-    pcm_drop_played(p);
+-    for (id b in p->pcm_queued)
+-        [p->renderer enqueueSampleBuffer:(CMSampleBufferRef)b];
+-    p->pcm_held = p->pcm_queued.count > 0;
++    pcm_hand_over(ao);
+     if (again) {
+         MP_VERBOSE(ao, "the audio output changed before the clock started; "
+                    "%d queued buffers handed over once more\n",
+@@ -2742,11 +2857,31 @@ - (void)handleRestartNotification:(NSNotification*)notification {
+ - (void)handleRouteChange {
+ #if TARGET_OS_IPHONE
+     dispatch_async(queue, ^{
+-        if (self->ao)
+-            route_changed(self->ao);
++        if (!self->ao)
++            return;
++        route_changed(self->ao);
++        struct priv *p = self->ao->priv;
++        avf_interruption_route_changed(&p->pcm_interruption, mp_time_ns());
++        avf_clock_watch_changed(&p->pcm_clock_watch);
++        pcm_watch(self->ao);
+     });
+ #endif
+ }
++- (void)handleClock {
++    dispatch_async(queue, ^{
++        if (self->ao)
++            pcm_watch(self->ao);
++    });
++}
++#if TARGET_OS_IPHONE
++- (void)handleSession:(NSNotification*)notification {
++    enum avf_session_event event = avf_session_event(notification.name, notification.userInfo);
++    dispatch_async(queue, ^{
++        if (self->ao)
++            pcm_session_event(self->ao, event);
++    });
++}
++#endif
+ - (void)dealloc {
+     dispatch_release(queue);
+     [super dealloc];
+@@ -3232,6 +3367,20 @@ static int init(struct ao *ao)
+     dispatch_source_set_timer(p->pcm_timer, DISPATCH_TIME_FOREVER,
+                               DISPATCH_TIME_FOREVER, 0);
+     dispatch_resume(p->pcm_timer);
++    if ((p->pcm_watch_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
++                                                     p->queue)) == NULL) {
++        MP_FATAL(ao, "failed to create the clock's timer\n");
++        goto error;
++    }
++    dispatch_source_set_event_handler(p->pcm_watch_timer, ^{
++        pcm_watch(ao);
++    });
++    dispatch_source_set_timer(p->pcm_watch_timer, DISPATCH_TIME_FOREVER,
++                              DISPATCH_TIME_FOREVER, 0);
++    dispatch_resume(p->pcm_watch_timer);
++    pthread_mutex_lock(&pcm_clock_carry_lock);
++    avf_clock_carry_take(&pcm_clock_carry, ao->global, &p->pcm_clock_watch, mp_time_ns());
++    pthread_mutex_unlock(&pcm_clock_carry_lock);
+ #if HAVE_MACOS_11_3_FEATURES
+     if (@available(tvOS 14.5, iOS 14.5, macOS 11.3, *)) {
+         [p->synchronizer setDelaysRateChangeUntilHasSufficientMediaData:NO];
+@@ -3293,7 +3442,22 @@ static int init(struct ao *ao)
+                 usingBlock:^(NSNotification *notification) {
+             [observer handleRouteChange];
+         }] retain];
++    int next = 4;
++    for (NSNotificationName name in avf_session_notices()) {
++        observer->tokens[next++] = [[center
++            addObserverForName:name object:AVAudioSession.sharedInstance queue:nil
++                    usingBlock:^(NSNotification *notification) {
++                [observer handleSession:notification];
++            }] retain];
++    }
+ #endif
++    // The clock's rate, which the system sets to 0 without being asked.
++    observer->tokens[3] = [[center
++        addObserverForName:AVSampleBufferRenderSynchronizerRateDidChangeNotification
++                    object:p->synchronizer queue:nil
++                usingBlock:^(NSNotification *notification) {
++            [observer handleClock];
++        }] retain];
+ 
+     return CONTROL_OK;
+ 
+@@ -3308,6 +3472,11 @@ static int init(struct ao *ao)
+         dispatch_release(p->pcm_timer);
+         p->pcm_timer = NULL;
+     }
++    if (p->pcm_watch_timer) {
++        dispatch_source_cancel(p->pcm_watch_timer);
++        dispatch_release(p->pcm_watch_timer);
++        p->pcm_watch_timer = NULL;
++    }
+ #if TARGET_OS_OSX
+     if (p->feed_timer) {
+         dispatch_source_cancel(p->feed_timer);
+@@ -3389,6 +3558,7 @@ static void uninit(struct ao *ao)
+         // its way) finds no AO.
+         dispatch_sync(p->queue, ^{
+             dispatch_source_cancel(p->pcm_timer);
++            dispatch_source_cancel(p->pcm_watch_timer);
+ #if TARGET_OS_OSX
+             if (p->feed_timer)
+                 dispatch_source_cancel(p->feed_timer);
+@@ -3397,6 +3567,8 @@ static void uninit(struct ao *ao)
+         });
+         dispatch_release(p->pcm_timer);
+         p->pcm_timer = NULL;
++        dispatch_release(p->pcm_watch_timer);
++        p->pcm_watch_timer = NULL;
+ #if TARGET_OS_OSX
+         if (p->feed_timer) {
+             dispatch_release(p->feed_timer);
+diff --git a/audio/out/ao_spatial.m b/audio/out/ao_spatial.m
+index 0f30170..13af068 100644
+--- a/audio/out/ao_spatial.m
++++ b/audio/out/ao_spatial.m
+@@ -41,9 +41,11 @@
+ // system sends Dolby MAT instead of multichannel PCM. Stereo, and every
+ // bitstream but TrueHD and DTS-HD, is left to the next output.
+ 
++#include <pthread.h>
+ #include <stdatomic.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ 
+ #include "ao.h"
+ #include "audio/chmap_sel.h"
+@@ -53,6 +55,7 @@
+ #include "common/msg.h"
+ #include "internal.h"
+ #include "options/m_option.h"
++#include "ao_avf_watch.h"
+ #include "ao_spatial.h"
+ 
+ #import <AVFoundation/AVFoundation.h>
+@@ -101,8 +104,24 @@
+     bool ended;
+     bool end_sent;
+     bool reload_requested;
++    // The clock looked at while it runs (watch_clock()).
++    struct avf_clock_watch watch;
++    struct avf_interruption interruption;
++#if TARGET_OS_IPHONE
++    // What the audio session told since the last look (struct session_news),
++    // kept by the observers' blocks for as long as one of them runs.
++    NSMutableData *news;
++    id tokens[4];
++#endif
+ };
+ 
++#if TARGET_OS_IPHONE
++struct session_news {
++    atomic_int event;           // enum avf_session_event, the latest
++    atomic_bool route;
++};
++#endif
++
+ static int64_t ns_from_time(CMTime time)
+ {
+     return CMTimeConvertScale(time, 1000000000, kCMTimeRoundingMethod_Default).value;
+@@ -152,6 +171,68 @@ static void set_running(struct priv *p, bool running)
+     [p->synchronizer setRate:running ? 1 : 0 time:kCMTimeInvalid];
+     p->running = running;
+     p->started |= running;
++    avf_clock_watch_restart(&p->watch);
++}
++
++// The count of outputs opened in a row for a clock that does not run
++// (avf_clock_watch), from the output that asks for the next to that one.
++static pthread_mutex_t clock_carry_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct avf_clock_carry clock_carry;
++
++static int64_t host_time_ns(void)
++{
++    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++
++// Look after the running clock ("avf clock watch"): the system stopped it, or
++// it does not run, and the picture stands with it. `clock`: its time.
++static void watch_clock(struct ao *ao, int64_t clock)
++{
++    struct priv *p = ao->priv;
++    struct avf_clock_watch *w = &p->watch;
++    int64_t now = host_time_ns();
++
++#if TARGET_OS_IPHONE
++    struct session_news *news = p->news.mutableBytes;
++    enum avf_session_event event = atomic_exchange(&news->event, AVF_SESSION_OTHER);
++    if (event == AVF_SESSION_INTERRUPTED) {
++        MP_VERBOSE(ao, "audio session interrupted\n");
++        avf_interruption_begin(&p->interruption, now);
++    }
++    bool route = atomic_exchange(&news->route, false);
++    if (route || event == AVF_SESSION_RETURNED || event == AVF_SESSION_ACTIVE) {
++        avf_interruption_route_changed(&p->interruption, now);
++        avf_clock_watch_changed(w);
++    }
++#endif
++    if (!p->running || p->paused || p->reload_requested)
++        return;
++    if (avf_interruption_ask(&p->interruption, now) && avf_session_given()) {
++        MP_VERBOSE(ao, "the audio session is given again: its interruption is over\n");
++        avf_interruption_end(&p->interruption);
++        avf_clock_watch_changed(w);
++    }
++    bool stopped = p->synchronizer.rate == 0;
++    int64_t again;
++    // (A renderer that failed is the sink's to tell: mp_spatial_poll().)
++    enum avf_clock_step step = avf_clock_watch_look(w, now, clock, stopped, false,
++                                                    p->interruption.on, &again);
++    if (step == AVF_CLOCK_NONE)
++        return;
++    MP_WARN(ao, "the sound's clock %s at %.3f s; %s\n",
++            stopped ? "was stopped by the system" : "stands still", clock / 1e9,
++            step == AVF_CLOCK_REOPEN ? "opening the output again" : "started again");
++    if (step == AVF_CLOCK_REOPEN) {
++        pthread_mutex_lock(&clock_carry_lock);
++        avf_clock_carry_put(&clock_carry, ao->global, w, now);
++        pthread_mutex_unlock(&clock_carry_lock);
++        p->reload_requested = true;
++        ao_request_reload(ao);
++        return;
++    }
++    // (The sink hands its renderer the sound again itself where it lost it.)
++    [p->synchronizer setRate:0 time:kCMTimeInvalid];
++    [p->synchronizer setRate:1 time:kCMTimeInvalid];
+ }
+ 
+ // covered: how far the renderer holds audio, or INT64_MIN if unknown yet.
+@@ -375,6 +456,29 @@ static int init(struct ao *ao)
+     mp_spatial_volume(p->output, p->kind == MP_SPATIAL_KIND_PCM ? 1.0f
+                                                                 : atomic_load(&ao->gain));
+     begin_timeline(ao);
++    pthread_mutex_lock(&clock_carry_lock);
++    avf_clock_carry_take(&clock_carry, ao->global, &p->watch, host_time_ns());
++    pthread_mutex_unlock(&clock_carry_lock);
++#if TARGET_OS_IPHONE
++    p->news = [[NSMutableData alloc] initWithLength:sizeof(struct session_news)];
++    NSMutableData *data = p->news;
++    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
++    p->tokens[0] = [[center addObserverForName:AVAudioSessionRouteChangeNotification
++                                        object:session queue:nil
++                                    usingBlock:^(NSNotification *notification) {
++        atomic_store(&((struct session_news *)data.mutableBytes)->route, true);
++    }] retain];
++    int next = 1;
++    for (NSNotificationName name in avf_session_notices()) {
++        p->tokens[next++] = [[center addObserverForName:name object:session queue:nil
++                                             usingBlock:^(NSNotification *notification) {
++            enum avf_session_event event = avf_session_event(notification.name,
++                                                             notification.userInfo);
++            if (event != AVF_SESSION_OTHER)
++                atomic_store(&((struct session_news *)data.mutableBytes)->event, event);
++        }] retain];
++    }
++#endif
+     atomic_store(&ao->global->spatial_output_kind, p->kind);
+     return 0;
+ }
+@@ -387,6 +491,16 @@ static void uninit(struct ao *ao)
+     if (!p->output)
+         return;
+     atomic_store(&ao->global->spatial_output_kind, MP_SPATIAL_KIND_NONE);
++#if TARGET_OS_IPHONE
++    for (int n = 0; n < MP_ARRAY_SIZE(p->tokens); n++) {
++        if (p->tokens[n])
++            [[NSNotificationCenter defaultCenter] removeObserver:p->tokens[n]];
++        [p->tokens[n] release];
++        p->tokens[n] = nil;
++    }
++    [p->news release];
++    p->news = nil;
++#endif
+     [p->synchronizer setRate:0 time:kCMTimeInvalid];
+     mp_spatial_destroy(p->output);
+     [p->synchronizer release];
+@@ -409,6 +523,8 @@ static void start(struct ao *ao)
+     struct priv *p = ao->priv;
+ 
+     p->playing = true;
++    // (An interruption whose end was never told is asked after at once.)
++    avf_interruption_route_changed(&p->interruption, host_time_ns());
+ }
+ 
+ static bool set_pause(struct ao *ao, bool paused)
+@@ -419,6 +535,8 @@ static bool set_pause(struct ao *ao, bool paused)
+     // Resuming waits for the next get_state(), which checks the lead.
+     if (paused)
+         set_running(p, false);
++    else
++        avf_interruption_route_changed(&p->interruption, host_time_ns());
+     return true;
+ }
+ 
+@@ -498,6 +616,7 @@ static void get_state(struct ao *ao, struct mp_pcm_state *state)
+     }
+ 
+     int64_t now = ns_from_time([p->synchronizer currentTime]);
++    watch_clock(ao, now);
+     // A route change can flush part of a finished stream; the tail plays
+     // out only once the renderer holds all of it again.
+     update_clock(ao, ready, covered, final && covered >= end_time, now);

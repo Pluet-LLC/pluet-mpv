@@ -329,6 +329,7 @@ slice.
 | Script | What it checks | Runs in |
 | --- | --- | --- |
 | `scripts/test_ao_spatial.sh` | The driver against a real synchronizer and a fake sink: admission, clock start/hold/resume, pause, silence, gaps, EOF, the PCM fallback. | `ci.yml`, `publish.yml` |
+| `scripts/test_ao_clock_watch.sh` | The driver's clock stopped from outside: it goes on from the same place, not while paused, never in a loop (mpv 0443). | `ci.yml` |
 | `scripts/test_spatial_feed.sh` | The production Swift bridge with the pinned sink and IEC unpacker against a fake renderer. | `ci.yml`, `publish.yml` |
 | `scripts/test_spatial_archives.sh <patched-mpv> <platform>` | The installed slices: exports, a link with force-loaded libdovi, an Objective-C consumer through `mpv.pc`. | `publish.yml`, after each platform build |
 | `scripts/test_spatial_swiftpm.sh <release-dir>` | An Objective-C-only app on iOS and tvOS linked through the packaged SwiftPM product (needs XcodeGen). | `publish.yml`, after packaging |

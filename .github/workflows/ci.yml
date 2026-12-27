@@ -232,6 +232,8 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_audio_passthrough_fallback.sh', str(dest)], check=True)
                 # The passthrough sink's stall watchdog on a fake clock.
                 subprocess.run(['bash', 'scripts/test_ao_avfoundation_stall.sh', str(dest)], check=True)
+                # 0443: when a clock the system stopped is started again.
+                subprocess.run(['bash', 'scripts/test_ao_clock_watch.sh', str(dest)], check=True)
                 # 0413: a passthrough resume whose sound is waited for, and
                 # the core's and the VO's side of it.
                 subprocess.run(['bash', 'scripts/test_ao_avfoundation_sound_wait.sh', str(dest)], check=True)
@@ -430,6 +432,10 @@ jobs:
       # A real renderer and synchronizer, given silence.
       - name: Test AVFoundation PCM start and resume
         run: bash scripts/test_ao_avfoundation_resume.sh
+
+      # 0443: the clock stopped from outside, with a real synchronizer.
+      - name: Test the sound's clock stopped by the system
+        run: bash scripts/test_ao_clock_watch.sh
 
       - name: Test AVFoundation passthrough resume at a time
         run: bash scripts/test_ao_avfoundation_resume_at.sh
