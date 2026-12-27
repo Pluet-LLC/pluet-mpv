@@ -443,6 +443,10 @@ jobs:
       - name: Test an audio session interruption without an end
         run: bash scripts/test_ao_session_interruption.sh
 
+      # 0446. Skips on a machine without a sound output.
+      - name: Test the chosen output device on a Mac
+        run: bash scripts/test_ao_chosen_device.sh
+
       - name: Test AVFoundation passthrough resume at a time
         run: bash scripts/test_ao_avfoundation_resume_at.sh
 

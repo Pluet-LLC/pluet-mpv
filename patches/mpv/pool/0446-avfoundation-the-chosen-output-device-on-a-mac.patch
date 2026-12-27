@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 05:12:36 +0000
+Subject: [PATCH] avfoundation: the chosen output device on a Mac
+
+--audio-device=avfoundation/<UID> had no effect on a compressed stream: the
+AVPlayer that plays Dolby Digital and Dolby Digital Plus was never given the
+device, and played on the system's default. It is now, as the renderer of
+decoded sound was.
+
+The UID of a device that is not there (unplugged since it was chosen) made
+decoded sound silent: the renderer fails, and its clock runs on. Either output
+now plays on the system's default then, and says so.
+
+Test: scripts/test_ao_chosen_device.sh.
+---
+ audio/out/ao_avfoundation.m | 35 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 1338898..ec94d6c 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -3163,6 +3163,32 @@ int ao_avfoundation_set_output_channels(struct ao *ao, int want)
+ }
+ #endif
+ 
++#if TARGET_OS_OSX
++// The output device that was chosen (--audio-device), by its UID, where it is
++// there now; nil: the system's default, which a renderer cannot be told (it
++// plays there until it is given another). Given the UID of a device that is
++// not there, a renderer or player plays nothing, and only its status says so.
++static NSString *chosen_device(struct ao *ao)
++{
++    if (!ao->device || !ao->device[0])
++        return nil;
++    NSString *uid = [NSString stringWithUTF8String:ao->device];
++    AudioObjectID device = kAudioObjectUnknown;
++    AudioObjectPropertyAddress addr = {
++        kAudioHardwarePropertyTranslateUIDToDevice,
++        kAudioObjectPropertyScopeGlobal,
++        0, // kAudioObjectPropertyElementMain
++    };
++    UInt32 size = sizeof(device);
++    if (uid && AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, sizeof(uid), &uid,
++                                          &size, &device) == noErr &&
++        device != kAudioObjectUnknown)
++        return uid;
++    MP_WARN(ao, "the chosen output device is not there; playing on the system's default\n");
++    return nil;
++}
++#endif
++
+ static int init(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+@@ -3273,6 +3299,9 @@ static int init(struct ao *ao)
+         p->player.automaticallyWaitsToMinimizeStalling = NO;
+         p->player.allowsExternalPlayback = NO;
+ #if TARGET_OS_OSX
++        NSString *chosen = chosen_device(ao);
++        if (chosen)
++            p->player.audioOutputDeviceUniqueID = chosen;
+         p->avp_volume = 1.0f; // AVPlayer's own default
+         atomic_store(&p->avp_ao_volume, 1.0f);
+ #endif
+@@ -3389,11 +3418,11 @@ static int init(struct ao *ao)
+     }
+ #endif
+ 
+-    if (ao->device && ao->device[0]) {
+ #if TARGET_OS_OSX
+-        [p->renderer setAudioOutputDeviceUniqueID:(NSString*)cfstr_from_cstr(ao->device)];
++    NSString *chosen = chosen_device(ao);
++    if (chosen)
++        p->renderer.audioOutputDeviceUniqueID = chosen;
+ #endif
+-    }
+ 
+     [p->synchronizer addRenderer:p->renderer];
+     p->pcm_queued = [[NSMutableArray alloc] init];

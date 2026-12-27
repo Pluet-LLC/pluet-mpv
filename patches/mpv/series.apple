@@ -283,3 +283,6 @@
 # A picture layer that keeps failing: the decoder is opened again, once, then
 # the file ends as failed (test_avf_layer_failures.sh).
 0445-avfoundation-a-layer-that-keeps-failing-is-told.patch
+# macOS: --audio-device for a compressed stream too, and a chosen device that
+# is not there is the default, not silence (test_ao_chosen_device.sh).
+0446-avfoundation-the-chosen-output-device-on-a-mac.patch
