@@ -47,7 +47,7 @@ mkdir -p "$workdir/ffmpeg-build"
 (cd "$workdir/ffmpeg-build" && "$ffmpeg_dir/configure" --prefix="$prefix" --enable-shared --disable-static \
     --disable-everything --disable-doc --disable-asm --disable-autodetect --disable-avdevice \
     --disable-ffplay --disable-ffprobe --enable-openssl --enable-libxml2 --enable-zlib \
-    --enable-protocol=file,http,https,httpproxy,tcp,tls,crypto \
+    --enable-protocol=file,http,https,httpproxy,tcp,udp,tls,crypto \
     --enable-demuxer=hls,dash,mpegts,mov,aac,wav,srt --enable-muxer=hls,mpegts,mp4,dash \
     --enable-decoder=aac,pcm_s16le,subrip --enable-encoder=aac --enable-parser=aac \
     --enable-indev=lavfi --enable-filter=sine,aresample,aformat,anull,abuffer,abuffersink \
