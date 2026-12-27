@@ -332,10 +332,17 @@ index 6a1ad46..b68016c 100644
                     name, t ? "=" : "", t ? t : "", r);
          talloc_free(t);
 diff --git a/stream/network.c b/stream/network.c
-index 0087d38..f23f534 100644
+index 0087d38..90f5801 100644
 --- a/stream/network.c
 +++ b/stream/network.c
-@@ -30,11 +30,91 @@
+@@ -24,17 +24,98 @@
+ #include "common/tags.h"
+ #include "demux/demux.h"
+ #include "misc/charset_conv.h"
++#include "misc/ctype.h"
+ #include "mpv_talloc.h"
+ #include "network.h"
+ #include "options/m_config.h"
  #include "options/m_option.h"
  #include "stream.h"
  
