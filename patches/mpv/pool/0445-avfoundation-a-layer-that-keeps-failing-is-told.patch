@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 05:08:49 +0000
+Subject: [PATCH] avfoundation: a layer that keeps failing is told
+
+A display layer that failed is flushed and goes on. One that fails over every
+frame it is given was flushed again every 500 ms and nothing else: the sound
+played on under a picture that stood, for as long as the file lasted, and no
+app was told.
+
+After four failures in a row the core is asked to open the decoder again, and
+playback goes on from exactly where the video is. If as many follow within a
+minute of that, the file ends as failed (end-file with reason "error", "video
+output initialization failed"). In a row: the layer did not take frames for 3 s
+in between; one that fails now and then is only flushed, as before. Nothing is
+counted while the app is not active, when the system may take the layer away,
+and a picture beside a song never ends the song.
+
+Test: scripts/test_avf_layer_failures.sh.
+---
+ player/playloop.c           | 27 ++++++++++++++
+ video/out/vo.h              |  8 ++++-
+ video/out/vo_avfoundation.m | 71 +++++++++++++++++++++++++++++++++++--
+ 3 files changed, 103 insertions(+), 3 deletions(-)
+
+diff --git a/player/playloop.c b/player/playloop.c
+index 2cd0112..213f735 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -924,6 +924,31 @@ static void handle_cursor_autohide(struct MPContext *mpctx)
+     mpctx->mouse_cursor_visible = mouse_cursor_visible;
+ }
+ 
++// The video output cannot show the frames it gets, and emptying it did not
++// help. The decoder is opened again, and playback goes on from where it is; if
++// that was done and did not help, the file ends as failed, which a client is
++// told (end-file with reason "error"), where the sound went on under a picture
++// that stood.
++static void handle_picture_lost(struct MPContext *mpctx, bool failed)
++{
++    struct vo_chain *vo_c = mpctx->vo_chain;
++    if (!vo_c || vo_c->is_coverart || mpctx->stop_play)
++        return;
++    if (failed) {
++        MP_ERR(mpctx, "The video output cannot show this video; ending playback.\n");
++        mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
++        mpctx->stop_play = PT_ERROR;
++        return;
++    }
++    if (!vo_c->track || !vo_c->track->dec)
++        return;
++    MP_WARN(mpctx, "The video output cannot show its frames; opening the decoder again.\n");
++    mp_decoder_wrapper_control(vo_c->track->dec, VDCTRL_REINIT, NULL);
++    // (A seek that waits already gives the new decoder its start.)
++    if (!mpctx->seek.type && mpctx->video_pts != MP_NOPTS_VALUE)
++        queue_seek(mpctx, MPSEEK_ABSOLUTE, mpctx->video_pts, MPSEEK_EXACT, 0);
++}
++
+ static void handle_vo_events(struct MPContext *mpctx)
+ {
+     struct vo *vo = mpctx->video_out;
+@@ -938,6 +963,8 @@ static void handle_vo_events(struct MPContext *mpctx)
+         mp_notify(mpctx, MP_EVENT_FOCUS, NULL);
+     if (events & VO_EVENT_AMBIENT_LIGHTING_CHANGED)
+         mp_notify(mpctx, MP_EVENT_AMBIENT_LIGHTING_CHANGED, NULL);
++    if (events & (VO_EVENT_REOPEN_DECODER | VO_EVENT_PICTURE_FAILED))
++        handle_picture_lost(mpctx, events & VO_EVENT_PICTURE_FAILED);
+ }
+ 
+ static void handle_sstep(struct MPContext *mpctx)
+diff --git a/video/out/vo.h b/video/out/vo.h
+index 5d6ab8c..9762c76 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -48,10 +48,16 @@ enum {
+     // For VOCTRL_GET_HIDPI_SCALE changes.
+     VO_EVENT_DPI                        = 1 << 6,
+     VO_EVENT_FOCUS                      = 1 << 7,
++    // The output cannot show the frames it gets: what the decoder makes is to
++    // be made afresh.
++    VO_EVENT_REOPEN_DECODER             = 1 << 8,
++    // That did not help either: the video cannot be shown.
++    VO_EVENT_PICTURE_FAILED             = 1 << 9,
+ 
+     // Set of events the player core may be interested in.
+     VO_EVENTS_USER = VO_EVENT_RESIZE | VO_EVENT_WIN_STATE | VO_EVENT_DPI |
+-                     VO_EVENT_FOCUS | VO_EVENT_AMBIENT_LIGHTING_CHANGED,
++                     VO_EVENT_FOCUS | VO_EVENT_AMBIENT_LIGHTING_CHANGED |
++                     VO_EVENT_REOPEN_DECODER | VO_EVENT_PICTURE_FAILED,
+ };
+ 
+ enum mp_voctrl {
+diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
+index 95904ba..9133673 100644
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -2676,6 +2676,45 @@ static int64_t avf_ready_give_up_ns(int64_t start_ns, int64_t present_host_ns,
+ }
+ // --- end avf host clock ---
+ 
++// --- avf layer failures (host-testable; keep freestanding) ---
++// A layer that failed is emptied and goes on. One that fails again each time
++// never shows a picture, and only its emptying (every 500 ms) was repeated,
++// with the sound playing on under a picture that stood. After
++// AVF_LAYER_FAILURES in a row the decoder is opened again; if as many follow
++// within AVF_LAYER_AGAIN_NS of that, the video cannot be shown. In a row: the
++// layer did not take frames for AVF_LAYER_WELL_NS in between.
++#define AVF_LAYER_FAILURES  4
++#define AVF_LAYER_WELL_NS   INT64_C(3000000000)
++#define AVF_LAYER_AGAIN_NS  INT64_C(60000000000)
++
++enum avf_layer_answer {
++    AVF_LAYER_FLUSHED,          // the flush is all
++    AVF_LAYER_REOPEN,           // open the decoder again
++    AVF_LAYER_GIVE_UP,          // that was done
++};
++
++struct avf_layer_failures {
++    int count;                  // in a row
++    int64_t reopened_at;        // 0: never
++};
++
++// A failure answered with a flush now. before_ns: the flush before it (0:
++// none); enqueued_ns: the last frame the layer took since that (0: none).
++static enum avf_layer_answer avf_layer_failed(struct avf_layer_failures *f, int64_t before_ns,
++                                              int64_t enqueued_ns, int64_t now)
++{
++    if (!before_ns || enqueued_ns - before_ns >= AVF_LAYER_WELL_NS)
++        f->count = 0;
++    if (++f->count < AVF_LAYER_FAILURES)
++        return AVF_LAYER_FLUSHED;
++    f->count = 0;
++    if (f->reopened_at && now - f->reopened_at < AVF_LAYER_AGAIN_NS)
++        return AVF_LAYER_GIVE_UP;
++    f->reopened_at = now;
++    return AVF_LAYER_REOPEN;
++}
++// --- end avf layer failures ---
++
+ // Where in the refresh a set of instants fell: their mean offset past the
+ // refresh instant and their spread around it, taken against the window's
+ // first one so that a phase near the instant does not wrap.
+@@ -3302,6 +3341,7 @@ @implementation AVFOsdLook
+     int64_t last_not_ready_drop_ns;
+     int64_t last_display_recovery_ns;
+     int64_t last_video_enqueue_ns;
++    struct avf_layer_failures layer_failures;
+     int64_t last_media_pts_ns;
+     bool last_media_pts_valid;
+     bool timebase_anchor_valid;
+@@ -6594,12 +6634,39 @@ static void wait_for_renderer_ready(struct priv *p, AVSampleBufferDisplayLayer *
+     dispatch_release(ready);
+ }
+ 
++// The layer failed, or cannot go on without a flush: it is emptied, and where
++// that does not help the core is told ("avf layer failures").
++static void recover_failed_layer(struct vo *vo, const char *reason)
++{
++    struct priv *p = vo->priv;
++    int64_t before = p->last_display_recovery_ns;
++    int64_t enqueued = p->last_video_enqueue_ns;
++    NSError *error = nil;
++    if (@available(iOS 17.0, tvOS 17.0, macOS 14.0, *))
++        error = [[p->displayLayer.sampleBufferRenderer.error retain] autorelease];
++
++    recover_display_layer(vo, reason, false);
++    // (Not every call empties it. While the app is not active the system may
++    // take the layer away.)
++    if (p->last_display_recovery_ns == before || atomic_load(&p->app_inactive))
++        return;
++    enum avf_layer_answer answer =
++        avf_layer_failed(&p->layer_failures, before, enqueued, p->last_display_recovery_ns);
++    if (answer == AVF_LAYER_FLUSHED)
++        return;
++    MP_ERR(vo, "The layer failed %d times in a row (%s:%ld)%s\n", AVF_LAYER_FAILURES,
++           error ? error.domain.UTF8String : "-", error ? (long)error.code : 0,
++           answer == AVF_LAYER_REOPEN ? "" : ", also with the decoder opened again");
++    vo_event(vo, answer == AVF_LAYER_REOPEN ? VO_EVENT_REOPEN_DECODER
++                                            : VO_EVENT_PICTURE_FAILED);
++}
++
+ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_host_ns,
+                                                  bool untimed)
+ {
+     struct priv *p = vo->priv;
+     if (display_layer_needs_recovery(p->displayLayer))
+-        recover_display_layer(vo, "layer recovery request", false);
++        recover_failed_layer(vo, "layer recovery request");
+ 
+     if (sample_buffer_renderer_is_ready(p->displayLayer)) {
+         p->not_ready_drop_count = 0;
+@@ -6627,7 +6694,7 @@ static bool wait_until_ready_for_more_media_data(struct vo *vo, int64_t present_
+         // without becoming ready need not run the readiness block, so a wait
+         // can end at the deadline without having seen the failure.
+         if (display_layer_needs_recovery(p->displayLayer)) {
+-            recover_display_layer(vo, "not-ready wait", false);
++            recover_failed_layer(vo, "not-ready wait");
+             if (display_layer_needs_recovery(p->displayLayer)) {
+                 // Recovery was throttle-suppressed; don't poll a failed
+                 // renderer all the way to the deadline.

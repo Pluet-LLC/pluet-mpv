@@ -254,6 +254,8 @@ jobs:
                 subprocess.run(['bash', 'scripts/test_avf_vsync_snap.sh', str(dest)], check=True)
                 # 0391/0392/0406/0413: host mode's clock over a pause, a resume and a seek.
                 subprocess.run(['bash', 'scripts/test_avf_host_clock.sh', str(dest)], check=True)
+                # 0445: a picture layer that keeps failing, the core's side.
+                subprocess.run(['bash', 'scripts/test_avf_layer_failures.sh', str(dest)], check=True)
                 # 0394: the buffer format of a full range software frame.
                 subprocess.run(['bash', 'scripts/test_avf_upload_format.sh', str(dest)], check=True)
                 # 0397: media mode's speed change at its own frame.
@@ -424,6 +426,7 @@ jobs:
         run: |
           bash scripts/test_avf_presentation_resume.sh
           bash scripts/test_avf_osd_recovery.sh
+          bash scripts/test_avf_layer_failures.sh
 
       # A real AVPlayer in a process that never services the main queue.
       - name: Test AVFoundation passthrough fallback
