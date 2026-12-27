@@ -84,6 +84,13 @@ int main(void)
     CHECK(place(&o, &fs, ss, 1) < 0);
     CHECK(ss[0].y + 36 <= 900);
 
+    // Room for it, but not a whole number of lines away: just off it.
+    struct sub_bitmap most[] = {{0, 40, 1920, 1040, NULL, 0, 0, 0}};
+    struct sub_bitmaps fm = {most, 1, 1, 0};
+    struct sub_bitmap sm[] = {{640, 915, 640, 36, NULL, 0, 0, 0}};
+    CHECK(place(&o, &fm, sm, 1) < 0);
+    CHECK(sm[0].y >= 0 && sm[0].y + 36 <= 40);
+
     // A picture over all of the screen: no room, left where it is.
     struct sub_bitmap all[] = {{0, 0, 1920, 1080, NULL, 0, 0, 0}};
     struct sub_bitmaps fa = {all, 1, 1, 0};
