@@ -34,11 +34,12 @@ test_demux_rewind.sh, test_demux_refresh.sh, test_demux_stream_rewind.sh.
  DOCS/man/options.rst |  16 +-
  demux/cache.c        |  63 +++++++-
  demux/cache.h        |   3 +
- demux/demux.c        | 415 ++++++++++++++++++++++++++++++++++++++++++++++-----
+ demux/demux.c        | 416 ++++++++++++++++++++++++++++++++++++++++++++++-----
  demux/demux.h        |   1 +
  demux/packet.h       |   1 +
- player/command.c     |   5 +-
- 7 files changed, 462 insertions(+), 42 deletions(-)
+ options/m_option.h   |   1 +
+ player/command.c     |   3 +
+ 8 files changed, 463 insertions(+), 41 deletions(-)
 
 diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
 index e59d6d2..811141d 100644
@@ -225,10 +226,18 @@ index a6e0ca3..0e7db5a 100644
 +                              struct demux_packet *dp);
  uint64_t demux_cache_get_size(struct demux_cache *cache);
 diff --git a/demux/demux.c b/demux/demux.c
-index 27a271a..cf49c6c 100644
+index 27a271a..4f72dec 100644
 --- a/demux/demux.c
 +++ b/demux/demux.c
-@@ -227,6 +227,8 @@ struct demux_internal {
+@@ -165,6 +165,7 @@ const struct m_sub_options demux_conf = {
+             "video", "audio", "image", "archive", "playlist", NULL
+         },
+     },
++    .change_flags = UPDATE_DEMUX_LIMITS,
+     .get_sub_options = get_demux_sub_opts,
+ };
+ 
+@@ -227,6 +228,8 @@ struct demux_internal {
      struct demux_packet *cache_written;
      int64_t cache_written_pos;
      size_t cache_written_size;
@@ -237,7 +246,7 @@ index 27a271a..cf49c6c 100644
  
      bool seek_forced;           // seekable only by --force-seekable
  
-@@ -462,6 +464,9 @@ struct demux_stream {
+@@ -462,6 +465,9 @@ struct demux_stream {
      size_t last_br_bytes;   // summed packet sizes since last bitrate calculation
      double bitrate;
      struct demux_packet *reader_head;   // points at current decoder position
@@ -247,7 +256,7 @@ index 27a271a..cf49c6c 100644
      bool skip_to_keyframe;
      bool attached_picture_added;
      bool lazy_eof;          // last EOF returned to the reader was not the
-@@ -547,10 +552,106 @@ static uint64_t get_forward_file_bytes(struct demux_internal *in)
+@@ -547,10 +553,106 @@ static uint64_t get_forward_file_bytes(struct demux_internal *in)
      return bytes;
  }
  
@@ -354,7 +363,7 @@ index 27a271a..cf49c6c 100644
      if (dp->is_cached) {
          in->total_file -= dp->cached_data.size;
          demux_cache_release(in->cache, dp->cached_data.pos, dp->cached_data.size);
-@@ -806,6 +907,158 @@ static void remove_head_packet(struct demux_queue *queue)
+@@ -806,6 +908,158 @@ static void remove_head_packet(struct demux_queue *queue)
      demux_packet_pool_push(queue->ds->in->packet_pool, dp);
  }
  
@@ -513,7 +522,7 @@ index 27a271a..cf49c6c 100644
  static void free_index(struct demux_queue *queue)
  {
      struct demux_stream *ds = queue->ds;
-@@ -902,7 +1155,7 @@ static void free_empty_cached_ranges(struct demux_internal *in)
+@@ -902,7 +1156,7 @@ static void free_empty_cached_ranges(struct demux_internal *in)
  static void ds_clear_reader_queue_state(struct demux_stream *ds)
  {
      ds->reader_gen++;
@@ -522,7 +531,7 @@ index 27a271a..cf49c6c 100644
      ds->eof = false;
      ds->need_wakeup = true;
  }
-@@ -1837,7 +2090,7 @@ resume_earlier:
+@@ -1837,7 +2091,7 @@ resume_earlier:
              compute_keyframe_times(t, &pts, NULL);
              ds->back_seek_pos = MP_PTS_MIN(ds->back_seek_pos, pts);
              ds_clear_reader_state(ds, false);
@@ -531,7 +540,7 @@ index 27a271a..cf49c6c 100644
              ds->back_need_recheck = true;
              in->back_any_need_recheck = true;
              mp_cond_signal(&in->wakeup);
-@@ -1973,6 +2226,9 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -1973,6 +2227,9 @@ static void attempt_range_joining(struct demux_internal *in)
          struct demux_packet *end = q1->tail;
          bool join_point_found = !end; // no packets yet -> joining will work
          if (end) {
@@ -541,7 +550,7 @@ index 27a271a..cf49c6c 100644
              while (q2->head) {
                  struct demux_packet *dp = q2->head;
  
-@@ -1983,21 +2239,26 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -1983,21 +2240,26 @@ static void attempt_range_joining(struct demux_internal *in)
                      goto failed;
                  }
  
@@ -574,7 +583,7 @@ index 27a271a..cf49c6c 100644
                      join_point_found = true;
                      break;
                  }
-@@ -2008,8 +2269,8 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -2008,8 +2270,8 @@ static void attempt_range_joining(struct demux_internal *in)
                  // has a subtitle somewhere before the end of its range, and
                  // next has another subtitle somewhere after the start of its
                  // range.
@@ -585,7 +594,7 @@ index 27a271a..cf49c6c 100644
                      break;
  
                  remove_head_packet(q2);
-@@ -2061,7 +2322,7 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -2061,7 +2323,7 @@ static void attempt_range_joining(struct demux_internal *in)
          q2->keyframe_latest = NULL;
  
          if (ds->selected && !ds->reader_head)
@@ -594,7 +603,7 @@ index 27a271a..cf49c6c 100644
          ds->skip_to_keyframe = false;
  
          // Make the cum_pos values in all q2 packets continuous.
-@@ -2071,7 +2332,7 @@ static void attempt_range_joining(struct demux_internal *in)
+@@ -2071,7 +2333,7 @@ static void attempt_range_joining(struct demux_internal *in)
              dp->cum_pos = q1->tail_cum_pos;
              q1->tail_cum_pos += size;
              dp->cum_file = q1->tail_cum_file;
@@ -603,7 +612,7 @@ index 27a271a..cf49c6c 100644
          }
  
          // And update the index with packets from q2.
-@@ -2155,6 +2416,11 @@ static struct demux_packet *compute_keyframe_times(struct demux_packet *pkt,
+@@ -2155,6 +2417,11 @@ static struct demux_packet *compute_keyframe_times(struct demux_packet *pkt,
              }
          }
          max = MP_PTS_MAX(max, ts);
@@ -615,7 +624,7 @@ index 27a271a..cf49c6c 100644
  
          pkt = pkt->next;
      }
-@@ -2405,18 +2671,29 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+@@ -2405,18 +2672,29 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
      // (keep in mind that even if the reader went out of data, the queue is not
      // necessarily empty due to the backbuffer)
      if (!ds->reader_head && (!ds->skip_to_keyframe || dp->keyframe)) {
@@ -653,7 +662,7 @@ index 27a271a..cf49c6c 100644
          // next packet in stream
          queue->tail->next = dp;
          queue->tail = dp;
-@@ -2431,11 +2708,6 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+@@ -2431,11 +2709,6 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
          in->eof = false;
      }
  
@@ -665,7 +674,7 @@ index 27a271a..cf49c6c 100644
      if (ts != MP_NOPTS_VALUE && (ts > queue->last_ts || ts + 10 < queue->last_ts))
          queue->last_ts = ts;
      if (ds->base_ts == MP_NOPTS_VALUE)
-@@ -2447,7 +2719,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+@@ -2447,7 +2720,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
               "[num=%s size=%zd]\n", stream_type_name(stream->type),
               dp->len, dp->pts, dp->dts, dp->pos, num_pkts, (size_t)fw_bytes);
  
@@ -675,7 +684,7 @@ index 27a271a..cf49c6c 100644
  
      // May need to reduce backward cache.
      prune_old_packets(in);
-@@ -2468,6 +2741,13 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
+@@ -2468,6 +2742,13 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
          }
      }
  
@@ -689,7 +698,7 @@ index 27a271a..cf49c6c 100644
      // Don't process the packet further if it's skipped by the previous seek
      // (see reader_head check/assignment above).
      if (!ds->reader_head)
-@@ -2952,6 +3232,7 @@ static bool read_packet(struct demux_internal *in)
+@@ -2952,6 +3233,7 @@ static bool read_packet(struct demux_internal *in)
          in->cache_written = pkt;
          in->cache_written_pos = cache_pos;
          in->cache_written_size = cache_size;
@@ -697,7 +706,7 @@ index 27a271a..cf49c6c 100644
          add_packet_locked(in->streams[pkt->stream], pkt);
          in->cache_written = NULL;
          if (in->cache_written_pos >= 0)
-@@ -2998,9 +3279,11 @@ static void prune_old_packets(struct demux_internal *in)
+@@ -2998,9 +3280,11 @@ static void prune_old_packets(struct demux_internal *in)
                                                  in->max_bytes_total, fw_bytes);
          }
          // The cache file's own limit (--cache-on-disk-max-bytes): as long as
@@ -711,7 +720,7 @@ index 27a271a..cf49c6c 100644
          if (in->total_bytes - fw_bytes <= max_avail && !file_full)
              break;
  
-@@ -3248,7 +3531,11 @@ static bool thread_work(struct demux_internal *in)
+@@ -3248,7 +3532,11 @@ static bool thread_work(struct demux_internal *in)
          if (opts->max_bytes + opts->max_bytes_bw < old_max_bytes + old_max_bytes_bw ||
              (opts->max_bytes_total && (!old_max_bytes_total ||
                                         opts->max_bytes_total < old_max_bytes_total)))
@@ -723,7 +732,7 @@ index 27a271a..cf49c6c 100644
      }
      if (in->tracks_switched) {
          execute_trackswitch(in);
-@@ -3317,7 +3604,7 @@ static struct demux_packet *advance_reader_head(struct demux_stream *ds)
+@@ -3317,7 +3605,7 @@ static struct demux_packet *advance_reader_head(struct demux_stream *ds)
      if (!pkt)
          return NULL;
  
@@ -732,7 +741,7 @@ index 27a271a..cf49c6c 100644
  
      ds->last_ret_pos = pkt->pos;
      ds->last_ret_dts = pkt->dts;
-@@ -3450,7 +3737,7 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
+@@ -3450,7 +3738,7 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
          return eof ? -1 : 0;
      }
  
@@ -741,7 +750,7 @@ index 27a271a..cf49c6c 100644
      mp_assert(pkt);
      if (pkt->is_cached && !in->back_demuxing) {
          // Pluet: a packet in the cache file is read with the lock let go,
-@@ -3466,11 +3753,17 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
+@@ -3466,11 +3754,17 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
          // goes.
          struct demux_packet meta = {0};
          demux_packet_copy_attribs(&meta, pkt);
@@ -761,7 +770,7 @@ index 27a271a..cf49c6c 100644
          demux_cache_hold(cache, pos, size);
          mp_mutex_unlock(&in->lock);
          struct demux_packet *read = demux_cache_read(cache, pos);
-@@ -3481,12 +3774,22 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
+@@ -3481,12 +3775,22 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
              return 0;
          }
          if (!read) {
@@ -785,7 +794,7 @@ index 27a271a..cf49c6c 100644
          pkt = read_packet_from_cache(in, pkt);
      }
      if (!pkt)
-@@ -4673,7 +4976,7 @@ static void execute_cache_seek(struct demux_internal *in,
+@@ -4673,7 +4977,7 @@ static void execute_cache_seek(struct demux_internal *in,
          struct demux_packet *target = find_seek_target(queue, pts, flags);
          target = sub_preroll_cache_target(in, queue, pts, flags, target);
          ds->reader_gen++;
@@ -794,7 +803,7 @@ index 27a271a..cf49c6c 100644
          ds->skip_to_keyframe = !target;
          if (ds->reader_head)
              ds->base_ts = MP_PTS_OR_DEF(ds->reader_head->pts, ds->reader_head->dts);
-@@ -4769,6 +5072,14 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
+@@ -4769,6 +5073,14 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
  
      seek_pts = clamp_forced_seek(in, seek_pts, flags);
  
@@ -809,7 +818,7 @@ index 27a271a..cf49c6c 100644
      struct demux_cached_range *cache_target =
          find_cache_seek_range(in, seek_pts, flags);
  
-@@ -5092,9 +5403,9 @@ bool demux_stream_rewind(struct demuxer *demuxer, struct sh_stream *stream,
+@@ -5092,9 +5404,9 @@ bool demux_stream_rewind(struct demuxer *demuxer, struct sh_stream *stream,
              for (struct demux_packet *dp = queue->head; dp && dp != target;
                   dp = dp->next)
                  prev = dp;
@@ -822,7 +831,7 @@ index 27a271a..cf49c6c 100644
              ds->skip_to_keyframe = false;
              ds->base_ts = MP_PTS_OR_DEF(target->pts, target->dts);
              ds->last_br_ts = MP_NOPTS_VALUE;
-@@ -5239,6 +5550,22 @@ void demux_block_reading(struct demuxer *demuxer, bool block)
+@@ -5239,6 +5551,22 @@ void demux_block_reading(struct demuxer *demuxer, bool block)
      mp_mutex_unlock(&in->lock);
  }
  
@@ -845,7 +854,7 @@ index 27a271a..cf49c6c 100644
  static void update_bytes_read(struct demux_internal *in)
  {
      struct demuxer *demuxer = in->d_thread;
-@@ -5413,6 +5740,19 @@ static void dump_cache(struct demux_internal *in, double start, double end)
+@@ -5413,6 +5741,19 @@ static void dump_cache(struct demux_internal *in, double start, double end)
              write_dump_packet(in, dp);
  
              talloc_free(dp);
@@ -865,7 +874,7 @@ index 27a271a..cf49c6c 100644
          }
  
          if (in->dumper_status != CONTROL_OK)
-@@ -5530,6 +5870,7 @@ double demux_probe_cache_dump_target(struct demuxer *demuxer, double pts,
+@@ -5530,6 +5871,7 @@ double demux_probe_cache_dump_target(struct demuxer *demuxer, double pts,
                          if (pdts != MP_NOPTS_VALUE && pdts >= pts && dp->keyframe)
                              break;
  
@@ -897,22 +906,31 @@ index 79899ae..91b1a04 100644
  } demux_packet_t;
  
  struct AVBufferRef;
+diff --git a/options/m_option.h b/options/m_option.h
+index 93ad9b0..8978d45 100644
+--- a/options/m_option.h
++++ b/options/m_option.h
+@@ -453,6 +453,7 @@ char *format_file_size(int64_t size);
+ #define UPDATE_HWDEC            (UINT64_C(1) << 11)  // --hwdec
+ #define UPDATE_DVB_PROG         (UINT64_C(1) << 12)  // some --dvbin-...
+ #define UPDATE_SUB_HARD         (UINT64_C(1) << 13)  // subtitle opts. that need full reinit
++#define UPDATE_DEMUX_LIMITS     (UINT64_C(1) << 14)  // what the demuxer thread goes by
+ #define UPDATE_VIDEO            (UINT64_C(1) << 15)  // force redraw if needed
+ #define UPDATE_VO               (UINT64_C(1) << 16)  // reinit the VO
+ #define UPDATE_CLIPBOARD        (UINT64_C(1) << 17)  // reinit the clipboard
 diff --git a/player/command.c b/player/command.c
-index 6a1ad46..b408e27 100644
+index 6a1ad46..52f8513 100644
 --- a/player/command.c
 +++ b/player/command.c
-@@ -8703,8 +8703,11 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
-             mpctx->stop_play = PT_CURRENT_ENTRY;
-     }
- 
--    if (flags & UPDATE_DEMUXER)
-+    if (flags & UPDATE_DEMUXER) {
+@@ -8706,6 +8706,9 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+     if (flags & UPDATE_DEMUXER)
          mpctx->demuxer_changed = true;
-+        if (mpctx->demuxer)
-+            demux_options_changed(mpctx->demuxer);
-+    }
  
++    if ((flags & (UPDATE_DEMUXER | UPDATE_DEMUX_LIMITS)) && mpctx->demuxer)
++        demux_options_changed(mpctx->demuxer);
++
      // A speed change: the sound the output holds was made by the speed filter
      // as it was. With a deep output (AVSampleBufferAudioRenderer keeps some
+     // 2.4 s) that much went on at the old speed, and the playback position
 -- 
 2.54.0
