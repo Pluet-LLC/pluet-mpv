@@ -8,6 +8,7 @@
 //   test <clip> <dir> <codec for --audio-spdif, or -> <bytes, see same_end()>
 //        <most KiB the clip may hold in memory> [whole: no seeks (TrueHD's
 //        passthrough frames after a seek depend on what came before them)]
+#define _DEFAULT_SOURCE // usleep
 #include <mpv/client.h>
 #include <dirent.h>
 #include <math.h>
