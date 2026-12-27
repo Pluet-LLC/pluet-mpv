@@ -30,6 +30,19 @@ static AudioObjectID make_device(void)
         @kAudioAggregateDeviceSubDeviceListKey: @[@{@kAudioSubDeviceUIDKey: sub}],
         @kAudioAggregateDeviceMainSubDeviceKey: sub,
     }, &device);
+    // There once the system knows it by its UID, as every device an app can
+    // offer; a slow machine takes a moment.
+    AudioObjectPropertyAddress by_uid = {kAudioHardwarePropertyTranslateUIDToDevice,
+                                         kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    CFStringRef chosen = CFSTR(CHOSEN);
+    for (int n = 0; device != kAudioObjectUnknown && n < 500; n++) {
+        AudioObjectID found = kAudioObjectUnknown;
+        UInt32 size = sizeof(found);
+        if (!AudioObjectGetPropertyData(kAudioObjectSystemObject, &by_uid, sizeof(chosen), &chosen, &size, &found)
+            && found != kAudioObjectUnknown)
+            break;
+        usleep(10000);
+    }
     return device;
 }
 
