@@ -272,3 +272,7 @@
 # --http-origin-headers: HTTP headers for certain servers only, through FFmpeg
 # 0419 (test_origin_headers.sh).
 0448-stream-http-headers-for-certain-servers-only.patch
+# --sub-hang: plain text hangs from a height of its own, two subtitles one
+# under the other, for the room under an upright phone's picture
+# (test_sub_hang.sh).
+0450-sub-text-that-hangs-from-a-height-of-its-own.patch

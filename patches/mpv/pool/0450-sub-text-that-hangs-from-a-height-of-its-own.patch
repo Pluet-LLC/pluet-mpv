@@ -1,0 +1,457 @@
+From: "Pluet, LLC" <358065800+pluetllc@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:00:00 +0000
+Subject: [PATCH] sub: plain text subtitles that hang from a height of their own
+
+On a phone held upright the picture is a band in the middle of a tall screen.
+Text right under it has to grow downward from there: --sub-pos moves the foot
+of a line, so two rows would reach back into the picture, and one top margin
+for both subtitles puts them over each other.
+
+--sub-hang, --secondary-sub-hang (default 0: off, none of this runs): how far
+down the screen, in percent, plain text hangs from. sd_ass.c gives it the top
+alignment and a margin that reaches exactly there; a line's own \an1 to \an3
+hangs too. Styled ASS and picture subtitles are not affected.
+
+With both at one height the secondary hangs there and osd_render() puts the
+primary one under it, in the frame it draws both for, under as many lines as
+the secondary one has while the primary's line is on, so the room is there
+before the lines are, and kept when they go. Lines ahead are drawn once to see
+how many libass makes of them, and the renderer is put back where it was.
+
+scripts/test_sub_hang.sh compiles osd.c's part verbatim.
+
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index ca60ad9..e6c3106 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -2758,6 +2758,19 @@ Subtitles
+     it also holds for picture subtitles and for lines a file places itself
+     (default: no).
+ 
++``--sub-hang=<0-100>``, ``--secondary-sub-hang=<0-100>``
++    Hang a plain text subtitle from this height, in percent of the screen from
++    its top, growing downward, instead of where ``--sub-pos``,
++    ``--sub-align-y`` and ``--sub-margin-y`` put it: for the room under a
++    picture that is far from the screen's bottom. Lines a file puts at the
++    bottom hang there as well; those it puts in the middle stay. ASS subtitles
++    with their own styles and picture subtitles are not affected.
++
++    With both at the same height, the secondary subtitle hangs there and the
++    primary one right under it: under as many lines as the secondary has at any
++    time while the primary's line is on (one at least), so neither moves when
++    the other one comes or goes. 0 (default): off.
++
+ ``--sub-speed=<0.1-10.0>``
+     Multiply the subtitle event timestamps with the given value. Can be used
+     to fix the playback speed for frame-based subtitle formats. Affects text
+diff --git a/options/options.c b/options/options.c
+index 374b069..1b78af9 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -418,6 +418,8 @@ const struct m_sub_options mp_subtitle_shared_sub_opts = {
+         {"secondary-sub-align-y", OPT_CHOICE(secondary_align_y,
+             {"auto", 2}, {"top", -1}, {"center", 0}, {"bottom", +1})},
+         {"secondary-sub-keep-clear", OPT_BOOL(secondary_keep_clear)},
++        {"sub-hang", OPT_FLOAT(sub_hang[0]), M_RANGE(0, 100)},
++        {"secondary-sub-hang", OPT_FLOAT(sub_hang[1]), M_RANGE(0, 100)},
+         {0}
+     },
+     .size = sizeof(OPT_BASE_STRUCT),
+diff --git a/options/options.h b/options/options.h
+index c46841b..5c395b3 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -156,6 +156,8 @@ struct mp_subtitle_shared_opts {
+     struct m_color secondary_color;
+     int secondary_align_y;
+     bool secondary_keep_clear;
++    // Pluet: where plain text hangs from, in percent of the screen (0: off).
++    float sub_hang[2];
+ };
+ 
+ struct mp_osd_render_opts {
+diff --git a/sub/dec_sub.c b/sub/dec_sub.c
+index a5fd34a..ba7c035 100644
+--- a/sub/dec_sub.c
++++ b/sub/dec_sub.c
+@@ -789,6 +789,48 @@ double sub_get_clear_step(struct dec_sub *sub)
+     return step;
+ }
+ 
++// Whether sub's text hangs from --sub-hang, where that is, and how many lines
++// it has at most between the two video pts.
++bool sub_get_hang(struct dec_sub *sub, double start, double end, struct sub_hang *hang)
++{
++    mp_mutex_lock(&sub->lock);
++    wait_render_done(sub);
++    struct sd *sd = sub->sd;
++    double a = pts_to_subtitle(sub, start), b = pts_to_subtitle(sub, end);
++    double span[2] = {MPMIN(a, b), MPMAX(a, b)};
++    bool hung = sub->order >= 0 && sub->order < 2 && sd->driver->control &&
++        sd->driver->control(sd, SD_CTRL_HUNG_LINES, span) == CONTROL_OK;
++    if (hung) {
++        hang->top = sub->shared_opts->sub_hang[sub->order] / 100;
++        // libass: a line is as tall as its font size.
++        hang->line = sub->opts->sub_style->font_size *
++                     sub->shared_opts->sub_scale[sub->order] / 720;
++        hang->lines = span[0];
++    }
++    mp_mutex_unlock(&sub->lock);
++    return hung;
++}
++
++// From when to when (video pts) what sub shows at pts is on.
++bool sub_get_span(struct dec_sub *sub, double pts, double *start, double *end)
++{
++    *start = *end = pts;
++    if (pts == MP_NOPTS_VALUE)
++        return false;
++    mp_mutex_lock(&sub->lock);
++    wait_render_done(sub);
++    struct sd *sd = sub->sd;
++    if (sd->driver->get_times) {
++        struct sd_times times = sd->driver->get_times(sd, pts_to_subtitle(sub, pts));
++        if (times.start != MP_NOPTS_VALUE)
++            *start = pts_from_subtitle(sub, times.start);
++        if (times.end != MP_NOPTS_VALUE)
++            *end = pts_from_subtitle(sub, times.end);
++    }
++    mp_mutex_unlock(&sub->lock);
++    return true;
++}
++
+ static int sub_line_cmp(const void *a, const void *b)
+ {
+     const struct sub_line *la = a, *lb = b;
+diff --git a/sub/dec_sub.h b/sub/dec_sub.h
+index 527d2c2..9e7ffde 100644
+--- a/sub/dec_sub.h
++++ b/sub/dec_sub.h
+@@ -25,6 +25,7 @@ enum sd_ctrl {
+     SD_CTRL_UPDATE_OPTS,
+     SD_CTRL_APPLY_DVDNAV,   // const struct stream_nav_state *
+     SD_CTRL_PICTURE_TEXT,   // const struct sd_picture_text *
++    SD_CTRL_HUNG_LINES, // double[2]: in {start, end}; out {most lines at once, -}
+ };
+ 
+ enum sd_text_type {
+@@ -90,6 +91,14 @@ bool sub_is_primary_visible(struct dec_sub *sub);
+ bool sub_is_secondary_visible(struct dec_sub *sub);
+ double sub_get_clear_step(struct dec_sub *sub);
+ 
++// --sub-hang, of one subtitle.
++struct sub_hang {
++    double top, line;   // as parts of the screen's height
++    int lines;          // the most it has at once from start to end
++};
++bool sub_get_hang(struct dec_sub *sub, double start, double end, struct sub_hang *hang);
++bool sub_get_span(struct dec_sub *sub, double pts, double *start, double *end);
++
+ int sub_control(struct dec_sub *sub, enum sd_ctrl cmd, void *arg);
+ 
+ #endif
+diff --git a/sub/osd.c b/sub/osd.c
+index 65f24fd..3743f72 100644
+--- a/sub/osd.c
++++ b/sub/osd.c
+@@ -586,6 +586,48 @@ static void keep_clear(struct osd_object *obj, const struct sub_bitmaps *primary
+     }
+ }
+ 
++// --sub-hang with two subtitles: both are drawn hanging from one height, and
++// the primary one goes down here, under as many lines as the secondary one
++// has while the primary's line is on. That's known ahead (sub_get_hang); what
++// is drawn all the same (a line that came late) keeps its room until the
++// primary has another line. False if there was no room for it all (the
++// secondary is then moved off it, as --secondary-sub-keep-clear does).
++static bool hang_under(struct osd_object *obj, struct sub_bitmaps *imgs,
++                       const struct sub_bitmaps *second, struct mp_osd_res res,
++                       const struct sub_hang *own, const struct sub_hang *over,
++                       bool prefetch)
++{
++    struct mp_rect box = {0}, rc;
++    double top = over->top * res.h, line = MPMAX(over->line * res.h, 1);
++    int shift = 0, lines = 0;
++    bool fits = true;
++    // (A line its file puts higher up, in the picture, is not under it.)
++    if (sub_box(imgs, &box) && box.y0 > top - own->line * res.h / 2) {
++        lines = MPMAX(over->lines, 1);
++        if (mp_rect_equals(&box, &obj->hang_box))
++            lines = MPMAX(lines, obj->hang_lines);
++        if (second && sub_box(second, &rc))
++            lines = MPMAX(lines, (int)ceil((rc.y1 - top) / line - 0.35));
++        shift = lrint(lines * line + own->line * res.h * 0.12);
++        if (box.y1 + shift > res.h) {
++            fits = false;
++            shift = MPMAX(res.h - box.y1, 0);
++        }
++    }
++    for (int n = 0; shift && n < imgs->num_parts; n++)
++        imgs->parts[n].y += shift;
++    if (prefetch)
++        return fits; // not a frame that's shown
++    obj->hang_box = box;
++    obj->hang_lines = lines;
++    if (obj->hang_shift != shift) {
++        obj->hang_shift = shift;
++        obj->vo_change_id += 1;
++        imgs->change_id = obj->vo_change_id;
++    }
++    return fits;
++}
++
+ // Render OSD to a list of bitmap and return it. The returned object is
+ // refcounted. Typically you should hold it only for a short time, and then
+ // release it.
+@@ -636,7 +678,24 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
+         if (obj->type == OSDTYPE_SUB && imgs && imgs->num_parts > 0 &&
+             formats[imgs->format])
+             primary = imgs; // the list keeps it
+-        if (obj->type == OSDTYPE_SUB2 && imgs && obj->sub) {
++        bool apart = false; // the two hang one under the other
++        struct osd_object *first = osd->objs[OSDTYPE_SUB];
++        if (obj->type == OSDTYPE_SUB2 && obj->sub && first->sub && primary &&
++            sub_is_secondary_visible(obj->sub))
++        {
++            struct sub_hang own, over;
++            double start, end;
++            int id = first->vo_change_id;
++            if (sub_get_span(first->sub, video_pts, &start, &end) &&
++                sub_get_hang(first->sub, start, start, &own) &&
++                sub_get_hang(obj->sub, start, end, &over) && own.top == over.top)
++            {
++                apart = hang_under(first, primary, imgs, res, &own, &over,
++                                   draw_flags & OSD_DRAW_PREFETCH);
++            }
++            list->change_id += first->vo_change_id - id;
++        }
++        if (obj->type == OSDTYPE_SUB2 && imgs && obj->sub && !apart) {
+             double step = sub_get_clear_step(obj->sub);
+             if (step > 0)
+                 keep_clear(obj, primary, imgs, res, step);
+diff --git a/sub/osd_state.h b/sub/osd_state.h
+index a47445b..2867f10 100644
+--- a/sub/osd_state.h
++++ b/sub/osd_state.h
+@@ -3,6 +3,7 @@
+ 
+ #include <stdatomic.h>
+ 
++#include "common/common.h"
+ #include "osd.h"
+ #include "osdep/threads.h"
+ 
+@@ -42,6 +43,10 @@ struct osd_object {
+     // OSDTYPE_SUB/OSDTYPE_SUB2
+     struct dec_sub *sub;
+     int clear_shift; // OSDTYPE_SUB2: how far down it was moved (keep_clear)
++    // OSDTYPE_SUB, under a hung secondary one (hang_under): how far down it
++    // was moved, and the lines it left room for while it stood at hang_box.
++    int hang_shift, hang_lines;
++    struct mp_rect hang_box;
+ 
+     // OSDTYPE_EXTERNAL
+     struct osd_external **externals;
+diff --git a/sub/sd_ass.c b/sub/sd_ass.c
+index 01bb33f..9a12b59 100644
+--- a/sub/sd_ass.c
++++ b/sub/sd_ass.c
+@@ -57,6 +57,8 @@ struct ass_render_state {
+     struct mp_sub_packer *packer;
+     struct mp_osd_res osd;
+     bool configured;
++    bool drawn;
++    long long ts; // what it drew last
+ };
+ 
+ struct sd_ass_priv {
+@@ -79,6 +81,12 @@ struct sd_ass_priv {
+     struct seen_packet *seen_packets;
+     int num_seen_packets;
+     bool check_animated;
++    // --sub-hang: how many lines lines ahead have, as drawn (hung_lines).
++    struct hung_event {
++        long long start;
++        int lines;
++    } *hung;
++    int num_hung;
+ };
+ 
+ struct seen_packet {
+@@ -643,6 +651,15 @@ static float get_libass_scale_height(struct mp_osd_res *dim, bool use_margins)
+         return MPMIN(dim->h, dim->w / vidw * vidh);
+ }
+ 
++// Drawn as plain text, with the --sub-* style.
++static bool is_plain(struct sd *sd)
++{
++    struct sd_ass_priv *ctx = sd->priv;
++    return (ctx->is_converted && !lavc_conv_is_styled(ctx->converter)) ||
++        !sd->opts->ass_enabled ||
++        sd->shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_STRIP;
++}
++
+ static void configure_ass(struct sd *sd, ASS_Renderer *priv,
+                           struct mp_osd_res *dim, bool converted, ASS_Track *track)
+ {
+@@ -671,6 +688,9 @@ static void configure_ass(struct sd *sd, ASS_Renderer *priv,
+         set_scale_with_window = opts->ass_scale_with_window;
+         set_use_margins = opts->ass_use_margins;
+     }
++    bool hung = converted && shared_opts->sub_hang[sd->order] > 0;
++    if (hung)
++        set_use_margins = true; // it's a place on the screen
+     if (converted || shared_opts->ass_style_override[sd->order]) {
+         set_sub_pos = 100.0f - shared_opts->sub_pos[sd->order];
+         set_line_spacing = opts->sub_line_spacing;
+@@ -714,6 +734,8 @@ static void configure_ass(struct sd *sd, ASS_Renderer *priv,
+     ass_set_selective_style_override_enabled(priv, set_force_flags);
+     ASS_Style style = {0};
+     struct osd_style_opts own = style_opts_of(sd);
++    if (hung)
++        own.align_y = -1;
+     mp_ass_set_style(&style, MP_ASS_FONT_PLAYRESY, &own);
+     ass_set_selective_style_override(priv, &style);
+     free(style.FontName);
+@@ -767,6 +789,84 @@ static void configure_ass(struct sd *sd, ASS_Renderer *priv,
+             }
+         }
+     }
++    if (hung && track->default_style < track->n_styles) {
++        // libass: a top margin is measured on a frame as tall as the picture
++        // would be fitted to the screen.
++        double fit = MPMAX(get_libass_scale_height(dim, true), 1);
++        track->styles[track->default_style].MarginV =
++            lrint(shared_opts->sub_hang[sd->order] / 100 * dim->h / fit * track->PlayResY);
++    }
++}
++
++// --sub-hang: what a line's own tag puts at the bottom (\an1 to \an3) hangs
++// too. Their digits are replaced for one render (tags NULL), and put back.
++static void hang_tags(ASS_Track *track, long long ts, char ***tags, int *num_tags)
++{
++    for (int n = 0; n < track->n_events; n++) {
++        ASS_Event *event = &track->events[n];
++        if (!event->Text || ts < event->Start || ts >= event->Start + event->Duration)
++            continue;
++        for (char *p = event->Text; (p = strstr(p, "\\an")); ) {
++            p += 3;
++            if (p[0] < '1' || p[0] > '3' || (p[1] >= '0' && p[1] <= '9'))
++                continue;
++            p[0] += 6;
++            MP_TARRAY_APPEND(NULL, *tags, *num_tags, p);
++        }
++    }
++}
++
++static ASS_Image *render_track(struct sd *sd, ASS_Renderer *renderer,
++                               ASS_Track *track, long long ts, int *changed)
++{
++    char **tags = NULL;
++    int num_tags = 0;
++    if (sd->shared_opts->sub_hang[sd->order] > 0 && is_plain(sd))
++        hang_tags(track, ts, &tags, &num_tags);
++    ASS_Image *imgs = ass_render_frame(renderer, track, ts, changed);
++    for (int n = 0; n < num_tags; n++)
++        tags[n][0] -= 6;
++    talloc_free(tags);
++    return imgs;
++}
++
++// How many lines hang there at ts, those libass wraps among them: seen by
++// drawing them, once, which is what their own frame needs from its caches
++// anyway. 0: not known.
++static int hung_lines(struct sd *sd, long long ts)
++{
++    struct sd_ass_priv *ctx = sd->priv;
++    struct ass_render_state *r = ctx->renderers[ctx->active_renderer];
++    if (!r || !r->configured || !r->drawn || r->osd.h <= 0)
++        return 0;
++    for (int n = 0; n < ctx->num_hung; n++) {
++        if (ctx->hung[n].start == ts)
++            return ctx->hung[n].lines;
++    }
++    bool shadow = !sd->opts->ass_enabled ||
++        sd->shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_STRIP;
++    ASS_Track *track = shadow ? ctx->shadow_track : ctx->ass_track;
++    if (shadow)
++        fill_plaintext(sd, ts / 1000.0);
++    int changed;
++    double line = sd->opts->sub_style->font_size *
++                  sd->shared_opts->sub_scale[sd->order] / 720 * r->osd.h;
++    double top = sd->shared_opts->sub_hang[sd->order] / 100 * r->osd.h, foot = top;
++    for (ASS_Image *i = render_track(sd, r->renderer, track, ts, &changed); i; i = i->next) {
++        // (What its file puts in the picture is not among them.)
++        if (i->w > 0 && i->h > 0 && i->dst_y > top - line / 2)
++            foot = MPMAX(foot, i->dst_y + i->h);
++    }
++    // The renderer is left as it was, so its next frame is told right from
++    // its last one.
++    if (shadow)
++        fill_plaintext(sd, r->ts / 1000.0);
++    render_track(sd, r->renderer, track, r->ts, &changed);
++    if (ctx->num_hung >= 64)
++        ctx->num_hung = 0;
++    struct hung_event seen = {ts, MPMAX((int)ceil((foot - top) / MPMAX(line, 1) - 0.35), 0)};
++    MP_TARRAY_APPEND(ctx, ctx->hung, ctx->num_hung, seen);
++    return seen.lines;
+ }
+ 
+ static bool has_overrides(char *s)
+@@ -853,7 +953,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+     struct mp_subtitle_shared_opts *shared_opts = sd->shared_opts;
+     bool no_ass = !opts->ass_enabled ||
+         shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_STRIP;
+-    bool converted = (ctx->is_converted && !lavc_conv_is_styled(ctx->converter)) || no_ass;
++    bool converted = is_plain(sd);
+     ASS_Track *track = no_ass ? ctx->shadow_track : ctx->ass_track;
+     if (!ctx->renderers[ctx->active_renderer])
+         return NULL;
+@@ -901,6 +1001,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+     if (!r->configured || !osd_res_equals(old_osd, r->osd)) {
+         configure_ass(sd, renderer, &dim, converted, track);
+         r->configured = true;
++        ctx->num_hung = 0;
+     }
+     ass_set_pixel_aspect(renderer, scale);
+     if (!converted && (!shared_opts->ass_style_override[sd->order] ||
+@@ -916,7 +1017,9 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+         fill_plaintext(sd, pts);
+ 
+     int changed;
+-    ASS_Image *imgs = ass_render_frame(renderer, track, ts, &changed);
++    ASS_Image *imgs = render_track(sd, renderer, track, ts, &changed);
++    r->drawn = true;
++    r->ts = ts;
+     // VSFilter compatibility adjusts individual mask colors after packing.
+     // Keep those masks rather than flattening colors before that adjustment.
+     if (!converted && (format & (1 << SUBBITMAP_LIBASS)) && mangle_colors(sd, NULL))
+@@ -1247,6 +1350,28 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
+         a[1] = count;
+         return CONTROL_OK;
+     }
++    case SD_CTRL_HUNG_LINES: {
++        if (sd->shared_opts->sub_hang[sd->order] <= 0 || !is_plain(sd))
++            return CONTROL_FALSE;
++        double *a = arg;
++        long long start = llrint(a[0] * 1000.0), end = llrint(a[1] * 1000.0);
++        ASS_Track *track = ctx->ass_track;
++        int most = 0;
++        for (int n = 0; n < track->n_events; n++) {
++            ASS_Event *event = &track->events[n];
++            if (!event->Text || (event->Start > start && event->Start >= end) ||
++                event->Start + event->Duration <= start)
++                continue;
++            int lines = 1;
++            for (const char *p = event->Text; (p = strstr(p, "\\N")); p += 2)
++                lines += p[2] != 0;
++            most = MPMAX(most, lines);
++            if (end > start)
++                most = MPMAX(most, hung_lines(sd, MPMAX(event->Start, start)));
++        }
++        a[0] = most;
++        return CONTROL_OK;
++    }
+     case SD_CTRL_SET_ANIMATED_CHECK:
+         ctx->check_animated = *(bool *)arg;
+         return CONTROL_OK;
