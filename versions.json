@@ -404,7 +404,7 @@
     },
     "vulkan": {
       "kind": "prebuilt",
-      "version": "1.4.1",
+      "version": "1.4.2",
       "url": "https://github.com/mpvkit/moltenvk-build/releases/download/1.4.1/MoltenVK-all.zip",
       "sha256": "9f65e1025f49c55394da475e40fbe1da8dbd10382d730ce81ebc4c5ac40104d1",
       "provenance": "Hashed 2026-11-10: the archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 27976317 bytes), equals the sha256 GitHub publishes for that release asset (gh api .../releases/tags/<tag>, assets[].digest). Nothing was unzipped or run. The apple driver now refuses an archive that does not match.",
