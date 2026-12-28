@@ -44,13 +44,14 @@ static struct count count_of(struct ao *ao)
     return c;
 }
 
-// The time from each step to the next: half a second, then twice as long.
+// The time from each step to the next: half a second, then twice as long, up
+// to 30 s.
 // last: what was counted a turn before.
 static void check_wait(struct ao *ao, struct count *last)
 {
     struct count c = count_of(ao);
     if (c.steps > last->steps) {
-        int64_t wait = MS(500) << (c.steps - 1);
+        int64_t wait = c.steps < 7 ? MS(500) << (c.steps - 1) : MS(30000);
         CHECK(c.next_in <= wait && c.next_in >= wait - (c.now - last->now),
               "after step %d the next is %.0f ms off", c.steps, c.next_in / 1e6);
     }
