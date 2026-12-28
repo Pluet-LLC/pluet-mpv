@@ -5,7 +5,7 @@
 # went, never off the screen, and its change id says so. And hung_lines() of
 # sub/sd_ass.c: how many lines the secondary one's next texts have, laid out on
 # another thread while a frame never waits, whatever is read again, later or
-# at another time. Pass an
+# at another time; and hang_rows(), which counts them by what is drawn. Pass an
 # already-patched mpv tree for offline use; otherwise fetch and patch the
 # pinned source.
 set -euo pipefail
@@ -33,6 +33,7 @@ python3 "$E" type "$sd" "$workdir/meter.h" --name hang_meter
 python3 "$E" define "$sd" "$workdir/hang.inc" --append --name HANG_AHEAD --name HANG_EVENTS
 python3 "$E" symbol "$sd" "$workdir/hang.inc" --append --fn hang_tags --return void
 python3 "$E" symbol "$sd" "$workdir/hang.inc" --append --fn hung_lines --return int
+python3 "$E" symbol "$sd" "$workdir/hang.inc" --append --fn hang_rows --return int
 
 cc -O1 -g -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined -I"$workdir" \
     -o "$workdir/test" "$root/scripts/test_sub_hang.c" -lm

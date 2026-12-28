@@ -49,6 +49,12 @@ typedef struct {
     char *Text;
 } ASS_Event;
 typedef struct { int n_events, default_style; ASS_Event *events; } ASS_Track;
+typedef struct ass_image {
+    int w, h, stride;
+    unsigned char *bitmap;
+    int dst_x, dst_y;
+    struct ass_image *next;
+} ASS_Image;
 struct osd_style_opts { int unused; };
 enum { ASS_STYLE_OVERRIDE_STRIP = 9 };
 struct hang_meter;
@@ -268,9 +274,38 @@ static void test_ahead(void)
     CHECK(hung_lines(&sd, 3000, 3000) == 1 && !first.meter && meters == 1);
 }
 
+// What the meter's own layout measures: rows of ink, in libass' whole tiles.
+static void test_rows(void)
+{
+    static unsigned char ink[160 * 64];
+    ASS_Image low = {40, 160, 64, ink, 0, 1500, NULL}, up = low;
+    // Two lines of 45 with their foot at 1587, whatever the tile adds below.
+    memset(ink, 0, sizeof(ink));
+    memset(ink + 86 * 64, 255, 40);
+    for (int h = 87; h <= 160; h++) {
+        low.h = h;
+        CHECK(hang_rows(&low, 1500, 45) == 2);
+    }
+    // One dot at either end of a row is ink; what is past its width is not.
+    ink[120 * 64 + 40] = 255;
+    CHECK(hang_rows(&low, 1500, 45) == 2);
+    ink[120 * 64 + 39] = 1;
+    CHECK(hang_rows(&low, 1500, 45) == 3);
+    ink[120 * 64 + 39] = 0, ink[120 * 64] = 1;
+    CHECK(hang_rows(&low, 1500, 45) == 3);
+    // Nothing drawn, and what its file puts in the picture: no lines.
+    up.dst_y = 900;
+    CHECK(hang_rows(&up, 1500, 45) == 0 && hang_rows(NULL, 1500, 45) == 0);
+    memset(ink, 0, sizeof(ink));
+    CHECK(hang_rows(&low, 1500, 45) == 0);
+    low.w = 1, ink[30 * 64] = 9;
+    CHECK(hang_rows(&low, 1500, 45) == 1);
+}
+
 int main(void)
 {
     test_ahead();
+    test_rows();
 
     struct osd_object o = {0};
 

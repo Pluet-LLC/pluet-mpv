@@ -385,7 +385,7 @@ index 01bb33f..07b54c9 100644
      mp_ass_set_style(&style, MP_ASS_FONT_PLAYRESY, &own);
      ass_set_selective_style_override(priv, &style);
      free(style.FontName);
-@@ -767,6 +814,280 @@ static void configure_ass(struct sd *sd, ASS_Renderer *priv,
+@@ -767,6 +814,294 @@ static void configure_ass(struct sd *sd, ASS_Renderer *priv,
              }
          }
      }
@@ -430,6 +430,27 @@ index 01bb33f..07b54c9 100644
 +    return imgs;
 +}
 +
++// How many lines of that height imgs take from top down, by what is drawn:
++// libass' bitmaps are whole tiles, with empty rows under it. (What its file
++// puts in the picture is not among them.)
++static int hang_rows(const ASS_Image *imgs, double top, double line)
++{
++    double foot = top;
++    for (const ASS_Image *i = imgs; i; i = i->next) {
++        if (i->w <= 0 || i->h <= 0 || i->dst_y <= top - line / 2)
++            continue;
++        int h = i->h;
++        for (; h > 0; h--) {
++            const unsigned char *row = i->bitmap + (ptrdiff_t)(h - 1) * i->stride;
++            if (row[0] || memcmp(row, row + 1, i->w - 1))
++                break;
++        }
++        if (h > 0)
++            foot = MPMAX(foot, i->dst_y + h);
++    }
++    return MPMAX((int)ceil((foot - top) / line - 0.35), 0);
++}
++
 +static MP_THREAD_VOID hang_meter_thread(void *ptr)
 +{
 +    struct hang_meter *m = ptr;
@@ -450,15 +471,8 @@ index 01bb33f..07b54c9 100644
 +                ass_set_cache_limits(m->renderer, 1000, 4);
 +            }
 +        } else {
-+            double foot = m->top;
-+            for (ASS_Image *i = ass_render_frame(m->renderer, m->track, 0, NULL);
-+                 i; i = i->next)
-+            {
-+                // (What its file puts in the picture is not among them.)
-+                if (i->w > 0 && i->h > 0 && i->dst_y > m->top - m->line / 2)
-+                    foot = MPMAX(foot, i->dst_y + i->h);
-+            }
-+            lines = MPMAX((int)ceil((foot - m->top) / m->line - 0.35), 0);
++            lines = hang_rows(ass_render_frame(m->renderer, m->track, 0, NULL),
++                              m->top, m->line);
 +        }
 +        mp_mutex_lock(&m->lock);
 +        if (m->track) {
@@ -666,7 +680,7 @@ index 01bb33f..07b54c9 100644
  }
  
  static bool has_overrides(char *s)
-@@ -853,7 +1174,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+@@ -853,7 +1188,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
      struct mp_subtitle_shared_opts *shared_opts = sd->shared_opts;
      bool no_ass = !opts->ass_enabled ||
          shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_STRIP;
@@ -675,7 +689,7 @@ index 01bb33f..07b54c9 100644
      ASS_Track *track = no_ass ? ctx->shadow_track : ctx->ass_track;
      if (!ctx->renderers[ctx->active_renderer])
          return NULL;
-@@ -901,6 +1222,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+@@ -901,6 +1236,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
      if (!r->configured || !osd_res_equals(old_osd, r->osd)) {
          configure_ass(sd, renderer, &dim, converted, track);
          r->configured = true;
@@ -683,7 +697,7 @@ index 01bb33f..07b54c9 100644
      }
      ass_set_pixel_aspect(renderer, scale);
      if (!converted && (!shared_opts->ass_style_override[sd->order] ||
-@@ -913,10 +1235,10 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
+@@ -913,10 +1249,10 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
      long long ts = find_timestamp(sd, pts);
  
      if (no_ass)
@@ -696,7 +710,7 @@ index 01bb33f..07b54c9 100644
      // VSFilter compatibility adjusts individual mask colors after packing.
      // Keep those masks rather than flattening colors before that adjustment.
      if (!converted && (format & (1 << SUBBITMAP_LIBASS)) && mangle_colors(sd, NULL))
-@@ -1103,11 +1425,8 @@ static struct sd_times get_times(struct sd *sd, double pts)
+@@ -1103,11 +1439,8 @@ static struct sd_times get_times(struct sd *sd, double pts)
      return res;
  }
  
@@ -709,7 +723,7 @@ index 01bb33f..07b54c9 100644
      ass_flush_events(track);
  
      bstr text = get_text_buf(sd, pts, SD_TEXT_TYPE_PLAIN);
-@@ -1247,6 +1566,14 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
+@@ -1247,6 +1580,14 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
          a[1] = count;
          return CONTROL_OK;
      }
