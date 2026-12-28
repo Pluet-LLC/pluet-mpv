@@ -22,7 +22,8 @@
 
 #define MIB (1024.0 * 1024.0)
 #define MAXF 20000
-struct frames { int n; long long pts_ms[MAXF]; unsigned long long sum[MAXF]; };
+struct frames { int n; long long pts_ms[MAXF]; unsigned long long sum[MAXF]; char stepped[MAXF];
+                unsigned long long end; };  // the picture it ended on
 static struct frames ref, f;
 static int read_errors, stopped;
 static int failures;
@@ -183,15 +184,43 @@ static int step(mpv_handle *h, struct frames *fr, int n)
             take_log(mpv_wait_event(h, 0.002));
             int eof = 0; mpv_get_property(h, "eof-reached", MPV_FORMAT_FLAG, &eof);
             double t = getd(h, "time-pos", -1);
-            if (t != before && t >= 0) { moved = 1; break; }
-            if (eof) return 1;
+            if (eof) { fr->end = frame_hash(h); return 1; }
+            // Once the last picture has been shown mpv's time is the sound's,
+            // until that ends too: the time moves with no new picture. A step
+            // that showed one pauses again; past the last it runs on to the
+            // end, or mpv pauses it with sound left (handle_sstep()). Its time
+            // is then the last sound's less what is still to be heard, up to
+            // 0.2 s, which at this speed are 20 s: anywhere (finish()).
+            int paused = 0; mpv_get_property(h, "pause", MPV_FORMAT_FLAG, &paused);
+            if (t == before || t < 0 || !paused) continue;
+            // (Paused at the end, --keep-open, not by a picture.)
+            mpv_get_property(h, "eof-reached", MPV_FORMAT_FLAG, &eof);
+            if (eof) { fr->end = frame_hash(h); return 1; }
+            moved = 1; break;
         }
-        if (!moved) return 1;
+        if (!moved) { fr->end = frame_hash(h); return 1; }
         record(h, fr);
+        if (fr->n <= MAXF) fr->stepped[fr->n - 1] = 1;
         struct state s = cache_state(h);
         most_file = fmax(most_file, s.file); most_total = fmax(most_total, s.total);
     }
     return 0;
+}
+// Steps to the end: the clip's last picture is on the screen then. (Its time can
+// still be the sound's, as above.)
+static int step_to_end(mpv_handle *h, struct frames *fr)
+{
+    return step(h, fr, MAXF) && fr->end == ref.sum[ref.n - 1];
+}
+// The cache's state once it has a stretch to seek in. Where all of its sound has
+// been read there is none, nor a start or an end to seek past, until more has
+// played.
+static struct state cache_stretch(mpv_handle *h, struct frames *fr)
+{
+    struct state s = cache_state(h);
+    for (int i = 0; i < 250 && s.end < 0 && !step(h, fr, 1); i++) s = cache_state(h);
+    expect(s.end > s.start && s.start >= 0, "the cache has a stretch to seek in");
+    return s;
 }
 // Seeks and says where it came out; < 0: it didn't in 5 s.
 static double seek(mpv_handle *h, struct frames *fr, double to)
@@ -221,17 +250,36 @@ static void finish(mpv_handle *h, int min_frames)
 {
     mpv_terminate_destroy(h);
     pthread_join(channel.thread, NULL);
-    int bad = 0, found = 0;
+    int bad = 0, found = 0, missing = 0, last = -1;
     for (int i = 0; i < f.n; i++) {
         int j; for (j = 0; j < ref.n; j++) if (llabs(ref.pts_ms[j] - f.pts_ms[i]) <= 1) break;
-        if (j == ref.n) continue;
+        // The last picture may be read with the sound's time (step()): it is
+        // that one by its pixels, and nothing came after it.
+        if (j == ref.n && i == f.n - 1 && f.sum[i] == ref.sum[ref.n - 1]) j = ref.n - 1;
+        // Nor is a step past the last picture another one, whatever the time:
+        // that was the picture before, and no other looks like it (main()).
+        if (last == ref.n - 1 && f.sum[i] == ref.sum[ref.n - 1]) j = ref.n - 1;
+        if (j == ref.n) {
+            printf("  picture %d at %lld ms isn't one of the clip's\n", i, (long long)f.pts_ms[i]);
+            continue;
+        }
         found++;
+        // One step, one picture on: none left out.
+        if (f.stepped[i] && last >= 0 && j != last + 1 && !(j == last && j == ref.n - 1)) {
+            printf("  picture %d at %lld ms: %d left out before it\n", i, (long long)f.pts_ms[i], j - last - 1);
+            missing++;
+        }
+        last = j;
+        if (ref.sum[j] != f.sum[i])
+            printf("  picture %d at %lld ms isn't the clip's there\n", i, (long long)f.pts_ms[i]);
         bad += ref.sum[j] != f.sum[i];
     }
-    char what[128];
-    snprintf(what, sizeof what, "%d pictures right, %d wrong, %d unknown, %d read errors",
-             found - bad, bad, f.n - found, read_errors);
-    expect(!bad && found == f.n && found >= min_frames && !read_errors, what);
+    // (The end can come with the last picture itself, not stepped to.)
+    expect(last >= ref.n - 2 && f.end == ref.sum[ref.n - 1], "it ends on the clip's last picture");
+    char what[160];
+    snprintf(what, sizeof what, "%d pictures right, %d wrong, %d unknown, %d steps with one left out, %d read errors",
+             found - bad, bad, f.n - found, missing, read_errors);
+    expect(!bad && !missing && found == f.n && found >= min_frames && !read_errors, what);
 }
 
 static int soak(const char *dir)
@@ -272,16 +320,25 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 3) return soak(dir);
 
-    mpv_handle *h = make(NULL, NULL);
+    // Without its sound, so that every time is a picture's own.
+    const char *silent[][2] = {{"aid", "no"}, {NULL, NULL}};
+    mpv_handle *h = make(NULL, silent);
     load(h, clip); record(h, &ref); step(h, &ref, MAXF);
     mpv_terminate_destroy(h);
     double t0 = ref.pts_ms[0] / 1000.0, dur = ref.pts_ms[ref.n - 1] / 1000.0;
     printf("reference: %d frames, %.2f to %.2f s\n", ref.n, t0, dur);
+    expect(ref.n == 2500, "every picture of the clip once (100 s at 25 a second)");
     if (ref.n < 1000) return 1;
+    int alike = 0;
+    for (int i = 0; i < ref.n - 1; i++) alike += ref.sum[i] == ref.sum[ref.n - 1];
+    expect(!alike, "no other picture looks like the last");
 
     {
         begin("a limit of 6 MiB: the file goes round, the last stretch can be seen again");
-        const char *x[][2] = {{"cache-on-disk-max-bytes", "6MiB"}, {NULL, NULL}};
+        // The sound output's usual 0.2 s are 20 s of the channel at this speed,
+        // more than 6 MiB hold: the sound would be read that far ahead of the
+        // picture and leave the cache no stretch to seek in.
+        const char *x[][2] = {{"cache-on-disk-max-bytes", "6MiB"}, {"audio-buffer", "0.02"}, {NULL, NULL}};
         h = make(dir, x); tune(clip); load(h, url); record(h, &f);
         step(h, &f, 1200);
         struct state s = cache_state(h);
@@ -292,14 +349,14 @@ int main(int argc, char **argv)
         double to = seek(h, &f, s.start + 1);
         expect(fabs(to - s.start - 1) < 0.1, "a seek back within it is exact");
         step(h, &f, 100);
-        s = cache_state(h);
+        s = cache_stretch(h, &f);
         to = seek(h, &f, t0);
         expect(to >= s.start - 1 && to < s.start + 2, "a seek to before it goes to its start");
         step(h, &f, 50);
-        s = cache_state(h);
+        s = cache_stretch(h, &f);
         to = seek(h, &f, s.end + 60);
         expect(to > s.end - 3 && to <= s.end + 3, "a seek past live goes to live");
-        expect(step(h, &f, MAXF) && getd(h, "time-pos", 0) > dur - 0.2, "the channel plays on to its end");
+        expect(step_to_end(h, &f), "the channel plays on to its end");
         expect(cache_state(h).low_seeks <= 1, "nothing was asked of the server again");
         expect(most_file <= 6 * MIB, "the file never went past its limit");
         finish(h, 1800);
@@ -311,7 +368,7 @@ int main(int argc, char **argv)
         pump(h, 3);
         struct state s = cache_state(h);
         expect(s.file > 3 * MIB && s.file <= 6 * MIB, "read ahead to the limit, no further");
-        expect(step(h, &f, MAXF) && getd(h, "time-pos", 0) > dur - 0.2, "it plays on to the end");
+        expect(step_to_end(h, &f), "it plays on to the end");
         expect(most_file <= 6 * MIB, "the file never went past its limit");
         finish(h, ref.n - 2);
     }
@@ -333,7 +390,7 @@ int main(int argc, char **argv)
         expect(at - s.start > 8, "what has just played is kept, more than memory holds");
         double to = seek(h, &f, s.start + 0.5);
         expect(fabs(to - s.start - 0.5) < 0.1, "a seek back within it is exact");
-        expect(step(h, &f, MAXF) && getd(h, "time-pos", 0) > dur - 0.2, "the channel plays on to its end");
+        expect(step_to_end(h, &f), "the channel plays on to its end");
         expect(most_total < 6 * MIB, "memory stays within its own limits");
         expect(stopped == 1, "said once only");
         setrlimit(RLIMIT_FSIZE, &old);
@@ -351,7 +408,7 @@ int main(int argc, char **argv)
         expect(getd(h, "time-pos", -1) - s.start > 3, "what has just played is kept");
         double to = seek(h, &f, s.start + 0.5);
         expect(fabs(to - s.start - 0.5) < 0.1, "a seek back within it is exact");
-        expect(step(h, &f, MAXF) && getd(h, "time-pos", 0) > dur - 0.2, "the channel plays on to its end");
+        expect(step_to_end(h, &f), "the channel plays on to its end");
         expect(most_total < 9 * MIB, "memory stays within its own limits");
         setrlimit(RLIMIT_FSIZE, &old);
         finish(h, ref.n - 2);

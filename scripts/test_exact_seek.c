@@ -35,7 +35,10 @@ enum { SEEK_FACTOR = 1 << 1, SEEK_FORWARD = 1 << 2, SEEK_HR = 1 << 5 };
 #define AV_CODEC_ID_HEVC 173
 #define AV_HWDEVICE_TYPE_VIDEOTOOLBOX 5
 
+// (0449: the packets an entry of the cache stands for besides its own.)
+struct demux_packet_run { double min_ts, max_ts; };
 struct demux_packet {
+    struct demux_packet_run *run;
     double pts, dts, start, end;
     int64_t pos;
     int stream;
@@ -288,6 +291,13 @@ static void test_keyframe_times(void)
         seg[n].end = 10.06;
     }
     CHECK(kf_min(seg, 3, &max, &next) == 10.04 && max == 10.04, "segment start");
+    // The same open GOP with all but its keyframe kept in that one's entry.
+    struct demux_packet_run gop = {9.92, 10.12};
+    struct demux_packet run[] = {P(10.0, 9.8, 1), P(12, 11.8, 1)};
+    run[0].run = &gop;
+    CHECK(kf_min(run, 2, &max, &next) == 10.0 && max == 10.12 && next == &run[1], "open GOP in one entry");
+    run[0].pts = run[0].dts = N;
+    CHECK(kf_min(run, 2, &max, &next) == 9.92 && max == 10.12, "no timestamp on the keyframe of an entry");
 }
 
 typedef struct lavc_ctx {

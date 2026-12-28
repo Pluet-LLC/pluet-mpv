@@ -272,6 +272,16 @@ static void test_ahead(void)
     sd.priv = &first;
     sd.order = 0;
     CHECK(hung_lines(&sd, 3000, 3000) == 1 && !first.meter && meters == 1);
+
+    // (Linux's sanitizer looks for what is left.)
+    ass_flush_events(&track);
+    free(track.events);
+    ass_flush_events(ctx.meter->track);
+    free(ctx.meter->track->events);
+    free(ctx.meter->track);
+    free(ctx.meter);
+    free(sd.opts);
+    free(sd.shared_opts);
 }
 
 // What the meter's own layout measures: rows of ink, in libass' whole tiles.
