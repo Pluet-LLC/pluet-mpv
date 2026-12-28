@@ -218,7 +218,7 @@
     },
     "libunibreak": {
       "kind": "prebuilt",
-      "version": "0.17.4",
+      "version": "0.17.5",
       "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.4/libunibreak-all.zip",
       "sha256": "06f7e68102bb9f9f963b2517455dc543f438f7beccd002edcd63dcd1cbccd9a5",
       "provenance": "Hashed 2026-11-10: the archive the apple driver downloads from this URL, fetched into an empty directory and hashed (sha256, 754574 bytes), equals the sha256 GitHub publishes for that release asset (gh api .../releases/tags/<tag>, assets[].digest). Nothing was unzipped or run. The apple driver now refuses an archive that does not match.",
